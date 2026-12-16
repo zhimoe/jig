@@ -14,10 +14,11 @@ const tools = @import("tools.zig");
 const skills_mod = @import("skills.zig");
 const session_mod = @import("session.zig");
 const term = @import("term.zig");
+const theme = @import("theme.zig");
 const Cancel = @import("cancel.zig").Cancel;
 const version = @import("build_options").version;
 
-const BlockKind = enum { user, assistant, thinking, tool, tool_result, err, status, info, banner };
+const BlockKind = enum { user, assistant, thinking, tool, tool_result, err, status, info, banner_rule, banner_title, banner_muted, banner_text };
 
 const Block = struct {
     kind: BlockKind,
@@ -243,17 +244,27 @@ const Styled = struct {
 
 fn styleCode(style: BlockKind, is_error: bool, color: bool) []const u8 {
     if (!color) return "";
-    if (is_error) return "31m";
+    if (is_error) return theme.sgr.danger;
     return switch (style) {
-        .user => "1;32m",
+        .user => theme.sgr.success,
         .assistant => "0m",
-        .thinking => "2;3m",
-        .tool => "33m",
-        .tool_result => "90m",
-        .err => "31m",
-        .status => "36m",
-        .info => "36m",
-        .banner => "1;36m",
+        .thinking => theme.sgr.thinking,
+        .tool => theme.sgr.tool,
+        .tool_result => theme.sgr.muted,
+        .err => theme.sgr.danger,
+        .status => theme.sgr.accent,
+        .info => theme.sgr.info,
+        .banner_rule => theme.sgr.border,
+        .banner_title => theme.sgr.accent_bold,
+        .banner_muted => theme.sgr.muted,
+        .banner_text => "0m",
+    };
+}
+
+fn isBannerKind(kind: BlockKind) bool {
+    return switch (kind) {
+        .banner_rule, .banner_title, .banner_muted, .banner_text => true,
+        else => false,
     };
 }
 
@@ -1052,34 +1063,81 @@ fn completeSlash(app: *App) void {
     }
 }
 
-/// Boxed startup banner: title, model/mode/sandbox, workspace, and quick hints.
-fn buildBanner(a: Allocator, version_str: []const u8, provider_name: []const u8, model: []const u8, mode: []const u8, sandbox: []const u8, cwd: []const u8, terminal_cols: usize) ![]const u8 {
-    const cols = @max(terminal_cols, 40);
-    const inner: usize = if (cols > 14) @min(cols - 5, 76) else 9;
-    const raw_lines = [_][]const u8{
-        try a.print("jig {s}  ·  fast, native coding agent", .{version_str}),
-        try a.print("{s}/{s}  ·  mode {s}  ·  sandbox {s}", .{ provider_name, model, mode, sandbox }),
-        try a.print("workspace  {s}", .{cwd}),
-        "Type a task · /help commands · @file attach · !cmd shell · Ctrl+D exits",
-    };
+const BannerInfo = struct {
+    version_str: []const u8,
+    provider_name: []const u8,
+    model: []const u8,
+    effort: []const u8,
+    cwd: []const u8,
+    tool_count: usize,
+    skill_count: usize,
+    mcp_count: usize,
+    context_count: usize,
+    cols: usize,
+};
+
+fn padLabel(a: Allocator, label: []const u8, width: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.append(a, ' ');
-    try out.appendSlice(a, "╭");
-    for (0..inner + 2) |_| try out.appendSlice(a, "─");
-    try out.appendSlice(a, "╮\n");
-    for (raw_lines) |raw| {
-        const t = try truncateVisible(a, raw, inner);
-        try out.appendSlice(a, " │ ");
-        try out.appendSlice(a, t);
-        const tw = visibleWidth(t);
-        if (tw < inner) try out.appendNTimes(a, ' ', inner - tw);
-        try out.appendSlice(a, " │\n");
-    }
-    try out.append(a, ' ');
-    try out.appendSlice(a, "╰");
-    for (0..inner + 2) |_| try out.appendSlice(a, "─");
-    try out.appendSlice(a, "╯");
+    try out.appendSlice(a, label);
+    if (label.len < width) try out.appendNTimes(a, ' ', width - label.len);
     return out.toOwnedSlice(a);
+}
+
+fn fitLine(a: Allocator, s: []const u8, max: usize) ![]const u8 {
+    if (visibleWidth(s) <= max) return s;
+    if (max <= 1) return truncateVisible(a, s, max);
+    const head = try truncateVisible(a, s, max - 1);
+    return a.print("{s}…", .{head});
+}
+
+/// Adds the startup banner in niya's layout: dashed rules, brand title with
+/// slogan, subline, then Model / Resources / Shortcuts rows.
+fn addBanner(state: *State, a: Allocator, info: BannerInfo) void {
+    const cols = @max(info.cols, 40);
+    const width: usize = @min(@max(cols - 1, 16), 76);
+    var rule_buf: std.ArrayList(u8) = .empty;
+    for (0..width) |_| rule_buf.appendSlice(a, "─") catch return;
+    const rule = rule_buf.items;
+    state.addBlock(.banner_rule, "", rule);
+
+    const title = a.print("◈ jig · v{s}", .{info.version_str}) catch "◈ jig";
+    const slogan = "Fast, native coding agent in Zig.";
+    if (2 + visibleWidth(title) + 5 + visibleWidth(slogan) <= width) {
+        state.addBlock(.banner_title, "", a.print("  {s}  —  {s}", .{ title, slogan }) catch title);
+    } else {
+        state.addBlock(.banner_title, "", a.print("  {s}", .{title}) catch title);
+        state.addBlock(.banner_muted, "", a.print("    {s}", .{slogan}) catch slogan);
+    }
+    const sub = "Inspired by Pi · provider → runtime → tools → interfaces.";
+    state.addBlock(.banner_muted, "", a.print("    {s}", .{fitLine(a, sub, width -| 4) catch sub}) catch sub);
+    state.addBlock(.banner_text, "", "");
+
+    const model_val = a.print("{s}/{s} · thinking {s} ✓", .{ info.provider_name, info.model, info.effort }) catch info.model;
+    var res_buf: std.ArrayList(u8) = .empty;
+    res_buf.print(a, "{d} tools", .{info.tool_count}) catch {};
+    if (info.skill_count > 0) res_buf.print(a, " · {d} skills", .{info.skill_count}) catch {};
+    if (info.mcp_count > 0) res_buf.print(a, " · {d} MCP", .{info.mcp_count}) catch {};
+    if (info.context_count > 0) res_buf.print(a, " · {d} AGENTS.md", .{info.context_count}) catch {};
+    const shortcuts = "/model · /help · Tab complete · Alt+Enter newline · Esc stop";
+
+    const rows = [_]struct { label: []const u8, value: []const u8 }{
+        .{ .label = "Model", .value = model_val },
+        .{ .label = "Resources", .value = res_buf.items },
+        .{ .label = "Shortcuts", .value = shortcuts },
+    };
+    const value_indent: usize = if (width >= 39) 15 else 6;
+    for (rows) |row| {
+        if (width >= 39) {
+            const label = padLabel(a, row.label, 11) catch row.label;
+            const room = width -| (4 + visibleWidth(label));
+            state.addBlock(.banner_text, "", a.print("    {s}{s}", .{ label, fitLine(a, row.value, room) catch row.value }) catch row.value);
+        } else {
+            state.addBlock(.banner_muted, "", a.print("    {s}", .{row.label}) catch row.label);
+            state.addBlock(.banner_text, "", a.print("      {s}", .{fitLine(a, row.value, width -| value_indent) catch row.value}) catch row.value);
+        }
+    }
+    state.addBlock(.banner_rule, "", rule);
+    state.addBlock(.banner_text, "", "");
 }
 
 fn render(app: *App, frame: u32) void {
@@ -1120,9 +1178,9 @@ fn render(app: *App, frame: u32) void {
             .err => pushWrapped(a, &lines, b.text.items, .err, cols, "✗ ", "  ", true) catch {},
             .status => pushWrapped(a, &lines, b.text.items, .status, cols, "· ", "  ", false) catch {},
             .info => pushWrapped(a, &lines, b.text.items, .info, cols, "ℹ ", "  ", false) catch {},
-            .banner => pushWrapped(a, &lines, b.text.items, .banner, cols, "", "", false) catch {},
+            .banner_rule, .banner_title, .banner_muted, .banner_text => pushWrapped(a, &lines, b.text.items, b.kind, cols, "", "", false) catch {},
         }
-        if (b.kind != .user and b.kind != .status) lines.append(a, .{ .text = "", .style = b.kind }) catch {};
+        if (b.kind != .user and b.kind != .status and !isBannerKind(b.kind)) lines.append(a, .{ .text = "", .style = b.kind }) catch {};
     }
     app.state.unlock();
 
@@ -1157,7 +1215,7 @@ fn render(app: *App, frame: u32) void {
         if (running) "  · working " else "",
         if (running) dur else "",
     }) catch " jig";
-    if (app.use_color) w.writeAll("\x1b[1;7m") catch {};
+    if (app.use_color) w.writeAll("\x1b[1;38;5;233;48;5;69m") catch {};
     w.writeAll(header) catch {};
     w.splatByteAll(' ', if (header.len < cols) cols - header.len else 0) catch {};
     if (app.use_color) w.writeAll("\x1b[0m") catch {};
@@ -1179,7 +1237,7 @@ fn render(app: *App, frame: u32) void {
         } else if (idx == end and running and r + 1 < vis) {
             const frames = "|/-\\";
             const ch = frames[frame % frames.len];
-            if (app.use_color) w.writeAll("\x1b[36m") catch {};
+            if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.accent}) catch {};
             w.print("{c} thinking...", .{ch}) catch {};
             if (app.use_color) w.writeAll("\x1b[0m") catch {};
         }
@@ -1191,7 +1249,8 @@ fn render(app: *App, frame: u32) void {
     if (approval_copy) |ap| {
         const popup_row: usize = 2 + (if (vis > 6) vis - 6 else 0);
         w.print("\x1b[{d};1H", .{popup_row}) catch {};
-        if (app.use_color) w.writeAll("\x1b[1;33;44m") catch {};
+        if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.warning}) catch {};
+        w.writeAll("\x1b[48;5;236m") catch {};
         w.print(" APPROVAL REQUIRED: {s} ", .{ap.tool[0..ap.tool_len]}) catch {};
         w.writeAll("\x1b[K\x1b[0m\r\n") catch {};
         const input_str = ap.input[0..ap.input_len];
@@ -1204,7 +1263,7 @@ fn render(app: *App, frame: u32) void {
     }
 
     // Separator.
-    if (app.use_color) w.writeAll("\x1b[90m") catch {};
+    if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.border}) catch {};
     var k: usize = 0;
     while (k < cols) : (k += 1) w.writeAll("─") catch {};
     w.writeAll("\x1b[0m\r\n") catch {};
@@ -1413,13 +1472,26 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             _ = child_env.put("JIG_SESSION_ID", s.id) catch {};
         }
     }
-    const banner = buildBanner(ta, version, resolved.model.provider, resolved.model.id, @tagName(agent.mode), settings.sandbox, cwd, term.size().cols) catch "";
-    if (banner.len > 0) {
-        state.addBlock(.banner, "banner", banner);
-    } else {
-        state.addBlock(.info, "welcome", ta.print("jig {s} · {s}/{s} · type a task or /help. Ctrl+D exits.", .{ version, resolved.model.provider, resolved.model.id }) catch "jig");
-    }
     if (app.session != null and app.agent.messages.items.len > 0) app.rebuildFromMessages();
+    var context_count: usize = 0;
+    if (!settings.no_context_files) {
+        for ([_][]const u8{ "AGENTS.md", ".jig/AGENTS.md" }) |rel| {
+            const p = util.join(ta, &.{ cwd, rel }) catch continue;
+            if (util.exists(io, p)) context_count += 1;
+        }
+    }
+    addBanner(&state, ta, .{
+        .version_str = version,
+        .provider_name = resolved.model.provider,
+        .model = resolved.model.id,
+        .effort = if (agent.settings.effort.len > 0) agent.settings.effort else "high",
+        .cwd = cwd,
+        .tool_count = json.items(agent.core_tools).len,
+        .skill_count = agent.skills.list.items.len,
+        .mcp_count = agent.mcp.servers.items.len,
+        .context_count = context_count,
+        .cols = term.size().cols,
+    });
 
     var kr: term.KeyReader = .{ .tty = tty, .gpa = gpa };
     defer kr.deinit();

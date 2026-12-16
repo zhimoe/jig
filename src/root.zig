@@ -19,6 +19,7 @@ pub const agent = @import("agent.zig");
 pub const observer = @import("observer.zig");
 pub const session = @import("session.zig");
 pub const term = @import("term.zig");
+pub const theme = @import("theme.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const redact = @import("redact.zig");
 pub const audit = @import("audit.zig");
@@ -44,6 +45,7 @@ test {
     _ = @import("observer.zig");
     _ = @import("session.zig");
     _ = @import("term.zig");
+    _ = @import("theme.zig");
     _ = @import("sandbox.zig");
     _ = @import("redact.zig");
     _ = @import("audit.zig");
