@@ -1,53 +1,58 @@
 # Architecture
 
-`jig` follows the provider → runtime → tools/policy → interfaces split used by pi and the sibling Zig agents, with one composition root (`src/cli.zig`) and one agent core shared by every interface.
+`jig` separates its codebase into strict, unidirectional layers (`support → provider / coding / tui → agent → frontends`) with one composition root (`src/frontends/cli.zig`) and one agent core shared by every interface.
 
 ```
-src/main.zig            entry point → cli.run(init)
-src/cli.zig             argument parsing, composition, headless modes, utility subcommands
-src/root.zig            library surface and test aggregation
+src/main.zig                entry point → cli.run(init)
+src/root.zig                layered library surface and test aggregation
 
-Provider layer
-  src/config.zig        agent dir, auth loading (pi/mote shapes + env), presets, model resolution
-  src/http.zig          std.http client: streaming POST/SSE, plain fetch, cancellation, redirects
-  src/sse.zig           incremental SSE parser
-  src/provider.zig      provider-neutral Request/Response/Callbacks contract
-  src/completions.zig   OpenAI Chat Completions wire adapter (DeepSeek, OpenAI, OpenRouter, …)
-  src/anthropic.zig     Anthropic Messages wire adapter
+Support layer (src/support/) — leaf utilities, zero domain deps
+  src/support/json.zig      std.json.Value helpers
+  src/support/util.zig      ids, clocks, UTF-8 shaping, canonical paths
+  src/support/cancel.zig    cooperative cancellation flag
+  src/support/platform.zig  POSIX/Windows shell and process primitives
+  src/support/redact.zig    secret token patterns + environment secret values
 
-Agent runtime
-  src/agent.zig         Agent: canonical messages, loop, tools, compaction, goal verifier, hooks,
-                        sub-agents, background shells, audit, redaction, usage/cost accounting
-  src/prompt.zig        system prompt, AGENTS.md project instructions, skills catalog, tool guidance
-  src/session.zig       durable sessions, file-change snapshots, rewind, fork, list
-  src/observer.zig      JSONL event stream, single-JSON result, plain-text observer
-  src/cancel.zig        cooperative cancellation flag
-  src/skills.zig        SKILL.md discovery, frontmatter parsing, catalog + skill loader
-  src/mcp.zig           stdio MCP client, direct/deferred exposure, tool_search activation
-  src/hooks.zig         shell lifecycle hooks with JSON stdin and structured decisions
-  src/audit.zig         append-only SHA-256 hash-chained audit log + verifier
-  src/redact.zig        secret token patterns + environment secret values
+Provider layer (src/provider/) — depends only on support/
+  src/provider/config.zig       agent dir, auth loading, presets, model resolution
+  src/provider/sse.zig          incremental SSE parser
+  src/provider/http.zig         std.http client: streaming POST/SSE, plain fetch, cancellation
+  src/provider/provider.zig     provider-neutral Request/Response/Callbacks contract
+  src/provider/completions.zig  OpenAI Chat Completions wire adapter (DeepSeek, OpenAI, …)
+  src/provider/anthropic.zig    Anthropic Messages wire adapter
 
-Tools and policy
-  src/tools.zig         read, write, edit, bash, grep, glob, schema, bash capture/timeout
-  src/search.zig        recursive walker, glob matcher, grep
-  src/regex.zig         bounded backtracking regex engine (classes, anchors, groups, quantifiers)
-  src/policy.zig        permission modes, protected paths, dangerous command checks
-  src/sandbox.zig       `__sandbox` helper: macOS Seatbelt, Linux Landlock, re-exec wrapper
-  src/platform.zig      POSIX/Windows shell and process primitives
-  src/term.zig          terminal raw mode, size, key/mouse/paste decoder
+Coding domain layer (src/coding/) — depends only on support/
+  src/coding/regex.zig      bounded backtracking regex engine
+  src/coding/search.zig     recursive walker, glob matcher, grep
+  src/coding/sandbox.zig    `__sandbox` helper: macOS Seatbelt, Linux Landlock
+  src/coding/tools.zig      read, write, edit, bash, grep, glob, schema, capture/timeout
+  src/coding/policy.zig     permission modes, protected paths, dangerous command checks
+  src/coding/skills.zig     SKILL.md discovery, frontmatter parsing, catalog + loader
+  src/coding/mcp.zig        stdio MCP client, direct/deferred exposure, tool_search
+  src/coding/hooks.zig      shell lifecycle hooks with JSON stdin and structured decisions
+  src/coding/audit.zig      append-only SHA-256 hash-chained audit log + verifier
+  src/coding/prompt.zig     system prompt, AGENTS.md instructions, skills catalog
 
-Interfaces
-  src/tui.zig           full-screen TUI + slash commands + approval popup
-  src/server.zig        HTTP API, SSE event log, worker-thread sessions, embedded Web UI
-  src/web/index.html    single-page Web UI
-  src/rpc.zig           JSONL RPC over stdio (queueing, permissions, cancel)
-  src/acp.zig           Agent Client Protocol v1 server over stdio
-  src/observer.zig      headless observers
+Agent runtime layer (src/agent/) — depends on support/, provider/, coding/
+  src/agent/agent.zig       Agent: canonical messages, loop, compaction, goal verifier,
+                            sub-agents, background shells, usage/cost accounting
+  src/agent/session.zig     durable sessions, file-change snapshots, rewind, fork, list
+  src/agent/observer.zig    JSONL event stream, single-JSON result, plain-text observer
+  src/agent/approval.zig    shared thread-safe interactive approval gate (TUI/RPC/HTTP)
 
-Support
-  src/json.zig          std.json.Value helpers
-  src/util.zig          ids, clocks, UTF-8 shaping, canonical paths
+TUI toolkit layer (src/tui/) — depends only on support/
+  src/tui/term.zig          terminal raw mode, size, key/mouse/paste decoder
+  src/tui/theme.zig         Agy-inspired 256-color SGR palette + Web palette constants
+  src/tui/markdown.zig      terminal Markdown-to-ANSI renderer with escape sanitization
+  src/tui/ansi.zig          ANSI-aware cell width, truncation, padding, word wrapping
+
+Frontend shells (src/frontends/) — thin interfaces over agent/ and tui/
+  src/frontends/cli.zig         argument parsing, composition, headless modes, subcommands
+  src/frontends/tui.zig         full-screen TUI + slash palette + approval card
+  src/frontends/server.zig      HTTP API, SSE event log, worker-thread sessions, Web UI
+  src/frontends/web/index.html  embedded single-page Web UI
+  src/frontends/rpc.zig         bidirectional JSONL RPC over stdio (queueing, approvals)
+  src/frontends/acp.zig         Agent Client Protocol v1 server over stdio
 ```
 
 ## Canonical data model
@@ -76,14 +81,14 @@ Tool results for the model are wrapped in `<untrusted-data source="tool:NAME">` 
 - The **step arena** (`step_arena` in `continueTurn`) owns per-step tool inputs/outputs and request JSON. Tool results stored in history are copied into the Agent arena (`taintWrap`/`dupe`) before the step ends.
 - Provider streaming state accumulates deltas in `std.heap.c_allocator`-backed lists and materializes final blocks into the caller's arena; chunk JSON is parsed into a 64 KB fixed buffer to avoid per-token heap growth.
 - `Session` and `LiveSession` own their own arenas; strings handed to an `Agent` outlive it (the host deinitializes the Agent before its arena).
-- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit; unit and E2E tests run leak-clean.
+- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit. ReleaseFast E2E runs do not check allocator leaks.
 
 ## Concurrency
 
 - **TUI**: main thread owns input/rendering; each turn runs on one worker thread. Observer callbacks update transcript blocks under `Io.Mutex`; approval requests are serviced by the main loop with a blocking worker wait loop. Cancellation uses `std.atomic.Value(bool)` and is checked by the HTTP stream loop between chunks.
 - **Server**: one accept thread; each connection is handled by a detached thread. Each live session has a `LiveSession` worker thread (one turn at a time), an `EventLog` ring (2048 SSE frames) with per-event sequence IDs and replay, and a `resync` frame when a client falls behind. SSE connections poll the log every 80 ms and send keepalives.
 - **RPC**: main thread parses stdin; the turn runs on a worker; follow-ups queue one deep and run in the same worker; events and responses are serialized under an output mutex.
-- **ACP**: synchronous prompt handling per connection; permission requests round-trip with the client.
+- **ACP**: synchronous prompt handling blocks ordinary request dispatch during a turn. See [stdio semantics](STDIO.md).
 
 ## Agent loop
 
@@ -101,6 +106,8 @@ Timeouts (`--timeout`), `--max-turns`, and post-run `--max-cost` bound runaway r
 ## Persistence and rewind
 
 Sessions live at `<agent_dir>/sessions/<id>.json` and are written atomically (temp + rename; Windows replace fallback). Each file stores metadata, canonical messages, and base64 before/after snapshots for every `write`/`edit`. Rewinding to user message *n* truncates history to before that message and reverts later file changes in reverse order (restoring prior bytes or deleting newly created files). Forks copy messages and snapshots into a new session ID.
+
+Rewind currently truncates history before applying file changes. It does not compare current bytes with the saved after-image. Write, deletion and save failures are ignored, so counters represent attempted changes. Preserve external edits separately. See [recovery milestones](PLAN.md).
 
 ## Extending
 

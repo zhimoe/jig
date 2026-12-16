@@ -6,11 +6,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const platform = @import("platform.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const platform = @import("../support/platform.zig");
 const search = @import("search.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const Cancel = @import("../support/cancel.zig").Cancel;
 const sandbox = @import("sandbox.zig");
 
 pub const Change = struct {

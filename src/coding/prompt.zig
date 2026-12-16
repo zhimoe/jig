@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 const Io = std.Io;
-const util = @import("util.zig");
+const util = @import("../support/util.zig");
 const skills = @import("skills.zig");
 
 pub const base =
@@ -35,7 +35,7 @@ pub const summary_prompt =
 ;
 
 pub fn shellName(a: Allocator, io: Io, env: *const std.process.Environ.Map) []const u8 {
-    return @import("platform.zig").shellName(a, io, env);
+    return @import("../support/platform.zig").shellName(a, io, env);
 }
 
 pub fn build(

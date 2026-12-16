@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const util = @import("util.zig");
+const util = @import("../support/util.zig");
 
 const os_tag = builtin.target.os.tag;
 

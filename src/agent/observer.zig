@@ -4,9 +4,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const provider = @import("provider.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const provider = @import("../provider/provider.zig");
 const agent_mod = @import("agent.zig");
 
 fn writeOut(io: Io, bytes: []const u8) void {

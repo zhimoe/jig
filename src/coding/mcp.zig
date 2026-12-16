@@ -5,9 +5,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const platform = @import("platform.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const platform = @import("../support/platform.zig");
 const version = @import("build_options").version;
 
 const eql = std.mem.eql;

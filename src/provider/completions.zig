@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const json = @import("json.zig");
-const util = @import("util.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
 const sse = @import("sse.zig");
 const provider = @import("provider.zig");
 const http_mod = @import("http.zig");

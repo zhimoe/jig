@@ -6,26 +6,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const config = @import("config.zig");
-const agent_mod = @import("agent.zig");
-const provider = @import("provider.zig");
-const policy_mod = @import("policy.zig");
-const session_mod = @import("session.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
+const agent_mod = @import("../agent/agent.zig");
+const provider = @import("../provider/provider.zig");
+const policy_mod = @import("../coding/policy.zig");
+const session_mod = @import("../agent/session.zig");
+const approval_mod = @import("../agent/approval.zig");
+const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
-
-const PendingPerm = struct {
-    waiting: bool = false,
-    id: i64 = 0,
-    decided: bool = false,
-    answer: ?bool = null,
-    tool: [64]u8 = undefined,
-    tool_len: usize = 0,
-    input: [1024]u8 = undefined,
-    input_len: usize = 0,
-};
 
 const Queued = struct { id: json.Value, text: []u8 };
 
@@ -42,8 +32,8 @@ const Rpc = struct {
     worker: ?std.Thread = null,
     current_id: json.Value = .null,
     queued: ?Queued = null,
-    perm: PendingPerm = .{},
-    perm_seq: i64 = 1,
+    perm: approval_mod.Gate = .{},
+    perm_seq: u64 = 1,
     closed: bool = false,
 
     fn lock(self: *Rpc) void {
@@ -144,37 +134,10 @@ const Rpc = struct {
         self.lock();
         const pid = self.perm_seq;
         self.perm_seq += 1;
-        const tl = @min(tool.len, self.perm.tool.len);
-        @memcpy(self.perm.tool[0..tl], tool[0..tl]);
-        self.perm.tool_len = tl;
-        const il = @min(args.len, self.perm.input.len);
-        @memcpy(self.perm.input[0..il], args[0..il]);
-        self.perm.input_len = il;
-        self.perm.id = pid;
-        self.perm.answer = null;
-        self.perm.decided = false;
-        self.perm.waiting = true;
         self.unlock();
+        self.perm.arm(self.io, pid, tool, "", args);
         self.emitEvent(a, json.object(a, .{ .type = "permission", .id = pid, .tool = tool, .input = input }) catch return false);
-        while (true) {
-            self.lock();
-            if (self.perm.decided) {
-                const ans = self.perm.answer orelse false;
-                self.perm.decided = false;
-                self.perm.answer = null;
-                self.perm.waiting = false;
-                self.unlock();
-                return ans;
-            }
-            self.unlock();
-            if (self.cancel.requested()) {
-                self.lock();
-                self.perm.waiting = false;
-                self.unlock();
-                return false;
-            }
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(25), .awake) catch {};
-        }
+        return self.perm.waitDecision(self.io, &self.cancel);
     }
     fn joinWorker(self: *Rpc) void {
         self.lock();
@@ -269,15 +232,8 @@ const Rpc = struct {
         }
     }
 
-    fn answerPermission(self: *Rpc, id: i64, allow: bool) bool {
-        self.lock();
-        defer self.unlock();
-        if (self.perm.waiting and (id == 0 or self.perm.id == id)) {
-            self.perm.answer = allow;
-            self.perm.decided = true;
-            return true;
-        }
-        return false;
+    fn answerPermission(self: *Rpc, id: u64, allow: bool) bool {
+        return self.perm.resolve(self.io, id, allow);
     }
 };
 
@@ -388,17 +344,12 @@ pub fn run(ctx: anytype) u8 {
         }
         if (std.mem.eql(u8, method, "cancel")) {
             rpc.cancel.cancel();
-            rpc.lock();
-            if (rpc.perm.waiting) {
-                rpc.perm.answer = false;
-                rpc.perm.decided = true;
-            }
-            rpc.unlock();
+            rpc.perm.denyPending(io);
             rpc.respond(ta, id, json.object(ta, .{ .ok = true }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "permission")) {
-            const pid: i64 = json.intOr(params, "id", 0);
+            const pid: u64 = @intCast(@max(json.intOr(params, "id", 0), 0));
             const allow = json.boolOr(params, "allow", false);
             const ok = rpc.answerPermission(pid, allow);
             rpc.respond(ta, id, json.object(ta, .{ .ok = ok }) catch json.emptyObject());

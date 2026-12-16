@@ -8,14 +8,15 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = std.Io.net;
 const http = std.http;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const config = @import("config.zig");
-const agent_mod = @import("agent.zig");
-const provider = @import("provider.zig");
-const policy_mod = @import("policy.zig");
-const session_mod = @import("session.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
+const agent_mod = @import("../agent/agent.zig");
+const provider = @import("../provider/provider.zig");
+const policy_mod = @import("../coding/policy.zig");
+const session_mod = @import("../agent/session.zig");
+const approval_mod = @import("../agent/approval.zig");
+const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
 
 const web_ui = @embedFile("web/index.html");
@@ -94,17 +95,6 @@ const EventLog = struct {
     }
 };
 
-const PendingPerm = struct {
-    waiting: bool = false,
-    id: u64 = 0,
-    decided: bool = false,
-    answer: ?bool = null,
-    tool: [64]u8 = undefined,
-    tool_len: usize = 0,
-    input: [1024]u8 = undefined,
-    input_len: usize = 0,
-};
-
 const Server = struct {
     gpa: Allocator,
     io: Io,
@@ -141,7 +131,7 @@ const LiveSession = struct {
     mutex: Io.Mutex = .init,
     running: bool = false,
     worker: ?std.Thread = null,
-    perm: PendingPerm = .{},
+    perm: approval_mod.Gate = .{},
     created_ms: i64,
 
     fn observer(self: *LiveSession) agent_mod.Observer {
@@ -234,46 +224,17 @@ const LiveSession = struct {
         const pid = self.srv.perm_seq;
         self.srv.perm_seq += 1;
         self.srv.mutex.unlock(self.io);
-        self.mutex.lockUncancelable(self.io);
-        const tl = @min(tool.len, self.perm.tool.len);
-        @memcpy(self.perm.tool[0..tl], tool[0..tl]);
-        self.perm.tool_len = tl;
-        const il = @min(args.len, self.perm.input.len);
-        @memcpy(self.perm.input[0..il], args[0..il]);
-        self.perm.input_len = il;
-        self.perm.id = pid;
-        self.perm.answer = null;
-        self.perm.decided = false;
-        self.perm.waiting = true;
-        self.mutex.unlock(self.io);
+        self.perm.arm(self.io, pid, tool, "", args);
         _ = self.log.publish(a, json.object(a, .{
             .type = "permission",
             .id = pid,
             .tool = tool,
             .input = input,
         }) catch return false);
-        while (true) {
-            self.mutex.lockUncancelable(self.io);
-            if (self.perm.decided) {
-                const ans = self.perm.answer orelse false;
-                self.perm.decided = false;
-                self.perm.answer = null;
-                self.perm.waiting = false;
-                self.mutex.unlock(self.io);
-                return ans;
-            }
-            self.mutex.unlock(self.io);
-            if (self.cancel.requested()) {
-                self.mutex.lockUncancelable(self.io);
-                self.perm.waiting = false;
-                self.mutex.unlock(self.io);
-                return false;
-            }
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(25), .awake) catch {};
-        }
+        return self.perm.waitDecision(self.io, &self.cancel);
     }
 
-    fn onChange(ctx: ?*anyopaque, ch: @import("tools.zig").Change) void {
+    fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         self.sess.addChange(ch, self.agent.messageCount());
     }
@@ -353,23 +314,11 @@ const LiveSession = struct {
 
     fn stopTurn(self: *LiveSession) void {
         self.cancel.cancel();
-        self.mutex.lockUncancelable(self.io);
-        if (self.perm.waiting) {
-            self.perm.answer = false;
-            self.perm.decided = true;
-        }
-        self.mutex.unlock(self.io);
+        self.perm.denyPending(self.io);
     }
 
     fn answerPermission(self: *LiveSession, id: u64, allow: bool) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.perm.waiting and (id == 0 or self.perm.id == id)) {
-            self.perm.answer = allow;
-            self.perm.decided = true;
-            return true;
-        }
-        return false;
+        return self.perm.resolve(self.io, id, allow);
     }
 
     fn joinWorker(self: *LiveSession) void {

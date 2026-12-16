@@ -6,21 +6,32 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const config = @import("config.zig");
-const agent_mod = @import("agent.zig");
-const provider = @import("provider.zig");
-const tools = @import("tools.zig");
-const skills_mod = @import("skills.zig");
-const session_mod = @import("session.zig");
-const term = @import("term.zig");
-const theme = @import("theme.zig");
-const md = @import("markdown.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
+const agent_mod = @import("../agent/agent.zig");
+const provider = @import("../provider/provider.zig");
+const tools = @import("../coding/tools.zig");
+const skills_mod = @import("../coding/skills.zig");
+const session_mod = @import("../agent/session.zig");
+const approval_mod = @import("../agent/approval.zig");
+const term = @import("../tui/term.zig");
+const theme = @import("../tui/theme.zig");
+const md = @import("../tui/markdown.zig");
+const ansi = @import("../tui/ansi.zig");
+const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
 
-const esc_reset = "\x1b[0m";
+const esc_reset = ansi.esc_reset;
+const visibleWidth = ansi.visibleWidth;
+const truncateVisible = ansi.truncateVisible;
+const fitLine = ansi.fitLine;
+const padRight = ansi.padRight;
+const pushWrappedAnsi = ansi.pushWrappedAnsi;
+const pushWrappedPlain = ansi.pushWrappedPlain;
+const sgr = ansi.sgr;
+const cwrap = ansi.cwrap;
+const Approval = approval_mod.Snapshot;
 
 const spinner_frames = [_][]const u8{ "⣟", "⣯", "⣷", "⣾", "⣽", "⣻", "⢿", "⡿" };
 
@@ -92,18 +103,6 @@ const BannerInfo = struct {
     context_count: usize,
 };
 
-const Approval = struct {
-    waiting: bool = false,
-    decided: bool = false,
-    answer: ?bool = null,
-    tool: [64]u8 = undefined,
-    tool_len: usize = 0,
-    summary: [256]u8 = undefined,
-    summary_len: usize = 0,
-    input: [1024]u8 = undefined,
-    input_len: usize = 0,
-};
-
 const State = struct {
     gpa: Allocator,
     io: Io,
@@ -123,7 +122,7 @@ const State = struct {
     cost: f64 = 0,
     stream_idx: ?usize = null,
     stream_kind: ?BlockKind = null,
-    approval: Approval = .{},
+    approval: approval_mod.Gate = .{},
     turn_started_ms: i64 = 0,
     final_stop: []u8 = &.{},
 
@@ -344,35 +343,11 @@ const State = struct {
         const a = tmp.allocator();
         const summary = formatToolSummary(a, tool, input);
         const args = json.stringify(a, input) catch "";
-        self.lock();
-        const tl = @min(tool.len, self.approval.tool.len);
-        @memcpy(self.approval.tool[0..tl], tool[0..tl]);
-        self.approval.tool_len = tl;
-        const sl = @min(summary.len, self.approval.summary.len);
-        @memcpy(self.approval.summary[0..sl], summary[0..sl]);
-        self.approval.summary_len = sl;
-        const il = @min(args.len, self.approval.input.len);
-        @memcpy(self.approval.input[0..il], args[0..il]);
-        self.approval.input_len = il;
-        self.approval.answer = null;
-        self.approval.decided = false;
-        self.approval.waiting = true;
-        self.unlock();
+        self.approval.arm(self.io, 1, tool, summary, args);
         self.bump();
-        while (true) {
-            self.lock();
-            if (self.approval.decided) {
-                const ans = self.approval.answer orelse false;
-                self.approval.decided = false;
-                self.approval.answer = null;
-                self.approval.waiting = false;
-                self.unlock();
-                self.bump();
-                return ans;
-            }
-            self.unlock();
-            Io.sleep(self.io, Io.Duration.fromMilliseconds(25), .awake) catch {};
-        }
+        const ans = self.approval.waitDecision(self.io, null);
+        self.bump();
+        return ans;
     }
 
     fn observer(self: *State) agent_mod.Observer {
@@ -509,297 +484,9 @@ fn shortenHome(a: Allocator, path: []const u8, home: []const u8) []const u8 {
     return path;
 }
 
-// ---- Cell width, ANSI-aware truncation and wrapping -----------------------------------
+// ---- Mode styling ----------------------------------------------------------------------
 
-fn cellWidth(cp: u21) usize {
-    if (cp == 0) return 0;
-    if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
-    // Combining marks and zero-width joiners.
-    if ((cp >= 0x300 and cp <= 0x36f) or cp == 0x200d or (cp >= 0xfe00 and cp <= 0xfe0f)) return 0;
-    // Common wide East Asian ranges (CJK, Hangul, emoji).
-    if ((cp >= 0x1100 and cp <= 0x115f) or (cp >= 0x2e80 and cp <= 0xa4cf and cp != 0x303f) or
-        (cp >= 0xac00 and cp <= 0xd7a3) or (cp >= 0xf900 and cp <= 0xfaff) or
-        (cp >= 0xfe30 and cp <= 0xfe6f) or (cp >= 0xff00 and cp <= 0xff60) or
-        (cp >= 0xffe0 and cp <= 0xffe6) or (cp >= 0x1f300 and cp <= 0x1faff) or
-        (cp >= 0x20000 and cp <= 0x3fffd)) return 2;
-    return 1;
-}
-
-fn csiLen(s: []const u8, pos: usize) usize {
-    if (pos + 1 >= s.len or s[pos] != 0x1b or s[pos + 1] != '[') return 0;
-    var i = pos + 2;
-    while (i < s.len and !(s[i] >= 0x40 and s[i] <= 0x7e)) i += 1;
-    if (i < s.len) return (i - pos) + 1;
-    return s.len - pos;
-}
-
-fn visibleWidth(s: []const u8) usize {
-    var w: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == 0x1b) {
-            const cl = csiLen(s, i);
-            i += if (cl > 0) cl else 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + len, s.len);
-        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(s[i..end]) catch 0xfffd) else s[i];
-        w += cellWidth(cp);
-        i = end;
-    }
-    return w;
-}
-
-fn truncateVisible(a: Allocator, s: []const u8, max: usize) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    var w: usize = 0;
-    var i: usize = 0;
-    var saw_ansi = false;
-    var truncated = false;
-    while (i < s.len) {
-        if (s[i] == 0x1b) {
-            const cl = csiLen(s, i);
-            if (cl > 0) {
-                try out.appendSlice(a, s[i .. i + cl]);
-                saw_ansi = true;
-                i += cl;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + len, s.len);
-        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(s[i..end]) catch 0xfffd) else s[i];
-        const cw = cellWidth(cp);
-        if (w + cw > max) {
-            truncated = true;
-            break;
-        }
-        try out.appendSlice(a, s[i..end]);
-        w += cw;
-        i = end;
-    }
-    if (saw_ansi and truncated) try out.appendSlice(a, esc_reset);
-    return out.toOwnedSlice(a);
-}
-
-fn fitLine(a: Allocator, s: []const u8, max: usize) ![]const u8 {
-    if (visibleWidth(s) <= max) return s;
-    if (max <= 1) return truncateVisible(a, s, max);
-    const head = try truncateVisible(a, s, max - 1);
-    return a.print("{s}…", .{head});
-}
-
-fn padRight(a: Allocator, s: []const u8, width: usize) ![]u8 {
-    const vw = visibleWidth(s);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    try out.appendSlice(a, s);
-    if (vw < width) try out.appendNTimes(a, ' ', width - vw);
-    return out.toOwnedSlice(a);
-}
-
-/// Wraps ANSI-styled text into screen lines, preserving active SGR state across
-/// wrapped continuations and breaking cleanly at word boundaries when possible.
-fn pushWrappedAnsi(
-    a: Allocator,
-    out: *std.ArrayList([]const u8),
-    text: []const u8,
-    width: usize,
-    first_prefix: []const u8,
-    cont_prefix: []const u8,
-    line_suffix: []const u8,
-) !void {
-    const w = @max(width, 12);
-    const first_pw = visibleWidth(first_prefix);
-    const cont_pw = visibleWidth(cont_prefix);
-
-    var line_it = std.mem.splitScalar(u8, text, '\n');
-    var first_para_line = true;
-    while (line_it.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const prefix = if (first_para_line) first_prefix else cont_prefix;
-        const pw = if (first_para_line) first_pw else cont_pw;
-        first_para_line = false;
-
-        if (line.len == 0) {
-            if (line_suffix.len > 0) {
-                try out.append(a, try a.print("{s}{s}", .{ prefix, line_suffix }));
-            } else {
-                try out.append(a, try a.dupe(u8, prefix));
-            }
-            continue;
-        }
-
-        var buf: std.ArrayList(u8) = .empty;
-        var active_sgr: [64]u8 = undefined;
-        var active_len: usize = 0;
-
-        try buf.appendSlice(a, prefix);
-        var col: usize = pw;
-        var pos: usize = 0;
-        var last_break_buf: usize = 0;
-        var last_break_pos: usize = 0;
-        var last_break_col: usize = 0;
-        var last_break_sgr: [64]u8 = undefined;
-        var last_break_sgr_len: usize = 0;
-
-        while (pos < line.len) {
-            if (line[pos] == 0x1b) {
-                const cl = csiLen(line, pos);
-                if (cl > 0) {
-                    const seq = line[pos .. pos + cl];
-                    try buf.appendSlice(a, seq);
-                    if (seq[seq.len - 1] == 'm') {
-                        if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
-                            active_len = 0;
-                        } else if (active_len + seq.len <= active_sgr.len) {
-                            @memcpy(active_sgr[active_len..][0..seq.len], seq);
-                            active_len += seq.len;
-                        } else if (seq.len <= active_sgr.len) {
-                            @memcpy(active_sgr[0..seq.len], seq);
-                            active_len = seq.len;
-                        }
-                    }
-                    pos += cl;
-                } else {
-                    pos += 1;
-                }
-                continue;
-            }
-
-            if (line[pos] == '\t') {
-                const spaces = 4 - (col % 4);
-                if (col + spaces > w and col > pw) {
-                    if (active_len > 0) try buf.appendSlice(a, esc_reset);
-                    if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
-                    try out.append(a, try buf.toOwnedSlice(a));
-                    buf = .empty;
-                    try buf.appendSlice(a, cont_prefix);
-                    if (active_len > 0) try buf.appendSlice(a, active_sgr[0..active_len]);
-                    col = cont_pw;
-                    last_break_buf = 0;
-                } else {
-                    try buf.appendNTimes(a, ' ', spaces);
-                    col += spaces;
-                }
-                pos += 1;
-                continue;
-            }
-
-            const len = std.unicode.utf8ByteSequenceLength(line[pos]) catch 1;
-            const end = @min(pos + len, line.len);
-            const cp: u21 = if (len > 1 and end == pos + len) (util.decodeUtf8(line[pos..end]) catch 0xfffd) else line[pos];
-            const cw = cellWidth(cp);
-
-            if (col + cw > w and col > pw) {
-                // Soft word-wrap if we saw a space past the midpoint of the line.
-                const min_break_col = pw + (w -| pw) / 3;
-                if (last_break_buf > 0 and last_break_col >= min_break_col) {
-                    buf.shrinkRetainingCapacity(last_break_buf);
-                    if (last_break_sgr_len > 0) try buf.appendSlice(a, esc_reset);
-                    if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
-                    try out.append(a, try buf.toOwnedSlice(a));
-                    buf = .empty;
-                    try buf.appendSlice(a, cont_prefix);
-                    if (last_break_sgr_len > 0) try buf.appendSlice(a, last_break_sgr[0..last_break_sgr_len]);
-                    @memcpy(active_sgr[0..last_break_sgr_len], last_break_sgr[0..last_break_sgr_len]);
-                    active_len = last_break_sgr_len;
-                    col = cont_pw;
-                    pos = last_break_pos;
-                    last_break_buf = 0;
-                    continue;
-                }
-                if (active_len > 0) try buf.appendSlice(a, esc_reset);
-                if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
-                try out.append(a, try buf.toOwnedSlice(a));
-                buf = .empty;
-                try buf.appendSlice(a, cont_prefix);
-                if (active_len > 0) try buf.appendSlice(a, active_sgr[0..active_len]);
-                col = cont_pw;
-                last_break_buf = 0;
-            }
-
-            if (cp == ' ') {
-                last_break_buf = buf.items.len;
-                last_break_pos = end;
-                last_break_col = col;
-                @memcpy(last_break_sgr[0..active_len], active_sgr[0..active_len]);
-                last_break_sgr_len = active_len;
-            }
-
-            try buf.appendSlice(a, line[pos..end]);
-            col += cw;
-            pos = end;
-        }
-        if (active_len > 0) try buf.appendSlice(a, esc_reset);
-        if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
-        try out.append(a, try buf.toOwnedSlice(a));
-    }
-}
-
-/// Plain text wrapping used exclusively for the input composer & cursor math.
-fn pushWrappedPlain(a: Allocator, out: *std.ArrayList([]const u8), text: []const u8, width: usize, first_prefix: []const u8, cont_prefix: []const u8) !void {
-    const w = @max(width, 8);
-    const first_pw = visibleWidth(first_prefix);
-    const cont_pw = visibleWidth(cont_prefix);
-    var line_it = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    while (line_it.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const prefix = if (first) first_prefix else cont_prefix;
-        const pw = if (first) first_pw else cont_pw;
-        first = false;
-        if (line.len == 0) {
-            try out.append(a, try a.dupe(u8, prefix));
-            continue;
-        }
-        var buf: std.ArrayList(u8) = .empty;
-        try buf.appendSlice(a, prefix);
-        var col: usize = pw;
-        var pos: usize = 0;
-        while (pos < line.len) {
-            if (line[pos] == '\t') {
-                const spaces = 4 - (col % 4);
-                try buf.appendNTimes(a, ' ', spaces);
-                col += spaces;
-                pos += 1;
-                continue;
-            }
-            const len = std.unicode.utf8ByteSequenceLength(line[pos]) catch 1;
-            const end = @min(pos + len, line.len);
-            const cp: u21 = if (len > 1 and end == pos + len) (util.decodeUtf8(line[pos..end]) catch 0xfffd) else line[pos];
-            const cw = cellWidth(cp);
-            if (col + cw > w and col > pw) {
-                try out.append(a, try buf.toOwnedSlice(a));
-                buf = .empty;
-                try buf.appendSlice(a, cont_prefix);
-                col = cont_pw;
-            }
-            try buf.appendSlice(a, line[pos..end]);
-            col += cw;
-            pos = end;
-        }
-        try out.append(a, try buf.toOwnedSlice(a));
-    }
-}
-
-// ---- SGR helpers -----------------------------------------------------------------------
-
-fn sgr(color: bool, code: []const u8) []const u8 {
-    if (!color or code.len == 0) return "";
-    return code;
-}
-
-fn cwrap(a: Allocator, color: bool, code: []const u8, text: []const u8) []const u8 {
-    if (!color or code.len == 0) return text;
-    return a.print("\x1b[{s}{s}\x1b[0m", .{ code, text }) catch text;
-}
-
-fn modeColor(mode: @import("policy.zig").Mode) []const u8 {
+fn modeColor(mode: @import("../coding/policy.zig").Mode) []const u8 {
     return switch (mode) {
         .auto => theme.sgr.accent,
         .plan => theme.sgr.accent2,
@@ -1218,7 +905,7 @@ fn handleSlash(app: *App, line: []const u8) void {
             app.state.addBlock(.info, "mode", a.print("Permission mode: {s}", .{@tagName(app.agent.mode)}) catch "");
             return;
         }
-        const m = @import("policy.zig").parseMode(arg) orelse {
+        const m = @import("../coding/policy.zig").parseMode(arg) orelse {
             app.state.addBlock(.err, "", "unknown mode; use ask, auto, plan or yolo");
             return;
         };
@@ -2175,7 +1862,7 @@ fn render(app: *App, frame: u32) void {
     tout = app.state.tokens_out;
     cost = app.state.cost;
     tstart = app.state.turn_started_ms;
-    if (app.state.approval.waiting) approval_copy = app.state.approval;
+    approval_copy = app.state.approval.snapshot(app.io);
 
     for (app.state.blocks.items) |*b| {
         switch (b.kind) {
@@ -2626,44 +2313,30 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         const was_dirty = app.dirty;
         app.dirty = false;
 
-        var approval_active = false;
-        var running = false;
-        {
+        const approval_active = state.approval.isWaiting(io);
+        const running = blk: {
             state.lock();
-            approval_active = state.approval.waiting;
-            running = state.running;
-            state.unlock();
-        }
+            defer state.unlock();
+            break :blk state.running;
+        };
 
         if (approval_active) {
             switch (key) {
                 .rune => |cp| {
                     if (cp == 'y' or cp == 'Y') {
-                        state.lock();
-                        state.approval.answer = true;
-                        state.approval.decided = true;
-                        state.unlock();
+                        _ = state.approval.resolve(io, 0, true);
                         app.dirty = true;
                     } else if (cp == 'n' or cp == 'N') {
-                        state.lock();
-                        state.approval.answer = false;
-                        state.approval.decided = true;
-                        state.unlock();
+                        _ = state.approval.resolve(io, 0, false);
                         app.dirty = true;
                     }
                 },
                 .enter => {
-                    state.lock();
-                    state.approval.answer = true;
-                    state.approval.decided = true;
-                    state.unlock();
+                    _ = state.approval.resolve(io, 0, true);
                     app.dirty = true;
                 },
                 .esc, .ctrl_c => {
-                    state.lock();
-                    state.approval.answer = false;
-                    state.approval.decided = true;
-                    state.unlock();
+                    _ = state.approval.resolve(io, 0, false);
                     app.dirty = true;
                 },
                 else => {},
@@ -2682,7 +2355,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             .newline => insertRune(&app, '\n'),
             .tab => completeSlash(&app),
             .shift_tab => {
-                const next: @import("policy.zig").Mode = switch (app.agent.mode) {
+                const next: @import("../coding/policy.zig").Mode = switch (app.agent.mode) {
                     .ask => .auto,
                     .auto => .plan,
                     .plan => .yolo,

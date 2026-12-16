@@ -4,9 +4,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const util = @import("util.zig");
+const util = @import("../support/util.zig");
 const regex = @import("regex.zig");
-const json = @import("json.zig");
+const json = @import("../support/json.zig");
 
 const max_file_bytes: usize = 8 << 20;
 const max_files: usize = 20_000;

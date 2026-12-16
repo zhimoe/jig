@@ -5,9 +5,9 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const redact = @import("redact.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const redact = @import("../support/redact.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const zero_hash: [64]u8 = @splat('0');

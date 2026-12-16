@@ -5,13 +5,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const json = @import("json.zig");
-const util = @import("util.zig");
-const config = @import("config.zig");
-const agent_mod = @import("agent.zig");
-const provider = @import("provider.zig");
-const session_mod = @import("session.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
+const agent_mod = @import("../agent/agent.zig");
+const provider = @import("../provider/provider.zig");
+const session_mod = @import("../agent/session.zig");
+const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
 
 const AcpSession = struct {
@@ -329,7 +329,7 @@ pub fn run(ctx: anytype) u8 {
         if (std.mem.eql(u8, method, "session/set_mode")) {
             const sid = json.str(params, "sessionId");
             if (sessions.get(sid)) |cs| {
-                const m = @import("policy.zig").parseMode(json.str(params, "modeId")) orelse .ask;
+                const m = @import("../coding/policy.zig").parseMode(json.str(params, "modeId")) orelse .ask;
                 cs.agent.mode = m;
             }
             if (id_opt) |id| acp.sendResult(ta, id, json.object(ta, .{}) catch json.emptyObject());

@@ -5,14 +5,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
-const json = @import("json.zig");
-const util = @import("util.zig");
-const config = @import("config.zig");
-const agent_mod = @import("agent.zig");
-const observer_mod = @import("observer.zig");
-const skills_mod = @import("skills.zig");
-const mcp_mod = @import("mcp.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
+const agent_mod = @import("../agent/agent.zig");
+const observer_mod = @import("../agent/observer.zig");
+const skills_mod = @import("../coding/skills.zig");
+const mcp_mod = @import("../coding/mcp.zig");
+const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
 
 pub const help_text =
@@ -664,7 +664,7 @@ fn validateOutputSchema(a: Allocator, text: []const u8, schema_path: []const u8,
 const SessionHook = struct {
     sess: *session_mod.Session,
     agent: *agent_mod.Agent,
-    fn onChange(ctx: ?*anyopaque, ch: @import("tools.zig").Change) void {
+    fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *SessionHook = @ptrCast(@alignCast(ctx.?));
         self.sess.addChange(ch, self.agent.messageCount());
     }
@@ -819,10 +819,10 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
 const rpc_mod = @import("rpc.zig");
 const acp_mod = @import("acp.zig");
 const server_mod = @import("server.zig");
-const session_mod = @import("session.zig");
-const sandbox_mod = @import("sandbox.zig");
-const audit_mod = @import("audit.zig");
-const term = @import("term.zig");
+const session_mod = @import("../agent/session.zig");
+const sandbox_mod = @import("../coding/sandbox.zig");
+const audit_mod = @import("../coding/audit.zig");
+const term = @import("../tui/term.zig");
 
 fn lowerDup(a: Allocator, s: []const u8) []const u8 {
     const out = a.alloc(u8, s.len) catch return s;

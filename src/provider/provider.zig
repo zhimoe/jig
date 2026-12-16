@@ -2,9 +2,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const json = @import("json.zig");
+const json = @import("../support/json.zig");
 const config = @import("config.zig");
-const Cancel = @import("cancel.zig").Cancel;
+const Cancel = @import("../support/cancel.zig").Cancel;
 const http_mod = @import("http.zig");
 pub const completions = @import("completions.zig");
 pub const anthropic = @import("anthropic.zig");

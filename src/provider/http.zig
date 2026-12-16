@@ -5,11 +5,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
-const json = @import("json.zig");
-const util = @import("util.zig");
+const json = @import("../support/json.zig");
+const util = @import("../support/util.zig");
 const sse = @import("sse.zig");
 const version = @import("build_options").version;
-const Cancel = @import("cancel.zig").Cancel;
+const Cancel = @import("../support/cancel.zig").Cancel;
 
 pub const Header = http.Header;
 pub const user_agent = "jig/" ++ version;
