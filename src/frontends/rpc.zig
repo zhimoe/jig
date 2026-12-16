@@ -17,12 +17,49 @@ const approval_mod = @import("../agent/approval.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
 const version = @import("build_options").version;
 
-const Queued = struct { id: json.Value, text: []u8 };
+const OwnedImage = struct {
+    media_type: []u8,
+    data: []u8,
+};
+
+fn freeOwnedImages(gpa: Allocator, imgs: []OwnedImage) void {
+    for (imgs) |im| {
+        gpa.free(im.media_type);
+        gpa.free(im.data);
+    }
+    if (imgs.len > 0) gpa.free(imgs);
+}
+
+fn cloneOwnedImages(gpa: Allocator, imgs: []const provider.ImageAttachment) Allocator.Error![]OwnedImage {
+    if (imgs.len == 0) return &.{};
+    const out = try gpa.alloc(OwnedImage, imgs.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |im| {
+            gpa.free(im.media_type);
+            gpa.free(im.data);
+        }
+        gpa.free(out);
+    }
+    for (imgs) |im| {
+        const mt = try gpa.dupe(u8, im.media_type);
+        errdefer gpa.free(mt);
+        const dt = try gpa.dupe(u8, im.data);
+        out[n] = .{ .media_type = mt, .data = dt };
+        n += 1;
+    }
+    return out;
+}
+
+const Queued = struct {
+    id_json: []u8,
+    text: []u8,
+    images: []OwnedImage = &.{},
+};
 
 const Rpc = struct {
     gpa: Allocator,
     io: Io,
-    arena: std.heap.ArenaAllocator,
     agent: *agent_mod.Agent,
     session: ?*session_mod.Session,
     cancel: Cancel = .{},
@@ -30,7 +67,6 @@ const Rpc = struct {
     out_mutex: Io.Mutex = .init,
     running: bool = false,
     worker: ?std.Thread = null,
-    current_id: json.Value = .null,
     queued: ?Queued = null,
     perm: approval_mod.Gate = .{},
     perm_seq: u64 = 1,
@@ -41,6 +77,12 @@ const Rpc = struct {
     }
     fn unlock(self: *Rpc) void {
         self.mutex.unlock(self.io);
+    }
+
+    fn isBusy(self: *Rpc) bool {
+        self.lock();
+        defer self.unlock();
+        return self.running or self.queued != null;
     }
 
     fn emitValue(self: *Rpc, a: Allocator, v: json.Value) void {
@@ -136,9 +178,15 @@ const Rpc = struct {
         self.perm_seq += 1;
         self.unlock();
         self.perm.arm(self.io, pid, tool, "", args);
-        self.emitEvent(a, json.object(a, .{ .type = "permission", .id = pid, .tool = tool, .input = input }) catch return false);
-        return self.perm.waitDecision(self.io, &self.cancel);
+        self.emitEvent(a, json.object(a, .{ .type = "permission", .id = pid, .tool = tool, .input = input }) catch {
+            self.perm.denyPending(self.io);
+            return false;
+        });
+        const allow = self.perm.waitDecision(self.io, &self.cancel);
+        if (self.cancel.requested()) return false;
+        return allow;
     }
+
     fn joinWorker(self: *Rpc) void {
         self.lock();
         const w = self.worker;
@@ -147,30 +195,59 @@ const Rpc = struct {
         if (w) |t| t.join();
     }
 
-    fn startWorker(self: *Rpc, id: json.Value, text: []const u8) bool {
+    fn stopAll(self: *Rpc) void {
+        self.lock();
+        self.closed = true;
+        if (self.queued) |q| {
+            self.gpa.free(q.id_json);
+            self.gpa.free(q.text);
+            freeOwnedImages(self.gpa, q.images);
+            self.queued = null;
+        }
+        self.unlock();
+        self.cancel.cancel();
+        self.perm.denyPending(self.io);
+        self.joinWorker();
+    }
+
+    fn startWorker(self: *Rpc, id_json: []u8, text: []const u8, images: []const provider.ImageAttachment) bool {
         self.lock();
         if (self.running) {
             self.unlock();
+            self.gpa.free(id_json);
             return false;
         }
         self.running = true;
-        self.current_id = id;
         self.cancel.reset();
         self.unlock();
         const job = self.gpa.create(Job) catch {
+            self.gpa.free(id_json);
             self.lock();
             self.running = false;
             self.unlock();
             return false;
         };
-        job.* = .{ .rpc = self, .text = self.gpa.dupe(u8, text) catch {
+        const owned_text = self.gpa.dupe(u8, text) catch {
+            self.gpa.free(id_json);
             self.gpa.destroy(job);
             self.lock();
             self.running = false;
             self.unlock();
             return false;
-        } };
+        };
+        const owned_imgs = cloneOwnedImages(self.gpa, images) catch {
+            self.gpa.free(owned_text);
+            self.gpa.free(id_json);
+            self.gpa.destroy(job);
+            self.lock();
+            self.running = false;
+            self.unlock();
+            return false;
+        };
+        job.* = .{ .rpc = self, .id_json = id_json, .text = owned_text, .images = owned_imgs };
         const t = std.Thread.spawn(.{}, workerMain, .{job}) catch {
+            freeOwnedImages(self.gpa, job.images);
+            self.gpa.free(job.id_json);
             self.gpa.free(job.text);
             self.gpa.destroy(job);
             self.lock();
@@ -184,50 +261,72 @@ const Rpc = struct {
         return true;
     }
 
-    const Job = struct { rpc: *Rpc, text: []u8 };
+    const Job = struct { rpc: *Rpc, id_json: []u8, text: []u8, images: []OwnedImage };
 
     fn workerMain(job: *Job) void {
         const self = job.rpc;
         const gpa = self.gpa;
+        var id_json = job.id_json;
         var text = job.text;
-        var id = self.current_id;
+        var imgs = job.images;
         defer gpa.destroy(job);
         while (true) {
-            const result = self.agent.runTurn(text);
+            var img_buf: [provider.max_images_per_prompt]provider.ImageAttachment = undefined;
+            const img_n = @min(imgs.len, img_buf.len);
+            for (0..img_n) |i| img_buf[i] = .{ .media_type = imgs[i].media_type, .data = imgs[i].data };
+            const result = self.agent.runTurnWithImages(text, img_buf[0..img_n]);
+            freeOwnedImages(gpa, imgs);
             gpa.free(text);
             if (self.session) |s| {
                 s.syncMessages(self.agent.messages.items);
                 s.save() catch {};
             }
-            {
-                var tmp: std.heap.ArenaAllocator = .init(gpa);
-                defer tmp.deinit();
-                const a = tmp.allocator();
-                const id_copy = json.clone(a, id) catch json.Value.null;
-                self.respond(a, id_copy, json.object(a, .{
-                    .stop_reason = result.stop_reason,
-                    .@"error" = if (result.err.len > 0) result.err else null,
-                    .final_text = result.final_text,
-                    .steps = result.steps,
-                    .tokens_in = result.tokens_in,
-                    .tokens_out = result.tokens_out,
-                    .cost_usd = result.cost_usd,
-                }) catch json.emptyObject());
-            }
-            // Pick up a queued follow-up, if any.
+
+            // Prepare response in a thread-local arena before releasing `running`
+            // so the caller never observes a transient busy state right after
+            // receiving the final response.
+            var tmp: std.heap.ArenaAllocator = .init(gpa);
+            const a = tmp.allocator();
+            const id_val = json.parse(a, id_json) catch json.Value.null;
+            gpa.free(id_json);
+            const resp_obj = json.object(a, .{
+                .stop_reason = result.stop_reason,
+                .@"error" = if (result.err.len > 0) result.err else null,
+                .final_text = result.final_text,
+                .steps = result.steps,
+                .tokens_in = result.tokens_in,
+                .tokens_out = result.tokens_out,
+                .cost_usd = result.cost_usd,
+            }) catch json.emptyObject();
+
             self.lock();
-            const q = self.queued;
-            self.queued = null;
-            if (q) |qq| {
-                id = qq.id;
-                self.current_id = id;
-                text = qq.text;
+            const next = if (!self.closed) self.queued else null;
+            if (self.closed) {
+                if (self.queued) |q| {
+                    gpa.free(q.id_json);
+                    gpa.free(q.text);
+                    freeOwnedImages(gpa, q.images);
+                    self.queued = null;
+                }
+            } else {
+                self.queued = null;
+            }
+            if (next == null) {
+                self.running = false;
+            } else {
                 self.cancel.reset();
-                self.unlock();
+            }
+            self.unlock();
+
+            self.respond(a, id_val, resp_obj);
+            tmp.deinit();
+
+            if (next) |qq| {
+                id_json = qq.id_json;
+                text = qq.text;
+                imgs = qq.images;
                 continue;
             }
-            self.running = false;
-            self.unlock();
             break;
         }
     }
@@ -242,24 +341,18 @@ pub fn run(ctx: anytype) u8 {
     // ctx.gpa is a single-threaded arena, so use a thread-safe allocator here.
     const gpa: Allocator = std.heap.c_allocator;
     const io = ctx.io;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
 
-    var session: ?*session_mod.Session = null;
-    var agent: *agent_mod.Agent = undefined;
     var rpc: Rpc = .{
         .gpa = gpa,
         .io = io,
-        .arena = arena,
         .agent = undefined,
         .session = null,
     };
     // Initialize session and agent after rpc is placed so cancel pointer is stable.
     if (!ctx.settings.no_session) {
-        session = session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, "rpc session") catch null;
+        rpc.session = session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, "rpc session") catch null;
     }
-    agent = agent_mod.Agent.init(.{
+    const agent = agent_mod.Agent.init(.{
         .gpa = gpa,
         .io = io,
         .env = ctx.env,
@@ -269,15 +362,15 @@ pub fn run(ctx: anytype) u8 {
         .settings = ctx.settings,
         .model = ctx.model,
     }, &rpc.cancel) catch |e| {
+        if (rpc.session) |s| s.deinit();
         _ = std.Io.File.stderr().writeStreamingAll(io, "jig rpc: cannot initialize agent: ") catch {};
         _ = std.Io.File.stderr().writeStreamingAll(io, @errorName(e)) catch {};
         _ = std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
         return 1;
     };
     rpc.agent = agent;
-    rpc.session = session;
     defer agent.deinit();
-    defer if (session) |s| s.deinit();
+    defer if (rpc.session) |s| s.deinit();
     agent.observer = rpc.observer();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
@@ -304,42 +397,79 @@ pub fn run(ctx: anytype) u8 {
                 .name = "jig",
                 .version = version,
                 .protocol = "jig-rpc/1",
-                .capabilities = .{ .streaming = true, .tools = true, .sessions = true, .permissions = true, .followup_queue = true, .cancel = true },
-                .model = .{ .provider = agent.model.provider, .id = agent.model.id },
+                .capabilities = .{ .streaming = true, .tools = true, .sessions = true, .permissions = true, .followup_queue = true, .cancel = true, .images = agent.model.vision },
+                .model = .{ .provider = agent.model.provider, .id = agent.model.id, .vision = agent.model.vision },
             }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "prompt")) {
-            if (text.len == 0) {
+            var imgs: std.ArrayList(provider.ImageAttachment) = .empty;
+            var img_err: ?[]const u8 = null;
+            for (json.arr(params, "images")) |iv| {
+                if (imgs.items.len >= provider.max_images_per_prompt) {
+                    img_err = "too many image attachments (max 4)";
+                    break;
+                }
+                const mime = if (json.str(iv, "media_type").len > 0) json.str(iv, "media_type") else json.str(iv, "mimeType");
+                const data = json.str(iv, "data");
+                provider.validateImageAttachment(mime, data) catch |e| {
+                    img_err = @errorName(e);
+                    break;
+                };
+                imgs.append(ta, .{ .media_type = mime, .data = data }) catch {};
+            }
+            if (img_err) |emsg| {
+                rpc.respondErr(ta, id, emsg);
+                continue;
+            }
+            if (text.len == 0 and imgs.items.len == 0) {
                 rpc.respondErr(ta, id, "text is required");
                 continue;
             }
             // If idle and joined old worker, start immediately; otherwise queue one follow-up.
-            const done = blk: {
+            const idle = blk: {
                 rpc.lock();
                 defer rpc.unlock();
                 break :blk !rpc.running;
             };
-            if (done) rpc.joinWorker();
-            const started = if (done) rpc.startWorker(json.clone(a, id) catch json.Value.null, text) else false;
-            if (started) {
-                rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .accepted = true }) catch return 1);
-            } else {
-                rpc.lock();
-                if (rpc.queued != null) {
-                    rpc.unlock();
-                    rpc.respondErr(ta, id, "busy: a turn is running and a follow-up is already queued");
-                    continue;
-                }
-                const owned = gpa.dupe(u8, text) catch {
-                    rpc.unlock();
+            if (idle) rpc.joinWorker();
+            if (idle) {
+                const id_json = json.stringify(gpa, id) catch {
                     rpc.respondErr(ta, id, "out of memory");
                     continue;
                 };
-                rpc.queued = .{ .id = json.clone(agent.arena.allocator(), id) catch json.Value.null, .text = owned };
-                rpc.unlock();
-                rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .queued = true }) catch return 1);
+                if (rpc.startWorker(id_json, text, imgs.items)) {
+                    rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .accepted = true }) catch return 1);
+                    continue;
+                }
             }
+            rpc.lock();
+            if (rpc.queued != null) {
+                rpc.unlock();
+                rpc.respondErr(ta, id, "busy: a turn is running and a follow-up is already queued");
+                continue;
+            }
+            const id_json = json.stringify(gpa, id) catch {
+                rpc.unlock();
+                rpc.respondErr(ta, id, "out of memory");
+                continue;
+            };
+            const owned = gpa.dupe(u8, text) catch {
+                gpa.free(id_json);
+                rpc.unlock();
+                rpc.respondErr(ta, id, "out of memory");
+                continue;
+            };
+            const owned_imgs = cloneOwnedImages(gpa, imgs.items) catch {
+                gpa.free(owned);
+                gpa.free(id_json);
+                rpc.unlock();
+                rpc.respondErr(ta, id, "out of memory");
+                continue;
+            };
+            rpc.queued = .{ .id_json = id_json, .text = owned, .images = owned_imgs };
+            rpc.unlock();
+            rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .queued = true }) catch return 1);
             continue;
         }
         if (std.mem.eql(u8, method, "cancel")) {
@@ -367,7 +497,7 @@ pub fn run(ctx: anytype) u8 {
                 .mode = @tagName(agent.mode),
                 .messages = agent.messageCount(),
                 .usage = .{ .input = agent.usage_in, .output = agent.usage_out, .cache_read = agent.usage_cache_read, .cost_usd = agent.usage_cost },
-                .session_id = if (session) |s| s.id else null,
+                .session_id = if (rpc.session) |s| s.id else null,
                 .skills = agent.skills.list.items.len,
                 .mcp_servers = agent.mcp.servers.items.len,
             }) catch json.emptyObject());
@@ -378,22 +508,23 @@ pub fn run(ctx: anytype) u8 {
                 rpc.respondErr(ta, id, "invalid mode");
                 continue;
             };
+            if (rpc.isBusy()) {
+                rpc.respondErr(ta, id, "session is busy");
+                continue;
+            }
+            rpc.joinWorker();
             agent.mode = m;
             rpc.respond(ta, id, json.object(ta, .{ .ok = true, .mode = @tagName(m) }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "compact")) {
-            const running = blk: {
-                rpc.lock();
-                defer rpc.unlock();
-                break :blk rpc.running;
-            };
-            if (running) {
+            if (rpc.isBusy()) {
                 rpc.respondErr(ta, id, "session is busy");
                 continue;
             }
+            rpc.joinWorker();
             const did = agent.compact();
-            if (session) |s| {
+            if (rpc.session) |s| {
                 s.syncMessages(agent.messages.items);
                 s.save() catch {};
             }
@@ -401,17 +532,23 @@ pub fn run(ctx: anytype) u8 {
             continue;
         }
         if (std.mem.eql(u8, method, "new_session")) {
-            if (session) |s| s.deinit();
-            session = session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, agent.model.id, "rpc session") catch null;
-            rpc.session = session;
+            if (rpc.isBusy()) {
+                rpc.respondErr(ta, id, "session is busy");
+                continue;
+            }
+            rpc.joinWorker();
+            if (rpc.session) |s| s.deinit();
+            rpc.session = if (!ctx.settings.no_session)
+                session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, agent.model.id, "rpc session") catch null
+            else
+                null;
             agent.resetConversation();
-            rpc.respond(ta, id, json.object(ta, .{ .ok = true, .session_id = if (session) |s| s.id else null }) catch json.emptyObject());
+            rpc.respond(ta, id, json.object(ta, .{ .ok = true, .session_id = if (rpc.session) |s| s.id else null }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "shutdown") or std.mem.eql(u8, method, "exit")) {
+            rpc.stopAll();
             rpc.respond(ta, id, json.object(ta, .{ .ok = true }) catch json.emptyObject());
-            rpc.cancel.cancel();
-            rpc.joinWorker();
             return 0;
         }
         if (std.mem.eql(u8, method, "help")) {
@@ -420,6 +557,6 @@ pub fn run(ctx: anytype) u8 {
         }
         rpc.respondErr(ta, id, "unknown method");
     }
-    rpc.joinWorker();
+    rpc.stopAll();
     return 0;
 }

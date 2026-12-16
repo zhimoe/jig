@@ -237,18 +237,36 @@ const LiveSession = struct {
 
     fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
-        self.sess.addChange(ch, self.agent.messageCount());
+        self.sess.addChangeWithId(ch, self.agent.messageCount(), self.agent.lastMessageId(), self.agent.lastChangeId());
     }
 
-    const Job = struct { self: *LiveSession, text: []u8 };
+    const OwnedImage = struct {
+        media_type: []u8,
+        data: []u8,
+    };
+
+    const Job = struct { self: *LiveSession, text: []u8, images: []OwnedImage };
+
+    fn freeOwnedImages(gpa: Allocator, imgs: []OwnedImage) void {
+        for (imgs) |im| {
+            gpa.free(im.media_type);
+            gpa.free(im.data);
+        }
+        if (imgs.len > 0) gpa.free(imgs);
+    }
 
     fn workerMain(job: *Job) void {
         const self = job.self;
         const gpa = self.gpa;
         const text = job.text;
+        const owned_imgs = job.images;
+        defer freeOwnedImages(gpa, owned_imgs);
         defer gpa.free(text);
         defer gpa.destroy(job);
-        _ = self.agent.runTurn(text);
+        var img_buf: [provider.max_images_per_prompt]provider.ImageAttachment = undefined;
+        const img_n = @min(owned_imgs.len, img_buf.len);
+        for (0..img_n) |i| img_buf[i] = .{ .media_type = owned_imgs[i].media_type, .data = owned_imgs[i].data };
+        _ = self.agent.runTurnWithImages(text, img_buf[0..img_n]);
         self.sess.syncMessages(self.agent.messages.items);
         self.sess.save() catch {};
         self.mutex.lockUncancelable(self.io);
@@ -256,7 +274,7 @@ const LiveSession = struct {
         self.mutex.unlock(self.io);
     }
 
-    fn startPrompt(self: *LiveSession, text: []const u8) bool {
+    fn startPrompt(self: *LiveSession, text: []const u8, images: []const provider.ImageAttachment) bool {
         if (self.sess.messages.items.len == 0) {
             const sa = self.sess.arena.allocator();
             const t = util.firstLine(std.mem.trim(u8, text, " \t\r\n"), 72);
@@ -286,14 +304,53 @@ const LiveSession = struct {
             self.mutex.unlock(self.io);
             return false;
         };
-        job.* = .{ .self = self, .text = self.gpa.dupe(u8, text) catch {
+        const owned_text = self.gpa.dupe(u8, text) catch {
             self.gpa.destroy(job);
             self.mutex.lockUncancelable(self.io);
             self.running = false;
             self.mutex.unlock(self.io);
             return false;
-        } };
+        };
+        var owned_imgs: []OwnedImage = &.{};
+        if (images.len > 0) {
+            owned_imgs = self.gpa.alloc(OwnedImage, images.len) catch {
+                self.gpa.free(owned_text);
+                self.gpa.destroy(job);
+                self.mutex.lockUncancelable(self.io);
+                self.running = false;
+                self.mutex.unlock(self.io);
+                return false;
+            };
+            var built: usize = 0;
+            for (images) |im| {
+                const mt = self.gpa.dupe(u8, im.media_type) catch {
+                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
+                    self.gpa.free(owned_imgs);
+                    self.gpa.free(owned_text);
+                    self.gpa.destroy(job);
+                    self.mutex.lockUncancelable(self.io);
+                    self.running = false;
+                    self.mutex.unlock(self.io);
+                    return false;
+                };
+                const dt = self.gpa.dupe(u8, im.data) catch {
+                    self.gpa.free(mt);
+                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
+                    self.gpa.free(owned_imgs);
+                    self.gpa.free(owned_text);
+                    self.gpa.destroy(job);
+                    self.mutex.lockUncancelable(self.io);
+                    self.running = false;
+                    self.mutex.unlock(self.io);
+                    return false;
+                };
+                owned_imgs[built] = .{ .media_type = mt, .data = dt };
+                built += 1;
+            }
+        }
+        job.* = .{ .self = self, .text = owned_text, .images = owned_imgs };
         const t = std.Thread.spawn(.{}, workerMain, .{job}) catch {
+            freeOwnedImages(self.gpa, job.images);
             self.gpa.free(job.text);
             self.gpa.destroy(job);
             self.mutex.lockUncancelable(self.io);
@@ -464,6 +521,7 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     self.agent.on_change_ctx = self;
     self.agent.on_change = LiveSession.onChange;
     if (sess.messages.items.len > 0) self.agent.importMessages(sess.messages.items);
+    for (sess.changes.items) |c| self.agent.recordTrackedChange(c.id, c.msg_id, c.path);
     return self;
 }
 
@@ -558,6 +616,7 @@ fn findLive(srv: *Server, id: []const u8) ?*LiveSession {
 }
 
 fn sessionJson(s: *LiveSession, a: Allocator) !json.Value {
+    const pending_idx: ?usize = if (s.sess.pending_rewind) |pr| pr.target_len else null;
     return json.object(a, .{
         .id = s.id,
         .title = s.sess.title,
@@ -569,6 +628,9 @@ fn sessionJson(s: *LiveSession, a: Allocator) !json.Value {
         .messages = s.agent.messages.items.len,
         .updated_ns = s.sess.updated_ns,
         .last_seq = s.log.lastSeq(),
+        .read_only = s.sess.read_only,
+        .pending_rewind_index = pending_idx,
+        .vision = s.agent.model.vision,
     });
 }
 
@@ -576,9 +638,21 @@ fn routePrompt(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: 
     _ = srv;
     const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON body");
     const text = json.str(v, "text");
-    if (text.len == 0) return respondErr(request, a, 400, "text is required");
+    var imgs: std.ArrayList(provider.ImageAttachment) = .empty;
+    for (json.arr(v, "images")) |iv| {
+        if (imgs.items.len >= provider.max_images_per_prompt) {
+            return respondErr(request, a, 400, "too many image attachments (max 4)");
+        }
+        const mime = if (json.str(iv, "media_type").len > 0) json.str(iv, "media_type") else json.str(iv, "mimeType");
+        const data = json.str(iv, "data");
+        provider.validateImageAttachment(mime, data) catch |e| {
+            return respondErr(request, a, 400, @errorName(e));
+        };
+        imgs.append(a, .{ .media_type = mime, .data = data }) catch return respondErr(request, a, 500, "out of memory");
+    }
+    if (text.len == 0 and imgs.items.len == 0) return respondErr(request, a, 400, "text is required");
     const after_seq = s.log.lastSeq();
-    if (!s.startPrompt(text)) return respondErr(request, a, 409, "a turn is already running on this session");
+    if (!s.startPrompt(text, imgs.items)) return respondErr(request, a, 409, "a turn is already running on this session");
     respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id, .after_seq = after_seq }) catch return);
 }
 
@@ -848,15 +922,26 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             return respondJson(request, a, 200, json.object(a, .{ .ok = true, .messages = s.agent.messages.items.len }) catch return);
         }
         if (std.mem.eql(u8, action, "rewind")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
             if (s.isRunning()) return respondErr(request, a, 409, "session is busy");
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
             s.sess.syncMessages(s.agent.messages.items);
             const idx = json.intOr(v, "index", -1);
             if (idx < 0 or @as(usize, @intCast(idx)) > s.sess.messages.items.len) return respondErr(request, a, 400, "index out of range");
-            const res = s.sess.rewind(@intCast(idx));
-            s.agent.resetConversation();
-            s.agent.importMessages(s.sess.messages.items);
-            return respondJson(request, a, 200, json.object(a, .{ .ok = true, .removed = res.removed_messages, .restored = res.restored, .deleted = res.deleted, .messages = s.agent.messages.items.len }) catch return);
+            const dry_run = json.boolOr(v, "dry_run", false);
+            const target_idx: usize = @intCast(idx);
+            const res = if (dry_run)
+                (s.sess.planRewind(a, target_idx) catch return respondErr(request, a, 500, "out of memory"))
+            else
+                s.sess.rewind(a, target_idx);
+            if (res.ok and !dry_run) {
+                s.agent.resetConversation();
+                s.agent.importMessages(s.sess.messages.items);
+                for (s.sess.changes.items) |c| s.agent.recordTrackedChange(c.id, c.msg_id, c.path);
+            }
+            const status: u16 = if (res.ok) 200 else if (res.conflicts.len > 0) 409 else 500;
+            const payload = session_mod.rewindResultJson(a, res, s.agent.messages.items.len) catch return respondErr(request, a, 500, "out of memory");
+            return respondJson(request, a, status, payload);
         }
         return respondErr(request, a, 404, "unknown session route");
     }

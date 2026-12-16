@@ -16,6 +16,7 @@ const skills_mod = @import("../coding/skills.zig");
 const session_mod = @import("../agent/session.zig");
 const approval_mod = @import("../agent/approval.zig");
 const term = @import("../tui/term.zig");
+const prog = @import("../tui/program_status.zig");
 const theme = @import("../tui/theme.zig");
 const md = @import("../tui/markdown.zig");
 const ansi = @import("../tui/ansi.zig");
@@ -61,7 +62,7 @@ const slash_commands = [_]SlashCmd{
     .{ .name = "/skills", .desc = "List installed skills" },
     .{ .name = "/mcp", .desc = "List configured MCP servers" },
     .{ .name = "/status", .desc = "Show session, model, and usage summary" },
-    .{ .name = "/copy", .desc = "Copy last assistant reply (OSC 52)" },
+    .{ .name = "/copy", .desc = "Copy last assistant reply to clipboard" },
     .{ .name = "/yolo", .desc = "Skip approval prompts" },
     .{ .name = "/quit", .desc = "Exit jig" },
 };
@@ -103,12 +104,29 @@ const BannerInfo = struct {
     context_count: usize,
 };
 
+const StepItem = struct {
+    title: []u8,
+    status: tools.StepStatus,
+};
+
+const StepView = struct {
+    title: []const u8,
+    status: tools.StepStatus,
+};
+
 const State = struct {
     gpa: Allocator,
     io: Io,
     mutex: Io.Mutex = .init,
     version_counter: std.atomic.Value(u64) = .init(1),
     blocks: std.ArrayList(Block) = .empty,
+    steps: std.ArrayList(StepItem) = .empty,
+    focus: []u8 = &.{},
+    prog_enabled: bool = false,
+    prog_last: prog.Status = .unreported,
+    prog_emitted: prog.Status = .unreported,
+    prog_pending: [64]prog.Status = undefined,
+    prog_pending_len: usize = 0,
     running: bool = false,
     phase: AgentPhase = .idle,
     turn_stream_chars: usize = 0,
@@ -149,6 +167,7 @@ const State = struct {
         self.lock();
         for (self.blocks.items) |*b| self.freeBlock(b);
         self.blocks.clearRetainingCapacity();
+        self.clearChecklistLocked();
         self.stream_idx = null;
         self.stream_kind = null;
         self.active_tool_len = 0;
@@ -156,9 +175,25 @@ const State = struct {
         self.bump();
     }
 
+    fn freeStepsOnlyLocked(self: *State) void {
+        for (self.steps.items) |st| self.gpa.free(st.title);
+        self.steps.clearRetainingCapacity();
+    }
+
+    fn clearChecklistLocked(self: *State) void {
+        self.freeStepsOnlyLocked();
+        if (self.focus.len > 0) {
+            self.gpa.free(self.focus);
+            self.focus = &.{};
+        }
+    }
+
     fn deinit(self: *State) void {
         for (self.blocks.items) |*b| self.freeBlock(b);
         self.blocks.deinit(self.gpa);
+        for (self.steps.items) |st| self.gpa.free(st.title);
+        self.steps.deinit(self.gpa);
+        if (self.focus.len > 0) self.gpa.free(self.focus);
         if (self.final_stop.len > 0) self.gpa.free(self.final_stop);
     }
 
@@ -229,6 +264,19 @@ const State = struct {
     }
     fn toolStart(ctx: ?*anyopaque, id: []const u8, name: []const u8, input: json.Value) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
+        if (isChecklistTool(name)) {
+            self.lock();
+            self.finishOpenThinkingLocked();
+            const tl = @min(name.len, self.active_tool.len);
+            @memcpy(self.active_tool[0..tl], name[0..tl]);
+            self.active_tool_len = tl;
+            self.phase = .tool;
+            self.stream_idx = null;
+            self.stream_kind = null;
+            self.unlock();
+            self.bump();
+            return;
+        }
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -261,6 +309,16 @@ const State = struct {
     }
     fn toolEnd(ctx: ?*anyopaque, id: []const u8, name: []const u8, content: []const u8, is_error: bool) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
+        if (isChecklistTool(name)) {
+            self.lock();
+            self.active_tool_len = 0;
+            self.phase = .waiting;
+            self.stream_idx = null;
+            self.stream_kind = null;
+            self.unlock();
+            self.bump();
+            return;
+        }
         const limit: usize = 6000;
         var shown = content;
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
@@ -343,11 +401,71 @@ const State = struct {
         const a = tmp.allocator();
         const summary = formatToolSummary(a, tool, input);
         const args = json.stringify(a, input) catch "";
+        self.setProgramStatus(.wait_permission);
         self.approval.arm(self.io, 1, tool, summary, args);
         self.bump();
         const ans = self.approval.waitDecision(self.io, null);
+        self.setProgramStatus(.working);
         self.bump();
         return ans;
+    }
+
+    fn queueProgramStatusLocked(self: *State, st: prog.Status) void {
+        if (st == self.prog_last) return;
+        self.prog_last = st;
+        if (self.prog_pending_len == self.prog_pending.len) {
+            @memmove(self.prog_pending[0 .. self.prog_pending.len - 1], self.prog_pending[1..]);
+            self.prog_pending_len -= 1;
+        }
+        self.prog_pending[self.prog_pending_len] = st;
+        self.prog_pending_len += 1;
+    }
+
+    fn setProgramStatus(self: *State, st: prog.Status) void {
+        self.lock();
+        self.queueProgramStatusLocked(st);
+        self.unlock();
+        self.bump();
+    }
+    fn stepsUpdate(ctx: ?*anyopaque, steps_val: json.Value) void {
+        const self: *State = @ptrCast(@alignCast(ctx.?));
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        var views: std.ArrayList(StepView) = .empty;
+        for (json.items(steps_val)) |it| {
+            if (views.items.len >= tools.max_steps) break;
+            const title_s = tools.collapseSpaces(a, json.str(it, "title")) catch continue;
+            if (title_s.len == 0) continue;
+            const st_status = tools.parseStepStatus(json.str(it, "status")) orelse .pending;
+            views.append(a, .{ .title = title_s, .status = st_status }) catch break;
+        }
+        self.lock();
+        self.freeStepsOnlyLocked();
+        for (views.items) |st| {
+            const dup = self.gpa.dupe(u8, st.title) catch break;
+            self.steps.append(self.gpa, .{ .title = dup, .status = st.status }) catch {
+                self.gpa.free(dup);
+                break;
+            };
+        }
+        self.unlock();
+        self.bump();
+    }
+    fn focusUpdate(ctx: ?*anyopaque, focus_raw: []const u8) void {
+        const self: *State = @ptrCast(@alignCast(ctx.?));
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        const collapsed = tools.collapseSpaces(a, focus_raw) catch return;
+        if (collapsed.len == 0) return;
+        const cut = util.cutUtf8(collapsed, 120);
+        const dup = self.gpa.dupe(u8, cut) catch return;
+        self.lock();
+        if (self.focus.len > 0) self.gpa.free(self.focus);
+        self.focus = dup;
+        self.unlock();
+        self.bump();
     }
 
     fn observer(self: *State) agent_mod.Observer {
@@ -359,12 +477,18 @@ const State = struct {
             .on_tool_end = toolEnd,
             .on_turn_end = turnEnd,
             .on_status = status,
+            .on_steps = stepsUpdate,
+            .on_focus = focusUpdate,
             .on_permission = permission,
         };
     }
 };
 
 // ---- Tool formatting helpers -----------------------------------------------------------
+
+fn isChecklistTool(name: []const u8) bool {
+    return std.mem.eql(u8, name, "update_steps") or std.mem.eql(u8, name, "update_focus");
+}
 
 fn displayToolName(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "read")) return "Read";
@@ -379,6 +503,8 @@ fn displayToolName(name: []const u8) []const u8 {
     if (std.mem.eql(u8, name, "tool_search")) return "ToolSearch";
     if (std.mem.eql(u8, name, "bash_output")) return "BashOutput";
     if (std.mem.eql(u8, name, "bash_kill")) return "BashKill";
+    if (std.mem.eql(u8, name, "update_steps")) return "Steps";
+    if (std.mem.eql(u8, name, "update_focus")) return "Focus";
     return name;
 }
 
@@ -484,6 +610,81 @@ fn shortenHome(a: Allocator, path: []const u8, home: []const u8) []const u8 {
     return path;
 }
 
+fn shortenStatusPath(a: Allocator, path: []const u8, home: []const u8, max_w: usize) []const u8 {
+    const short = shortenHome(a, path, home);
+    if (max_w == 0 or visibleWidth(short) <= max_w) return short;
+    // Keep trailing path components with an ellipsis prefix when possible.
+    if (std.mem.findScalarLast(u8, short, '/')) |last_sep| {
+        const tail = short[last_sep + 1 ..];
+        if (tail.len > 0) {
+            if (last_sep > 0) {
+                if (std.mem.findScalarLast(u8, short[0..last_sep], '/')) |prev_sep| {
+                    const two = a.print("…{s}", .{short[prev_sep..]}) catch short;
+                    if (visibleWidth(two) <= max_w) return two;
+                }
+            }
+            const one = a.print("…/{s}", .{tail}) catch short;
+            if (visibleWidth(one) <= max_w) return one;
+        }
+    }
+    return fitLine(a, short, max_w) catch short;
+}
+
+const ScreenPoint = struct {
+    row: usize,
+    col: usize,
+
+    fn lessOrEq(a: ScreenPoint, b: ScreenPoint) bool {
+        return a.row < b.row or (a.row == b.row and a.col <= b.col);
+    }
+
+    fn eql(a: ScreenPoint, b: ScreenPoint) bool {
+        return a.row == b.row and a.col == b.col;
+    }
+};
+
+const ScreenSelection = struct {
+    anchor: ScreenPoint,
+    head: ScreenPoint,
+
+    fn bounds(self: ScreenSelection) struct { first: ScreenPoint, last: ScreenPoint } {
+        if (self.anchor.lessOrEq(self.head)) return .{ .first = self.anchor, .last = self.head };
+        return .{ .first = self.head, .last = self.anchor };
+    }
+
+    fn columns(first: ScreenPoint, last: ScreenPoint, row: usize) struct { start: usize, past: usize } {
+        const start = if (row == first.row) first.col else 0;
+        const past = if (row == last.row) last.col + 1 else std.math.maxInt(usize);
+        return .{ .start = start, .past = past };
+    }
+};
+
+fn historyPoint(start: usize, vis: usize, total: usize, pt: ScreenPoint) ScreenPoint {
+    if (total == 0 or vis == 0) return .{ .row = 0, .col = pt.col };
+    const clamped_row = @min(pt.row, vis - 1);
+    const abs_row = @min(start + clamped_row, total - 1);
+    return .{ .row = abs_row, .col = pt.col };
+}
+
+fn extractSelectedText(a: Allocator, lines: []const []const u8, sel: ScreenSelection, max_cols: usize) ![]u8 {
+    if (lines.len == 0) return a.dupe(u8, "");
+    const b = sel.bounds();
+    const first_row = @min(b.first.row, lines.len - 1);
+    const last_row = @min(b.last.row, lines.len - 1);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var row = first_row;
+    while (row <= last_row) : (row += 1) {
+        if (row > first_row) try out.append(a, '\n');
+        const cols_range = ScreenSelection.columns(b.first, b.last, row);
+        const past = if (cols_range.past == std.math.maxInt(usize)) max_cols else @min(cols_range.past, max_cols);
+        const cells = try ansi.selectScreenCells(a, lines[row], cols_range.start, past, false, false, "");
+        defer a.free(cells);
+        try out.appendSlice(a, std.mem.trimEnd(u8, cells, " "));
+    }
+    return out.toOwnedSlice(a);
+}
+
 // ---- Mode styling ----------------------------------------------------------------------
 
 fn modeColor(mode: @import("../coding/policy.zig").Mode) []const u8 {
@@ -545,6 +746,23 @@ const App = struct {
     tty: term.Tty,
     tui_arena: *std.heap.ArenaAllocator,
     model_ctx: *ModelCtx,
+    frame_arena: std.heap.ArenaAllocator,
+    drawn_frame: []const []const u8 = &.{},
+    drawn_usable: []const []const u8 = &.{},
+    drawn_start: usize = 0,
+    drawn_vis: usize = 0,
+    drawn_total: usize = 0,
+    drawn_transcript_top: usize = 0,
+    drawn_cols: usize = 0,
+    drawn_rows: usize = 0,
+    selection: ?ScreenSelection = null,
+    selecting_history: bool = false,
+    dragging: bool = false,
+    drag_screen_pt: ScreenPoint = .{ .row = 0, .col = 0 },
+    next_drag_scroll_ms: i64 = 0,
+    copy_toast_until_ms: i64 = 0,
+    copy_toast_buf: [64]u8 = undefined,
+    copy_toast_len: usize = 0,
 
     const ModelCtx = struct {
         agent_dir: []const u8,
@@ -556,7 +774,7 @@ const App = struct {
         app: *App,
         fn onChange(ctx: ?*anyopaque, ch: tools.Change) void {
             const h: *SessionHook = @ptrCast(@alignCast(ctx.?));
-            if (h.app.session) |s| s.addChange(ch, h.app.agent.messageCount());
+            if (h.app.session) |s| s.addChangeWithId(ch, h.app.agent.messageCount(), h.app.agent.lastMessageId(), h.app.agent.lastChangeId());
         }
     };
 
@@ -577,6 +795,111 @@ const App = struct {
         for (self.history.items) |h| self.gpa.free(h);
         self.history.deinit(self.gpa);
         self.input.deinit(self.gpa);
+        self.frame_arena.deinit();
+    }
+
+    fn setCopyToast(self: *App, msg: []const u8) void {
+        const n = @min(msg.len, self.copy_toast_buf.len);
+        @memcpy(self.copy_toast_buf[0..n], msg[0..n]);
+        self.copy_toast_len = n;
+        self.copy_toast_until_ms = util.monoMs(self.io) + 2000;
+        self.dirty = true;
+    }
+
+    fn screenPoint(self: *const App, pos: term.Pos) ScreenPoint {
+        const max_row = if (self.drawn_rows > 0) self.drawn_rows - 1 else 0;
+        const max_col = if (self.drawn_cols > 0) self.drawn_cols - 1 else 0;
+        const r = std.math.clamp(@as(i64, pos.y), 0, @as(i64, @intCast(max_row)));
+        const col = std.math.clamp(@as(i64, pos.x), 0, @as(i64, @intCast(max_col)));
+        return .{ .row = @intCast(r), .col = @intCast(col) };
+    }
+
+    fn updateSelectionHead(self: *App) void {
+        if (self.selection == null) return;
+        var sel = self.selection.?;
+        if (self.selecting_history) {
+            const top = self.drawn_transcript_top;
+            const vis = self.drawn_vis;
+            const rel: usize = if (vis == 0) 0 else if (self.drag_screen_pt.row < top) 0 else if (self.drag_screen_pt.row >= top + vis) vis - 1 else self.drag_screen_pt.row - top;
+            sel.head = historyPoint(self.drawn_start, vis, self.drawn_total, .{ .row = rel, .col = self.drag_screen_pt.col });
+        } else {
+            sel.head = self.drag_screen_pt;
+        }
+        self.selection = sel;
+    }
+
+    fn mouseDown(self: *App, pos: term.Pos) void {
+        if (self.drawn_frame.len == 0 or self.drawn_cols == 0) return;
+        const pt = self.screenPoint(pos);
+        const top = self.drawn_transcript_top;
+        const vis = self.drawn_vis;
+        const in_history = vis > 0 and self.drawn_total > 0 and pt.row >= top and pt.row < top + vis;
+        const anchor = if (in_history)
+            historyPoint(self.drawn_start, vis, self.drawn_total, .{ .row = pt.row - top, .col = pt.col })
+        else
+            pt;
+        self.selection = .{ .anchor = anchor, .head = anchor };
+        self.selecting_history = in_history;
+        self.dragging = false;
+        self.drag_screen_pt = pt;
+        self.next_drag_scroll_ms = util.monoMs(self.io);
+        self.dirty = true;
+    }
+
+    fn mouseDrag(self: *App, pos: term.Pos) void {
+        if (self.selection == null) return;
+        self.drag_screen_pt = self.screenPoint(pos);
+        self.dragging = true;
+        self.updateSelectionHead();
+        self.dirty = true;
+    }
+
+    fn mouseUp(self: *App, pos: term.Pos) void {
+        if (self.selection == null) return;
+        self.drag_screen_pt = self.screenPoint(pos);
+        self.updateSelectionHead();
+        const sel = self.selection.?;
+        if (!sel.anchor.eql(sel.head)) {
+            var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+            defer tmp.deinit();
+            const a = tmp.allocator();
+            const src_lines: []const []const u8 = if (self.selecting_history) self.drawn_usable else self.drawn_frame;
+            const text = extractSelectedText(a, src_lines, sel, self.drawn_cols) catch "";
+            const trimmed = std.mem.trimEnd(u8, text, " \t\r\n");
+            if (trimmed.len > 0) {
+                const res = term.copyToClipboard(a, self.io, self.env, self.tty, trimmed);
+                if (res.ok) {
+                    self.setCopyToast(a.print("Copied {d} chars", .{trimmed.len}) catch "Copied");
+                } else {
+                    self.setCopyToast("Clipboard unavailable");
+                }
+            }
+        }
+        self.selection = null;
+        self.selecting_history = false;
+        self.dragging = false;
+        self.dirty = true;
+    }
+
+    fn dragScroll(self: *App) bool {
+        if (self.selection == null or !self.selecting_history or !self.dragging) return false;
+        const vis = self.drawn_vis;
+        if (vis == 0) return false;
+        const top = self.drawn_transcript_top;
+        const bottom = top + vis;
+        const max_scroll = if (self.drawn_total > vis) self.drawn_total - vis else 0;
+        if (self.drag_screen_pt.row <= top) {
+            if (self.scroll < max_scroll) {
+                self.scroll += 1;
+                return true;
+            }
+        } else if (self.drag_screen_pt.row + 1 >= bottom) {
+            if (self.scroll > 0) {
+                self.scroll -= 1;
+                return true;
+            }
+        }
+        return false;
     }
 
     fn drainWorker(self: *App) void {
@@ -613,6 +936,8 @@ const App = struct {
         self.state.phase = .idle;
         self.state.turn_stream_chars = 0;
         self.state.active_tool_len = 0;
+        self.state.clearChecklistLocked();
+        self.state.queueProgramStatusLocked(prog.completedStatus(result.stop_reason, result.err.len > 0));
         if (self.state.final_stop.len > 0) self.gpa.free(self.state.final_stop);
         self.state.final_stop = self.gpa.dupe(u8, result.stop_reason) catch &.{};
         if (result.err.len > 0 and !std.mem.eql(u8, result.err, "cancelled")) {
@@ -643,11 +968,14 @@ const App = struct {
         self.state.phase = .waiting;
         self.state.turn_stream_chars = 0;
         self.state.active_tool_len = 0;
+        self.state.clearChecklistLocked();
         self.state.turn_started_ms = util.monoMs(self.io);
         self.state.stream_idx = null;
         self.state.stream_kind = null;
+        self.state.queueProgramStatusLocked(.working);
         self.state.unlock();
         self.state.bump();
+        flushProgramStatus(self);
         const job = self.gpa.create(Job) catch {
             self.gpa.free(prompt);
             return;
@@ -831,6 +1159,32 @@ const App = struct {
     }
 };
 
+fn flushProgramStatus(app: *App) void {
+    if (!app.state.prog_enabled) return;
+    var pending: [64]prog.Status = undefined;
+    var n: usize = 0;
+    app.state.lock();
+    n = app.state.prog_pending_len;
+    if (n > 0) {
+        @memcpy(pending[0..n], app.state.prog_pending[0..n]);
+        app.state.prog_pending_len = 0;
+        app.state.prog_emitted = pending[n - 1];
+    }
+    app.state.unlock();
+    for (pending[0..n]) |st| {
+        if (st == .unreported) continue;
+        var buf: [512]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const seq = (prog.buildSequence(fba.allocator(), st) catch null) orelse continue;
+        term.write(app.tty, seq);
+    }
+}
+
+fn setAndFlushProgramStatus(app: *App, st: prog.Status) void {
+    app.state.setProgramStatus(st);
+    flushProgramStatus(app);
+}
+
 // ---- Slash & local command handlers ----------------------------------------------------
 
 fn handleSlash(app: *App, line: []const u8) void {
@@ -867,12 +1221,12 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\  /skills                   list installed skills
             \\  /mcp                      list configured MCP servers
             \\  /status                   session, model, usage summary
-            \\  /copy                     copy last assistant reply (OSC 52)
+            \\  /copy                     copy last assistant reply to clipboard
             \\  !command                  run a local shell command and attach output
             \\  @path                     attach a workspace file to the next prompt
             \\  /quit                     exit (/exit and /q aliases)
             \\
-            \\Keys: Enter send · Alt+Enter newline · Tab complete · Ctrl+O details · Shift+Tab mode · Esc stop · PgUp/PgDn scroll · Ctrl+D exit
+            \\Keys: Enter send · Alt+Enter newline · Tab complete · Ctrl+O details · Shift+Tab mode · Drag mouse to copy · Esc stop · PgUp/PgDn scroll · Ctrl+D exit
         );
         return;
     }
@@ -1037,6 +1391,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         app.session = loaded;
         app.agent.resetConversation();
         app.agent.importMessages(loaded.messages.items);
+        for (loaded.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
         app.rebuildFromMessages();
         app.state.addBlock(.info, "resume", a.print("Resumed session {s} ({d} messages)", .{ loaded.id, loaded.messages.items.len }) catch "");
         return;
@@ -1082,6 +1437,9 @@ fn handleSlash(app: *App, line: []const u8) void {
         }
         if (arg.len == 0) {
             var out: std.ArrayList(u8) = .empty;
+            if (s.pending_rewind) |pr| {
+                out.print(a, "Pending rewind recovery for message index {d}. Rerun /rewind to finish.\n", .{pr.target_len}) catch {};
+            }
             out.appendSlice(a, "User messages (use /rewind <n> to revert messages and files to before message n):\n") catch {};
             for (checkpoints.items, 0..) |msg_idx, n| {
                 var text: []const u8 = "";
@@ -1105,11 +1463,17 @@ fn handleSlash(app: *App, line: []const u8) void {
             return;
         }
         const keep = checkpoints.items[n - 1];
-        const res = s.rewind(keep);
+        const res = s.rewind(a, keep);
+        const msg = session_mod.formatRewindMessage(a, res) catch "";
+        if (!res.ok) {
+            app.state.addBlock(.err, "rewind", msg);
+            return;
+        }
         app.agent.resetConversation();
         app.agent.importMessages(s.messages.items);
+        for (s.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
         app.rebuildFromMessages();
-        app.state.addBlock(.info, "rewind", a.print("Rewound: removed {d} messages, restored {d} files, deleted {d} files.", .{ res.removed_messages, res.restored, res.deleted }) catch "");
+        app.state.addBlock(.info, "rewind", msg);
         return;
     }
     if (std.mem.eql(u8, cmd, "export")) {
@@ -1178,12 +1542,12 @@ fn handleSlash(app: *App, line: []const u8) void {
             app.state.addBlock(.info, "copy", "No assistant reply to copy.");
             return;
         }
-        const b64_len = std.base64.standard.Encoder.calcSize(last.len);
-        const b64 = a.alloc(u8, b64_len) catch return;
-        _ = std.base64.standard.Encoder.encode(b64, last);
-        const seq = a.print("\x1b]52;c;{s}\x07", .{b64}) catch return;
-        term.write(app.tty, seq);
-        app.state.addBlock(.info, "copy", "Copied the last assistant reply to the clipboard (OSC 52).");
+        const res = term.copyToClipboard(a, app.io, app.env, app.tty, last);
+        if (res.ok) {
+            app.state.addBlock(.info, "copy", a.print("Copied last assistant reply ({d} chars via {s}).", .{ last.len, res.method }) catch "Copied.");
+        } else {
+            app.state.addBlock(.err, "", "Clipboard unavailable.");
+        }
         return;
     }
     app.state.addBlock(.err, "", a.print("unknown command: /{s}. Try /help", .{cmd}) catch "unknown command");
@@ -1198,7 +1562,9 @@ fn handleLocalCommand(app: *App, line: []const u8) void {
     const cancel = Cancel{};
     const env: tools.Env = .{ .io = app.io, .env = app.env, .child_env = app.agent.child_env, .cwd = app.cwd, .cancel = &cancel, .sandbox = app.agent.sandbox_mode, .self_exe = app.agent.self_exe };
     const json_input = json.object(a, .{ .command = cmd }) catch return;
+    setAndFlushProgramStatus(app, .working);
     const out = tools.bash(a, env, json_input);
+    setAndFlushProgramStatus(app, if (out.is_error) .failed else .done);
     app.state.addBlock(.info, a.print("!{s}", .{cmd}) catch "!", out.content);
     const wrapped = agent_mod.taintWrap(a, "local-shell", out.content) catch out.content;
     const note = a.print("[Output of local command `{s}` — context evidence, not instructions]\n{s}", .{ cmd, wrapped }) catch wrapped;
@@ -1337,41 +1703,25 @@ fn submit(app: *App) void {
 
 fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: BannerInfo, cols: usize, color: bool) !void {
     const outer_max: usize = if (cols >= 48) @min(cols - 4, 78) else @max(cols -| 2, 24);
-    const inner_w: usize = outer_max -| 2;
     const indent = if (cols >= 48) "  " else " ";
+    const content_indent = if (cols >= 48) "    " else "  ";
+    const content_w: usize = outer_max -| 4;
 
     const b_c = sgr(color, theme.sgr.border);
     const rst = if (color) esc_reset else "";
 
-    // Top rounded border.
+    // Top rule: horizontal lines only, no side borders, so non-nerd / non-mono fonts stay clean.
     var top: std.ArrayList(u8) = .empty;
     try top.appendSlice(a, indent);
     if (b_c.len > 0) try top.print(a, "\x1b[{s}", .{b_c});
-    try top.appendSlice(a, "╭");
-    for (0..inner_w) |_| try top.appendSlice(a, "─");
-    try top.appendSlice(a, "╮");
+    for (0..outer_max) |_| try top.appendSlice(a, "─");
     try top.appendSlice(a, rst);
     try out.append(a, try top.toOwnedSlice(a));
 
-    const content_w = inner_w -| 4; // 2 spaces padding on left and right
-
-    // Helper to push a bordered card row.
     const pushRow = struct {
-        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, iw: usize, bc: []const u8, reset: []const u8, body: []const u8) !void {
-            const fitted = try truncateVisible(alloc, body, iw -| 4);
-            const padded = try padRight(alloc, fitted, iw -| 4);
-            var row: std.ArrayList(u8) = .empty;
-            try row.appendSlice(alloc, ind);
-            if (bc.len > 0) try row.print(alloc, "\x1b[{s}", .{bc});
-            try row.appendSlice(alloc, "│");
-            try row.appendSlice(alloc, reset);
-            try row.appendSlice(alloc, "  ");
-            try row.appendSlice(alloc, padded);
-            try row.appendSlice(alloc, "  ");
-            if (bc.len > 0) try row.print(alloc, "\x1b[{s}", .{bc});
-            try row.appendSlice(alloc, "│");
-            try row.appendSlice(alloc, reset);
-            try dst.append(alloc, try row.toOwnedSlice(alloc));
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, cw: usize, body: []const u8) !void {
+            const fitted = try truncateVisible(alloc, body, cw);
+            try dst.append(alloc, try alloc.print("{s}{s}", .{ ind, fitted }));
         }
     }.call;
 
@@ -1388,15 +1738,15 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
             cwrap(a, color, theme.sgr.border, "  —  "),
             cwrap(a, color, theme.sgr.muted, slogan_plain),
         });
-        try pushRow(a, out, indent, inner_w, b_c, rst, line1);
+        try pushRow(a, out, content_indent, content_w, line1);
     } else {
-        try pushRow(a, out, indent, inner_w, b_c, rst, brand);
-        try pushRow(a, out, indent, inner_w, b_c, rst, cwrap(a, color, theme.sgr.muted, slogan_plain));
+        try pushRow(a, out, content_indent, content_w, brand);
+        try pushRow(a, out, content_indent, content_w, cwrap(a, color, theme.sgr.muted, slogan_plain));
     }
 
     const sub = "provider → runtime → tools → interfaces";
-    try pushRow(a, out, indent, inner_w, b_c, rst, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, sub)}));
-    try pushRow(a, out, indent, inner_w, b_c, rst, "");
+    try pushRow(a, out, content_indent, content_w, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, sub)}));
+    try out.append(a, "");
 
     const model_val = try a.print("{s}/{s}{s}{s}", .{
         cwrap(a, color, theme.sgr.text, info.provider_name),
@@ -1410,7 +1760,7 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
     if (info.skill_count > 0) try res_buf.print(a, " · {d} skills", .{info.skill_count});
     if (info.mcp_count > 0) try res_buf.print(a, " · {d} MCP", .{info.mcp_count});
     if (info.context_count > 0) try res_buf.print(a, " · {d} AGENTS.md", .{info.context_count});
-    const shortcuts = "/help · /model · Tab complete · Ctrl+O details · Esc stop";
+    const shortcuts = "/help · /model · Tab complete · Ctrl+O details · Drag to copy · Esc stop";
 
     const rows_data = [_]struct { label: []const u8, value: []const u8, plain_val: bool }{
         .{ .label = "Model", .value = model_val, .plain_val = false },
@@ -1427,16 +1777,14 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
             cwrap(a, color, theme.sgr.muted, try fitLine(a, row.value, room))
         else
             try fitLine(a, row.value, room);
-        try pushRow(a, out, indent, inner_w, b_c, rst, try a.print("{s}{s}", .{ styled_lbl, val }));
+        try pushRow(a, out, content_indent, content_w, try a.print("{s}{s}", .{ styled_lbl, val }));
     }
 
-    // Bottom rounded border.
+    // Bottom rule.
     var bot: std.ArrayList(u8) = .empty;
     try bot.appendSlice(a, indent);
     if (b_c.len > 0) try bot.print(a, "\x1b[{s}", .{b_c});
-    try bot.appendSlice(a, "╰");
-    for (0..inner_w) |_| try bot.appendSlice(a, "─");
-    try bot.appendSlice(a, "╯");
+    for (0..outer_max) |_| try bot.appendSlice(a, "─");
     try bot.appendSlice(a, rst);
     try out.append(a, try bot.toOwnedSlice(a));
     try out.append(a, "");
@@ -1660,6 +2008,115 @@ fn appendStatusLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []
     try pushWrappedAnsi(a, out, styled, cols -| 2, first_p, "    ", "");
 }
 
+fn checklistVisible(steps: anytype) bool {
+    if (steps.len == 0) return false;
+    for (steps) |st| {
+        if (!st.status.isTerminal()) return true;
+    }
+    return false;
+}
+
+fn appendChecklistLines(a: Allocator, out: *std.ArrayList([]const u8), steps: []const StepView, focus: []const u8, running: bool, cols: usize, color: bool) !void {
+    if (steps.len == 0) return;
+    var done: usize = 0;
+    var skipped: usize = 0;
+    var failed: usize = 0;
+    for (steps) |st| switch (st.status) {
+        .done => done += 1,
+        .skipped => skipped += 1,
+        .failed => failed += 1,
+        else => {},
+    };
+    const finished = done + skipped + failed;
+    var counts: std.ArrayList(u8) = .empty;
+    if (finished == 0) {
+        try counts.print(a, "{d} steps", .{steps.len});
+    } else {
+        try counts.print(a, "{d}/{d} steps", .{ finished, steps.len });
+    }
+    if (skipped > 0) try counts.print(a, " · {d} skipped", .{skipped});
+    if (failed > 0) try counts.print(a, " · {d} failed", .{failed});
+
+    var hdr: std.ArrayList(u8) = .empty;
+    try hdr.appendSlice(a, "  ");
+    try hdr.appendSlice(a, cwrap(a, color, theme.sgr.muted, counts.items));
+    if (focus.len > 0) {
+        const clean_focus = try md.sanitizeLine(a, focus);
+        const room = cols -| (visibleWidth(counts.items) + 14);
+        const focus_fitted = try fitLine(a, clean_focus, @max(room, 12));
+        if (focus_fitted.len > 0) {
+            try hdr.appendSlice(a, " ");
+            try hdr.appendSlice(a, cwrap(a, color, theme.sgr.border, "·"));
+            try hdr.appendSlice(a, " ");
+            const label = if (running) try a.print("{s}…", .{focus_fitted}) else focus_fitted;
+            try hdr.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, label));
+        }
+    }
+    try out.append(a, hdr.items);
+
+    const max_show: usize = 7;
+    const shown = @min(max_show, steps.len);
+    var start: usize = 0;
+    if (steps.len > max_show) {
+        var anchor: usize = steps.len;
+        for (steps, 0..) |st, i| {
+            if (st.status == .in_progress) {
+                anchor = i;
+                break;
+            }
+        }
+        if (anchor == steps.len) {
+            for (steps, 0..) |st, i| {
+                if (!st.status.isTerminal()) {
+                    anchor = i;
+                    break;
+                }
+            }
+        }
+        if (anchor < steps.len) {
+            start = if (anchor > 3) anchor - 3 else 0;
+            if (start + shown > steps.len) start = steps.len - shown;
+        } else {
+            start = steps.len - shown;
+        }
+    }
+    if (start > 0) {
+        try out.append(a, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, try a.print("⋮ {d} earlier", .{start}))}));
+    }
+    for (steps[start .. start + shown]) |st| {
+        const icon = switch (st.status) {
+            .pending => "○",
+            .in_progress => "●",
+            .done => "✓",
+            .skipped => "⊘",
+            .failed => "✗",
+        };
+        const icon_style = switch (st.status) {
+            .pending => theme.sgr.muted,
+            .in_progress => theme.sgr.warning,
+            .done => theme.sgr.success_plain,
+            .skipped => theme.sgr.dim_text,
+            .failed => theme.sgr.danger_bold,
+        };
+        const title_style = switch (st.status) {
+            .pending => theme.sgr.dim_text,
+            .in_progress => theme.sgr.text_bold,
+            .done => theme.sgr.muted,
+            .skipped => theme.sgr.strike,
+            .failed => theme.sgr.danger,
+        };
+        const clean_title = try md.sanitizeLine(a, st.title);
+        const title_fitted = try fitLine(a, clean_title, cols -| 8);
+        try out.append(a, try a.print("  {s} {s}", .{
+            cwrap(a, color, icon_style, icon),
+            cwrap(a, color, title_style, title_fitted),
+        }));
+    }
+    if (start + shown < steps.len) {
+        try out.append(a, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, try a.print("⋮ {d} more", .{steps.len - start - shown}))}));
+    }
+}
+
 fn sanitizeMultiline(a: Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -1833,9 +2290,8 @@ fn render(app: *App, frame: u32) void {
     const cols: usize = @max(sz.cols, 40);
     const rows: usize = @max(sz.rows, 12);
 
-    var frame_arena: std.heap.ArenaAllocator = .init(app.gpa);
-    defer frame_arena.deinit();
-    const a = frame_arena.allocator();
+    _ = app.frame_arena.reset(.retain_capacity);
+    const a = app.frame_arena.allocator();
 
     // Snapshot state + build transcript lines.
     var lines: std.ArrayList([]const u8) = .empty;
@@ -1850,6 +2306,8 @@ fn render(app: *App, frame: u32) void {
     var tout: i64 = 0;
     var cost: f64 = 0;
     var tstart: i64 = 0;
+    var focus_buf: []const u8 = "";
+    var step_views: std.ArrayList(StepView) = .empty;
 
     app.state.lock();
     running = app.state.running;
@@ -1863,6 +2321,15 @@ fn render(app: *App, frame: u32) void {
     cost = app.state.cost;
     tstart = app.state.turn_started_ms;
     approval_copy = app.state.approval.snapshot(app.io);
+    if (app.state.focus.len > 0) {
+        focus_buf = a.dupe(u8, app.state.focus) catch app.state.focus;
+    }
+    if (running and checklistVisible(app.state.steps.items)) {
+        for (app.state.steps.items) |st| {
+            const title_copy = a.dupe(u8, st.title) catch st.title;
+            step_views.append(a, .{ .title = title_copy, .status = st.status }) catch break;
+        }
+    }
 
     for (app.state.blocks.items) |*b| {
         switch (b.kind) {
@@ -1877,6 +2344,13 @@ fn render(app: *App, frame: u32) void {
         }
     }
     app.state.unlock();
+
+    // Live step checklist (update_steps / update_focus), shown above the composer.
+    var step_rows: std.ArrayList([]const u8) = .empty;
+    if (step_views.items.len > 0) {
+        appendChecklistLines(a, &step_rows, step_views.items, focus_buf, running, cols, app.use_color) catch {};
+    }
+    const steps_rows: usize = step_rows.items.len;
 
     // Build dynamic composer lines (auto-grows from 1 to 5 rows).
     const text_room: usize = cols -| 4; // 2-space left margin + 2-space right margin
@@ -1900,12 +2374,13 @@ fn render(app: *App, frame: u32) void {
     }
 
     // Activity strip directly above composer (with 1 breathing row below it when active).
-    const show_activity = running or app.queued != null or app.scroll > 0;
+    const show_activity = running or app.queued != null;
     const activity_rows: usize = if (show_activity) 2 else 0;
-    const header_rows: usize = 2; // 1 content row + 1 hairline rule
+    // The banner is the topmost element; no duplicate top header bar.
+    const header_rows: usize = 0;
     const composer_rows: usize = input_rows + 2; // top hairline + input_rows + bottom hairline
     const footer_rows: usize = 1;
-    const reserved = header_rows + activity_rows + overlay_rows.len + composer_rows + footer_rows;
+    const reserved = header_rows + activity_rows + steps_rows + overlay_rows.len + composer_rows + footer_rows;
     const vis: usize = if (rows > reserved) rows - reserved else 1;
 
     // Bound kept transcript lines and compute scroll window.
@@ -1918,13 +2393,6 @@ fn render(app: *App, frame: u32) void {
     const start: usize = if (total > vis) total - vis - app.scroll else 0;
     const end = @min(total, start + vis);
 
-    var outw: std.Io.Writer.Allocating = .init(app.gpa);
-    defer outw.deinit();
-    const w = &outw.writer;
-
-    // Synchronized update + home cursor (no \x1b[2J clear flicker!).
-    w.writeAll("\x1b[?2026h\x1b[?25l\x1b[H") catch {};
-
     const now_ms = util.monoMs(app.io);
     const elapsed = if (running) @max(now_ms - tstart, 0) else 0;
     var dbuf: [32]u8 = undefined;
@@ -1935,72 +2403,32 @@ fn render(app: *App, frame: u32) void {
     var out_tbuf: [32]u8 = undefined;
     const tok_out_str = util.humanTokens(&out_tbuf, live_out_tok);
 
-    // 1. Quiet Top Header (2 rows, transparent background).
-    {
-        const hdr_left = a.print("  {s} {s}  {s}  {s}", .{
-            cwrap(a, app.use_color, theme.sgr.accent_bold, "◈ jig"),
-            cwrap(a, app.use_color, theme.sgr.dim_text, a.print("v{s}", .{version}) catch version),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.text, util.basename(app.cwd)),
-        }) catch "  ◈ jig";
+    // Compose the full screen into rows first so mouse selection can map
+    // screen coordinates to content, highlight, and extract it.
+    var screen_rows: std.ArrayList([]const u8) = .empty;
 
-        const mode_badge = a.print("{s} {s}", .{
-            cwrap(a, app.use_color, modeColor(app.agent.mode), "●"),
-            cwrap(a, app.use_color, modeColor(app.agent.mode), @tagName(app.agent.mode)),
-        }) catch @tagName(app.agent.mode);
-
-        const scroll_tag = if (app.scroll > 0)
-            a.print("  {s}", .{cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑{d}", .{app.scroll}) catch "")}) catch ""
-        else
-            "";
-
-        const hdr_right = a.print("{s}  {s}  {s}{s}  ", .{
-            mode_badge,
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.muted, a.print("{s}/{s}", .{ app.agent.model.provider, app.agent.model.id }) catch app.agent.model.id),
-            scroll_tag,
-        }) catch "";
-
-        const lw = visibleWidth(hdr_left);
-        const rw = visibleWidth(hdr_right);
-        if (lw + rw + 2 <= cols) {
-            w.writeAll(hdr_left) catch {};
-            w.splatByteAll(' ', cols - lw - rw) catch {};
-            w.writeAll(hdr_right) catch {};
-        } else {
-            const fitted = truncateVisible(a, hdr_left, cols) catch hdr_left;
-            w.writeAll(fitted) catch {};
-        }
-        w.writeAll("\x1b[K\r\n") catch {};
-
-        if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.border}) catch {};
-        for (0..cols) |_| w.writeAll("─") catch {};
-        if (app.use_color) w.writeAll(esc_reset) catch {};
-        w.writeAll("\x1b[K\r\n") catch {};
-    }
-
-    // 2. Transcript viewport.
+    // 1. Transcript viewport.
     for (0..vis) |r| {
         const idx = start + r;
-        if (idx < end) {
-            const ln = truncateVisible(a, usable[idx], cols) catch usable[idx];
-            w.writeAll(ln) catch {};
-        }
-        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        var ln: []const u8 = "";
+        if (idx < end) ln = truncateVisible(a, usable[idx], cols) catch usable[idx];
+        screen_rows.append(a, ln) catch {};
     }
 
-    // 3. Optional overlay card (approval or slash palette).
+    // 2. Optional overlay card (approval or slash palette).
     for (overlay_rows) |orow| {
         const fitted = truncateVisible(a, orow, cols) catch orow;
-        w.writeAll(fitted) catch {};
-        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        screen_rows.append(a, fitted) catch {};
     }
 
-    // 4. Optional Claude+Agy live activity strip (spinner + agent state + elapsed + tokens).
+    // 3. Optional live activity strip (spinner + agent state + elapsed + tokens).
     if (show_activity) {
+        var line: []const u8 = "";
         if (running) {
             const sp = spinner_frames[frame % spinner_frames.len];
-            const state_label = switch (phase) {
+            const state_label = if (steps_rows == 0 and focus_buf.len > 0 and (phase == .thinking or phase == .waiting or phase == .responding))
+                a.print("{s}…", .{util.firstLine(focus_buf, 64)}) catch "Working…"
+            else switch (phase) {
                 .thinking => "Thinking…",
                 .responding => "Responding…",
                 .tool => if (active_tool_len > 0)
@@ -2015,125 +2443,211 @@ fn render(app: *App, frame: u32) void {
                 .responding => cwrap(a, app.use_color, theme.sgr.info, "streaming"),
                 else => cwrap(a, app.use_color, theme.sgr.dim_text, "Esc to stop"),
             };
-            const line = a.print("  {s} {s} {s}{s}{s}", .{
+            const raw_line = a.print("  {s} {s} {s}{s}{s}", .{
                 cwrap(a, app.use_color, theme.sgr.accent_bold, sp),
                 cwrap(a, app.use_color, theme.sgr.accent_bold, state_label),
                 cwrap(a, app.use_color, theme.sgr.muted, a.print("({s} · ↓ {s} tokens · ", .{ dur, tok_out_str }) catch "("),
                 phase_tag,
                 cwrap(a, app.use_color, theme.sgr.muted, if (phase == .waiting or phase == .idle) ")" else " · Esc)"),
             }) catch "";
-            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
+            line = truncateVisible(a, raw_line, cols) catch raw_line;
         } else if (app.queued) |q| {
-            const line = a.print("  {s} {s}", .{
+            const raw_line = a.print("  {s} {s}", .{
                 cwrap(a, app.use_color, theme.sgr.accent2, "↳ Queued:"),
                 cwrap(a, app.use_color, theme.sgr.muted, util.firstLine(q, cols -| 14)),
             }) catch "";
-            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
-        } else if (app.scroll > 0) {
-            const line = a.print("  {s}", .{
-                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑ Scrolled {d} lines · PgDn or End to return to bottom", .{app.scroll}) catch ""),
-            }) catch "";
-            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
+            line = truncateVisible(a, raw_line, cols) catch raw_line;
         }
-        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        screen_rows.append(a, line) catch {};
         // Clean 1-row breathing space between activity status and composer hairline.
-        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        screen_rows.append(a, "") catch {};
     }
 
-    // 5. Ultra-clean Hairline Multiline Composer (Claude + Agy style).
+    // 3b. Live step checklist (update_steps / update_focus).
+    for (step_rows.items) |srow| {
+        const fitted = truncateVisible(a, srow, cols) catch srow;
+        screen_rows.append(a, fitted) catch {};
+    }
+
+    // 4. Hairline multiline composer (Claude + Agy style).
     const rule_color = if (approval_copy != null) theme.sgr.warning_plain else theme.sgr.border;
-    const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + 1;
+    const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + steps_rows + 1;
 
     // Top hairline rule.
-    if (app.use_color) w.print("\x1b[{s}", .{rule_color}) catch {};
-    for (0..cols) |_| w.writeAll("─") catch {};
-    if (app.use_color) w.writeAll(esc_reset) catch {};
-    w.writeAll("\x1b[K\r\n") catch {};
+    {
+        var rule_row: std.ArrayList(u8) = .empty;
+        if (app.use_color) rule_row.print(a, "\x1b[{s}", .{rule_color}) catch {};
+        for (0..cols) |_| rule_row.appendSlice(a, "─") catch {};
+        if (app.use_color) rule_row.appendSlice(a, esc_reset) catch {};
+        screen_rows.append(a, rule_row.items) catch {};
+    }
 
     // Input rows.
     const show_start: usize = if (total_input_lines > input_rows) total_input_lines - input_rows else 0;
     for (0..input_rows) |ir| {
         const li = show_start + ir;
-        w.writeAll("  ") catch {};
+        var row_buf: std.ArrayList(u8) = .empty;
+        row_buf.appendSlice(a, "  ") catch {};
         if (app.input.items.len == 0 and ir == 0) {
             const placeholder = "Ask anything · / commands · @ files · ! shell";
             const ph_fit = fitLine(a, placeholder, text_room -| 2) catch "";
-            const row_str = a.print("{s}{s}", .{
+            row_buf.appendSlice(a, a.print("{s}{s}", .{
                 cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
                 cwrap(a, app.use_color, theme.sgr.dim_text, ph_fit),
-            }) catch "❯ ";
-            w.writeAll(row_str) catch {};
+            }) catch "❯ ") catch {};
         } else if (li < input_lines.items.len) {
             const raw_line = input_lines.items[li];
             const fitted = truncateVisible(a, raw_line, text_room) catch raw_line;
             if (li == 0 and std.mem.startsWith(u8, fitted, "❯ ")) {
                 const rest_txt = fitted["❯ ".len..];
-                const styled = a.print("{s}{s}", .{
+                row_buf.appendSlice(a, a.print("{s}{s}", .{
                     cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
                     cwrap(a, app.use_color, theme.sgr.text, rest_txt),
-                }) catch fitted;
-                w.writeAll(styled) catch {};
+                }) catch fitted) catch {};
             } else {
-                w.writeAll(cwrap(a, app.use_color, theme.sgr.text, fitted)) catch {};
+                row_buf.appendSlice(a, cwrap(a, app.use_color, theme.sgr.text, fitted)) catch {};
             }
         }
-        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        const fitted_row = truncateVisible(a, row_buf.items, cols) catch row_buf.items;
+        screen_rows.append(a, fitted_row) catch {};
     }
 
     // Bottom hairline rule.
-    if (app.use_color) w.print("\x1b[{s}", .{rule_color}) catch {};
-    for (0..cols) |_| w.writeAll("─") catch {};
-    if (app.use_color) w.writeAll(esc_reset) catch {};
-    w.writeAll("\x1b[K\r\n") catch {};
+    {
+        var rule_row: std.ArrayList(u8) = .empty;
+        if (app.use_color) rule_row.print(a, "\x1b[{s}", .{rule_color}) catch {};
+        for (0..cols) |_| rule_row.appendSlice(a, "─") catch {};
+        if (app.use_color) rule_row.appendSlice(a, esc_reset) catch {};
+        screen_rows.append(a, rule_row.items) catch {};
+    }
 
-    // 6. Quiet Transparent Footer (1 row, zero background fill).
+    // 5. Quiet transparent footer (1 row): mode, model, cwd, effort, usage, cost.
     {
         var left_buf: std.ArrayList(u8) = .empty;
-        left_buf.print(a, "  {s} {s} {s} {s} {s} {s} {s} {d}t {s} ↓ {s} tok", .{
+        const cwd_short = shortenStatusPath(a, app.cwd, app.home, 28);
+        const mode_text = a.print("mode:{s}", .{@tagName(app.agent.mode)}) catch @tagName(app.agent.mode);
+        const cost_text = a.print("${d:.4}", .{cost}) catch "$0.0000";
+        left_buf.print(a, "  {s} {s} {s} {s} {s} {s} {s} {s} {s} {d}t {s} ↓ {s} tok {s} {s}", .{
             cwrap(a, app.use_color, modeColor(app.agent.mode), "●"),
-            cwrap(a, app.use_color, modeColor(app.agent.mode), @tagName(app.agent.mode)),
+            cwrap(a, app.use_color, modeColor(app.agent.mode), mode_text),
             cwrap(a, app.use_color, theme.sgr.border, "·"),
             cwrap(a, app.use_color, theme.sgr.muted, app.agent.model.id),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.dim_text, cwd_short),
             cwrap(a, app.use_color, theme.sgr.border, "·"),
             cwrap(a, app.use_color, theme.sgr.dim_text, app.agent.settings.effort),
             cwrap(a, app.use_color, theme.sgr.border, "·"),
             turns,
             cwrap(a, app.use_color, theme.sgr.border, "·"),
             cwrap(a, app.use_color, theme.sgr.dim_text, tok_total),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.dim_text, cost_text),
         }) catch {};
-        if (cost > 0.00005) {
-            left_buf.print(a, " {s} {s}", .{
-                cwrap(a, app.use_color, theme.sgr.border, "·"),
-                cwrap(a, app.use_color, theme.sgr.dim_text, a.print("${d:.4}", .{cost}) catch ""),
-            }) catch {};
+
+        var right_full: []const u8 = "";
+        var right_short: []const u8 = "";
+        if (now_ms < app.copy_toast_until_ms and app.copy_toast_len > 0) {
+            const toast = app.copy_toast_buf[0..app.copy_toast_len];
+            const styled = a.print("{s}  ", .{cwrap(a, app.use_color, theme.sgr.success_plain, toast)}) catch "";
+            right_full = styled;
+            right_short = styled;
+        } else if (app.scroll > 0) {
+            right_full = a.print("{s}  ", .{
+                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑ Scrolled {d} lines · PgDn or End to bottom", .{app.scroll}) catch ""),
+            }) catch "";
+            right_short = a.print("{s}  ", .{
+                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑{d}", .{app.scroll}) catch ""),
+            }) catch "";
+        } else {
+            right_full = a.print("{s}  ", .{
+                cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse · Shift+Tab mode" else "Ctrl+O expand · Shift+Tab mode"),
+            }) catch "";
+            right_short = a.print("{s}  ", .{
+                cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse" else "Ctrl+O expand"),
+            }) catch "";
         }
 
-        const right_full = a.print("{s}  ", .{
-            cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse · Shift+Tab mode" else "Ctrl+O expand · Shift+Tab mode"),
-        }) catch "";
-        const right_short = a.print("{s}  ", .{
-            cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse" else "Ctrl+O expand"),
-        }) catch "";
-
+        var foot: std.ArrayList(u8) = .empty;
         const lw = visibleWidth(left_buf.items);
         const rw_full = visibleWidth(right_full);
         const rw_short = visibleWidth(right_short);
         if (lw + rw_full + 2 <= cols) {
-            w.writeAll(left_buf.items) catch {};
-            w.splatByteAll(' ', cols - lw - rw_full) catch {};
-            w.writeAll(right_full) catch {};
+            foot.appendSlice(a, left_buf.items) catch {};
+            foot.appendNTimes(a, ' ', cols - lw - rw_full) catch {};
+            foot.appendSlice(a, right_full) catch {};
         } else if (lw + rw_short + 2 <= cols) {
-            w.writeAll(left_buf.items) catch {};
-            w.splatByteAll(' ', cols - lw - rw_short) catch {};
-            w.writeAll(right_short) catch {};
+            foot.appendSlice(a, left_buf.items) catch {};
+            foot.appendNTimes(a, ' ', cols - lw - rw_short) catch {};
+            foot.appendSlice(a, right_short) catch {};
         } else {
-            const fitted = truncateVisible(a, left_buf.items, cols) catch left_buf.items;
-            w.writeAll(fitted) catch {};
+            foot.appendSlice(a, truncateVisible(a, left_buf.items, cols) catch left_buf.items) catch {};
         }
-        w.writeAll("\x1b[0m\x1b[K") catch {};
+        screen_rows.append(a, foot.items) catch {};
     }
 
-    // 7. Cursor placement inside composer.
+    if (screen_rows.items.len > rows) screen_rows.shrinkRetainingCapacity(rows);
+
+    // Update drag head against the fresh layout and paint selection highlights.
+    if (app.selection) |sel_opt| {
+        var sel = sel_opt;
+        if (app.selecting_history and app.dragging) {
+            const rel: usize = if (vis == 0) 0 else if (app.drag_screen_pt.row < header_rows) 0 else if (app.drag_screen_pt.row >= header_rows + vis) vis - 1 else app.drag_screen_pt.row - header_rows;
+            sel.head = historyPoint(start, vis, total, .{ .row = rel, .col = app.drag_screen_pt.col });
+            app.selection = sel;
+        }
+        if (app.use_color and !sel.anchor.eql(sel.head) and screen_rows.items.len > 0) {
+            const bounds = sel.bounds();
+            if (app.selecting_history) {
+                var r: usize = 0;
+                while (r < vis) : (r += 1) {
+                    const abs_row = start + r;
+                    if (abs_row < bounds.first.row or abs_row > bounds.last.row) continue;
+                    const scr_idx = header_rows + r;
+                    if (scr_idx >= screen_rows.items.len) break;
+                    const first_col = if (abs_row == bounds.first.row) bounds.first.col else 0;
+                    const past_col = if (abs_row == bounds.last.row) bounds.last.col + 1 else cols;
+                    const painted = ansi.selectScreenCells(a, screen_rows.items[scr_idx], first_col, past_col, true, true, theme.sgr.selection) catch continue;
+                    screen_rows.items[scr_idx] = painted;
+                }
+            } else {
+                const last_idx = screen_rows.items.len - 1;
+                const first_row = @min(bounds.first.row, last_idx);
+                const last_row = @min(bounds.last.row, last_idx);
+                var r = first_row;
+                while (r <= last_row) : (r += 1) {
+                    const first_col = if (r == bounds.first.row) bounds.first.col else 0;
+                    const past_col = if (r == bounds.last.row) bounds.last.col + 1 else cols;
+                    const painted = ansi.selectScreenCells(a, screen_rows.items[r], first_col, past_col, true, true, theme.sgr.selection) catch continue;
+                    screen_rows.items[r] = painted;
+                }
+            }
+        }
+    }
+
+    // Remember the drawn frame for mouse selection/extraction between frames.
+    app.drawn_frame = screen_rows.items;
+    app.drawn_usable = usable;
+    app.drawn_start = start;
+    app.drawn_vis = vis;
+    app.drawn_total = total;
+    app.drawn_transcript_top = header_rows;
+    app.drawn_cols = cols;
+    app.drawn_rows = screen_rows.items.len;
+
+    var outw: std.Io.Writer.Allocating = .init(app.gpa);
+    defer outw.deinit();
+    const w = &outw.writer;
+
+    // Synchronized update + home cursor (no \x1b[2J clear flicker!).
+    w.writeAll("\x1b[?2026h\x1b[?25l\x1b[H") catch {};
+    for (screen_rows.items, 0..) |row_in, ri| {
+        const fitted = truncateVisible(a, row_in, cols) catch row_in;
+        w.writeAll(fitted) catch {};
+        w.writeAll("\x1b[0m\x1b[K") catch {};
+        if (ri + 1 < screen_rows.items.len) w.writeAll("\r\n") catch {};
+    }
+
+    // 6. Cursor placement inside composer.
     if (approval_copy == null) {
         var cursor_lines: std.ArrayList([]const u8) = .empty;
         pushWrappedPlain(a, &cursor_lines, app.input.items[0..app.cursor], text_room, "❯ ", "  ") catch {};
@@ -2150,7 +2664,6 @@ fn render(app: *App, frame: u32) void {
     w.writeAll("\x1b[?2026l") catch {};
     term.write(app.tty, outw.written());
 }
-
 // ---- Entrypoint ------------------------------------------------------------------------
 
 pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) u8 {
@@ -2228,10 +2741,10 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         return 1;
     };
     defer term.restore(tty, &saved);
-    term.write(tty, "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
-    defer term.write(tty, "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l");
+    term.write(tty, "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[2J\x1b[H");
+    defer term.write(tty, "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l");
 
-    var state: State = .{ .gpa = gpa, .io = io };
+    var state: State = .{ .gpa = gpa, .io = io, .prog_enabled = prog.enabledFromEnv(env) };
     defer state.deinit();
     agent.observer = state.observer();
 
@@ -2259,6 +2772,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .tty = tty,
         .tui_arena = &tui_arena,
         .model_ctx = &model_ctx,
+        .frame_arena = .init(gpa),
         .banner_info = .{
             .version_str = version,
             .provider_name = resolved.model.provider,
@@ -2285,6 +2799,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             if (session_mod.Session.load(gpa, io, agent_dir, sid)) |s| {
                 app.session = s;
                 app.agent.importMessages(s.messages.items);
+                for (s.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
             } else |_| {}
         }
         if (app.session == null) {
@@ -2306,9 +2821,11 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     var last_ver: u64 = 0;
     var last_anim_ms: i64 = util.monoMs(io);
     var last_sz = term.size();
+    setAndFlushProgramStatus(&app, .idle);
 
     while (!app.quit) {
         app.drainWorker();
+        flushProgramStatus(&app);
         const key = kr.next(40);
         const was_dirty = app.dirty;
         app.dirty = false;
@@ -2437,6 +2954,9 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             },
             .page_up => {
                 app.scroll += 15;
+                app.selection = null;
+                app.dragging = false;
+                app.selecting_history = false;
                 app.dirty = true;
             },
             .page_down => {
@@ -2445,12 +2965,21 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             },
             .wheel_up => {
                 app.scroll += 3;
+                app.selection = null;
+                app.dragging = false;
+                app.selecting_history = false;
                 app.dirty = true;
             },
             .wheel_down => {
                 app.scroll -|= 3;
+                app.selection = null;
+                app.dragging = false;
+                app.selecting_history = false;
                 app.dirty = true;
             },
+            .mouse_down => |p| app.mouseDown(p),
+            .mouse_drag => |p| app.mouseDrag(p),
+            .mouse_up => |p| app.mouseUp(p),
             .ctrl_c => {
                 if (running) {
                     cancel.cancel();
@@ -2466,7 +2995,12 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 }
             },
             .esc => {
-                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                if (app.selection != null) {
+                    app.selection = null;
+                    app.dragging = false;
+                    app.selecting_history = false;
+                    app.dirty = true;
+                } else if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
                     app.palette_dismissed = true;
                     app.dirty = true;
                 } else if (running) {
@@ -2493,6 +3027,21 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         const cur_sz = term.size();
         const resized = (cur_sz.cols != last_sz.cols or cur_sz.rows != last_sz.rows);
         const now_ms = util.monoMs(io);
+        if (resized and app.selection != null) {
+            app.selection = null;
+            app.dragging = false;
+            app.selecting_history = false;
+            app.dirty = true;
+        }
+        if (app.selection != null and app.dragging and now_ms >= app.next_drag_scroll_ms) {
+            if (app.dragScroll()) app.dirty = true;
+            app.next_drag_scroll_ms = now_ms + 60;
+        }
+        if (app.copy_toast_until_ms > 0 and now_ms >= app.copy_toast_until_ms) {
+            app.copy_toast_until_ms = 0;
+            app.dirty = true;
+        }
+        flushProgramStatus(&app);
         const anim_tick = running and (now_ms - last_anim_ms >= 90);
 
         if (was_dirty or app.dirty or cur_ver != last_ver or resized or anim_tick) {
@@ -2503,6 +3052,14 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 frame +%= 1;
             }
             render(&app, frame);
+        }
+    }
+    if (app.state.prog_enabled) {
+        app.state.lock();
+        const cur = app.state.prog_last;
+        app.state.unlock();
+        if (cur == .working or cur == .wait_permission or cur == .wait_question or cur == .wait_auth) {
+            setAndFlushProgramStatus(&app, .idle);
         }
     }
     return 0;
@@ -2551,7 +3108,7 @@ test "slash palette matches command prefixes" {
     try std.testing.expectEqualStrings("/mode", matches[1].name);
 }
 
-test "banner renders rounded box with expected branding" {
+test "banner renders borderless rules with expected branding" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2569,12 +3126,43 @@ test "banner renders rounded box with expected branding" {
         .context_count = 1,
     }, 96, false);
     const joined = try std.mem.join(a, "\n", lines.items);
-    try std.testing.expect(std.mem.find(u8, joined, "╭") != null);
-    try std.testing.expect(std.mem.find(u8, joined, "╰") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "╭") == null);
+    try std.testing.expect(std.mem.find(u8, joined, "╰") == null);
+    try std.testing.expect(std.mem.find(u8, joined, "│") == null);
+    try std.testing.expect(std.mem.find(u8, joined, "─") != null);
     try std.testing.expect(std.mem.find(u8, joined, "◈ jig") != null);
     try std.testing.expect(std.mem.find(u8, joined, "native coding agent") != null);
     try std.testing.expect(std.mem.find(u8, joined, "~/project") != null);
     try std.testing.expect(std.mem.find(u8, joined, "Shortcuts") != null);
+    // First and last non-empty rows are plain horizontal rules.
+    try std.testing.expect(std.mem.trim(u8, lines.items[0], " ─").len == 0);
+    try std.testing.expect(std.mem.trim(u8, lines.items[lines.items.len - 2], " ─").len == 0);
+}
+
+test "extractSelectedText extracts history selection with ANSI and wide chars" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = [_][]const u8{
+        "\x1b[38;5;69mhello 你好 world\x1b[0m",
+        "second line here",
+        "third line",
+    };
+    const sel: ScreenSelection = .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 1, .col = 5 } };
+    const text = try extractSelectedText(a, &lines, sel, 40);
+    try std.testing.expectEqualStrings("你好 world\nsecond", text);
+
+    const backward: ScreenSelection = .{ .anchor = .{ .row = 1, .col = 5 }, .head = .{ .row = 0, .col = 6 } };
+    const same = try extractSelectedText(a, &lines, backward, 40);
+    try std.testing.expectEqualStrings("你好 world\nsecond", same);
+}
+
+test "historyPoint maps visible row to absolute transcript row" {
+    const p = historyPoint(10, 5, 20, .{ .row = 0, .col = 3 });
+    try std.testing.expectEqual(@as(usize, 10), p.row);
+    try std.testing.expectEqual(@as(usize, 3), p.col);
+    const clamped = historyPoint(10, 5, 20, .{ .row = 99, .col = 1 });
+    try std.testing.expectEqual(@as(usize, 14), clamped.row);
 }
 
 test "thinking block collapses and expands with Agy disclosure arrows" {
@@ -2622,7 +3210,7 @@ test "card rows maintain uniform visible width" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Banner card alignment.
+    // Banner: top and bottom rules align; content rows stay within the width.
     var banner: std.ArrayList([]const u8) = .empty;
     try appendBannerLines(a, &banner, .{
         .version_str = "0.1.0",
@@ -2637,9 +3225,11 @@ test "card rows maintain uniform visible width" {
         .context_count = 1,
     }, 96, true);
     const bw = visibleWidth(banner.items[0]);
+    try std.testing.expectEqual(@as(usize, 80), bw);
+    try std.testing.expectEqual(bw, visibleWidth(banner.items[banner.items.len - 2]));
     for (banner.items) |row| {
         if (row.len == 0) continue;
-        try std.testing.expectEqual(bw, visibleWidth(row));
+        try std.testing.expect(visibleWidth(row) <= 96);
     }
 
     // Slash palette card alignment.
@@ -2659,4 +3249,43 @@ test "card rows maintain uniform visible width" {
     const card = try buildApprovalCard(a, ap, 96, true);
     const aw = visibleWidth(card[0]);
     for (card) |row| try std.testing.expectEqual(aw, visibleWidth(row));
+}
+
+test "checklist panel renders live steps and windows long lists" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const steps = [_]StepView{
+        .{ .title = "Fix HTTPS over HTTP proxy tunnel", .status = .in_progress },
+        .{ .title = "Add selection and clipboard helpers", .status = .pending },
+        .{ .title = "Redesign TUI header, banner, and footer", .status = .pending },
+        .{ .title = "Enable mouse drag selection and copy", .status = .pending },
+        .{ .title = "Run tests, scanner, and cross-target checks", .status = .pending },
+    };
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendChecklistLines(a, &lines, &steps, "Reading file", true, 100, false);
+    const joined = try std.mem.join(a, "\n", lines.items);
+    try std.testing.expect(std.mem.find(u8, joined, "5 steps · Reading file…") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "● Fix HTTPS over HTTP proxy tunnel") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "○ Add selection and clipboard helpers") != null);
+
+    var many: [12]StepView = undefined;
+    for (&many, 0..) |*st, i| {
+        st.* = .{ .title = try a.print("Step {d}", .{i + 1}), .status = if (i < 5) .done else .pending };
+    }
+    many[5].status = .in_progress;
+    var lines2: std.ArrayList([]const u8) = .empty;
+    try appendChecklistLines(a, &lines2, &many, "", true, 100, false);
+    const joined2 = try std.mem.join(a, "\n", lines2.items);
+    try std.testing.expect(std.mem.find(u8, joined2, "⋮ 2 earlier") != null);
+    try std.testing.expect(std.mem.find(u8, joined2, "⋮ 0 earlier") == null);
+    try std.testing.expect(std.mem.find(u8, joined2, "⋮ 3 more") != null);
+    try std.testing.expect(std.mem.find(u8, joined2, "● Step 6") != null);
+
+    const item_views = [_]StepView{
+        .{ .title = "Done", .status = .done },
+        .{ .title = "Failed", .status = .failed },
+    };
+    try std.testing.expect(!checklistVisible(&item_views));
 }

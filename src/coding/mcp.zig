@@ -1,10 +1,12 @@
-//! Model Context Protocol client (stdio JSON-RPC 2.0).
+//! Model Context Protocol client (stdio + Streamable HTTP JSON-RPC 2.0).
 //! Supports direct tool exposure, deferred discovery via `tool_search`,
-//! per-server env, bounded responses, and timeouts.
+//! per-server env/headers, `Mcp-Session-Id` negotiation, bounded responses,
+//! timeouts, and graceful degradation when a server is unreachable.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const http = std.http;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const platform = @import("../support/platform.zig");
@@ -12,20 +14,28 @@ const version = @import("build_options").version;
 
 const eql = std.mem.eql;
 
+pub const max_http_response_bytes: usize = 4 << 20;
+pub const max_tools_per_server: usize = 128;
+
 pub const ToolResult = struct {
     content: []const u8,
     is_error: bool = false,
 };
 
 pub const Exposure = enum { direct, deferred };
+pub const Transport = enum { stdio, http };
 
 pub const EnvPair = struct { name: []const u8, value: []const u8 };
 
 pub const ServerConfig = struct {
     name: []const u8,
-    command: []const u8,
+    transport: Transport = .stdio,
+    command: []const u8 = "",
     args: []const []const u8 = &.{},
     env: []const EnvPair = &.{},
+    url: []const u8 = "",
+    headers: []const EnvPair = &.{},
+    timeout_ms: u32 = 20_000,
     exposure: Exposure = .direct,
     unsupported: []const u8 = "",
 };
@@ -38,11 +48,95 @@ const ToolDef = struct {
     server: *Server,
 };
 
+const HttpWatchdog = struct {
+    io: Io,
+    deadline_ms: i64,
+    done: std.atomic.Value(bool) = .init(false),
+    timed_out: std.atomic.Value(bool) = .init(false),
+    mutex: Io.Mutex = .init,
+    stream: ?Io.net.Stream = null,
+    thread: ?std.Thread = null,
+
+    fn start(self: *HttpWatchdog) void {
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch null;
+    }
+
+    fn setStream(self: *HttpWatchdog, s: Io.net.Stream) void {
+        self.mutex.lockUncancelable(self.io);
+        self.stream = s;
+        self.mutex.unlock(self.io);
+        if (self.timed_out.load(.acquire)) s.shutdown(self.io, .both) catch {};
+    }
+
+    fn stop(self: *HttpWatchdog) void {
+        self.done.store(true, .release);
+        self.mutex.lockUncancelable(self.io);
+        self.stream = null;
+        self.mutex.unlock(self.io);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+    }
+
+    fn run(self: *HttpWatchdog) void {
+        while (!self.done.load(.acquire)) {
+            if (util.monoMs(self.io) >= self.deadline_ms) {
+                self.timed_out.store(true, .release);
+                self.mutex.lockUncancelable(self.io);
+                const s = self.stream;
+                self.mutex.unlock(self.io);
+                if (s) |st| st.shutdown(self.io, .both) catch {};
+                return;
+            }
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(15), .awake) catch {};
+        }
+    }
+};
+
+fn parseSseJsonRpc(a: Allocator, raw: []const u8, expected_id: i64) ?json.Value {
+    var fallback: ?json.Value = null;
+    var data_buf: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, raw, '\n');
+    while (it.next()) |line_raw| {
+        const line = std.mem.trimEnd(u8, line_raw, "\r");
+        if (line.len == 0) {
+            if (data_buf.items.len > 0) {
+                if (json.parseOrNull(a, data_buf.items)) |v| {
+                    if (json.intOr(v, "id", -1) == expected_id) return v;
+                    if (fallback == null and (json.get(v, "result") != null or json.get(v, "error") != null)) {
+                        fallback = v;
+                    }
+                }
+                data_buf.clearRetainingCapacity();
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, line, "data:")) {
+            var rest = line["data:".len..];
+            if (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
+            if (data_buf.items.len > 0) data_buf.append(a, '\n') catch {};
+            data_buf.appendSlice(a, rest) catch {};
+        }
+    }
+    if (data_buf.items.len > 0) {
+        if (json.parseOrNull(a, data_buf.items)) |v| {
+            if (json.intOr(v, "id", -1) == expected_id) return v;
+            if (fallback == null and (json.get(v, "result") != null or json.get(v, "error") != null)) {
+                fallback = v;
+            }
+        }
+    }
+    return fallback;
+}
+
 const Server = struct {
     cfg: ServerConfig,
     io: Io,
     gpa: Allocator,
     child: ?std.process.Child = null,
+    http_client: ?http.Client = null,
+    session_id: []const u8 = "",
     connected: bool = false,
     dead: bool = false,
     next_id: i64 = 0,
@@ -50,7 +144,7 @@ const Server = struct {
     tools: std.ArrayList(ToolDef) = .empty,
     error_text: []const u8 = "",
 
-    fn send(self: *Server, line: []const u8) bool {
+    fn sendStdio(self: *Server, line: []const u8) bool {
         const f = (self.child orelse return false).stdin orelse return false;
         f.writeStreamingAll(self.io, line) catch return false;
         f.writeStreamingAll(self.io, "\n") catch return false;
@@ -69,6 +163,10 @@ const Server = struct {
             _ = c.wait(self.io) catch {};
         }
         self.child = null;
+        if (self.http_client) |*hc| {
+            hc.deinit();
+            self.http_client = null;
+        }
         self.connected = false;
         self.dead = true;
     }
@@ -121,12 +219,136 @@ const Server = struct {
         }
     }
 
-    fn rpc(self: *Server, a: Allocator, method: []const u8, params_json: []const u8, timeout_ms: i64) Rpc {
+    fn httpPost(self: *Server, a: Allocator, body: []const u8, timeout_ms: i64, store_arena: Allocator) union(enum) { ok: struct { status: u16, content_type: []const u8, body: []u8 }, err: []const u8 } {
+        const uri = std.Uri.parse(self.cfg.url) catch return .{ .err = "invalid HTTP MCP URL" };
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
+            return .{ .err = "HTTP MCP URL must use http or https" };
+        }
+        if (self.http_client == null) {
+            self.http_client = .{ .allocator = self.gpa, .io = self.io };
+        }
+        var extra: std.ArrayList(http.Header) = .empty;
+        var authorization: http.Client.Request.Headers.Value = .default;
+        extra.append(a, .{ .name = "accept", .value = "application/json, text/event-stream" }) catch {};
+        if (self.session_id.len > 0) {
+            extra.append(a, .{ .name = "mcp-session-id", .value = self.session_id }) catch {};
+        }
+        for (self.cfg.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                authorization = .{ .override = h.value };
+            } else if (!std.ascii.eqlIgnoreCase(h.name, "content-type") and !std.ascii.eqlIgnoreCase(h.name, "accept")) {
+                extra.append(a, .{ .name = h.name, .value = h.value }) catch {};
+            }
+        }
+
+        var wd: HttpWatchdog = .{
+            .io = self.io,
+            .deadline_ms = util.monoMs(self.io) + @max(timeout_ms, 500),
+        };
+        wd.start();
+
+        var req = self.http_client.?.request(.POST, uri, .{
+            .redirect_behavior = .unhandled,
+            .keep_alive = false,
+            .headers = .{
+                .user_agent = .{ .override = "jig/" ++ version },
+                .content_type = .{ .override = "application/json" },
+                .authorization = authorization,
+            },
+            .extra_headers = extra.items,
+        }) catch |e| {
+            wd.stop();
+            if (wd.timed_out.load(.acquire)) return .{ .err = "HTTP MCP request timed out" };
+            return .{ .err = a.print("HTTP MCP connect failed: {s}", .{@errorName(e)}) catch "HTTP MCP connect failed" };
+        };
+        var close_conn = true;
+        defer {
+            wd.stop();
+            if (close_conn) {
+                if (req.connection) |conn| conn.closing = true;
+            }
+            req.deinit();
+        }
+        if (req.connection) |conn| wd.setStream(conn.stream_reader.stream);
+
+        req.transfer_encoding = .{ .content_length = body.len };
+        var bw = req.sendBodyUnflushed(&.{}) catch |e| {
+            if (wd.timed_out.load(.acquire)) return .{ .err = "HTTP MCP request timed out" };
+            return .{ .err = a.print("HTTP MCP send failed: {s}", .{@errorName(e)}) catch "HTTP MCP send failed" };
+        };
+        bw.writer.writeAll(body) catch |e| {
+            if (wd.timed_out.load(.acquire)) return .{ .err = "HTTP MCP request timed out" };
+            return .{ .err = a.print("HTTP MCP write failed: {s}", .{@errorName(e)}) catch "HTTP MCP write failed" };
+        };
+        bw.end() catch {};
+        if (req.connection) |conn| conn.flush() catch {};
+
+        var response = req.receiveHead(&.{}) catch |e| {
+            if (wd.timed_out.load(.acquire)) return .{ .err = "HTTP MCP request timed out" };
+            return .{ .err = a.print("HTTP MCP receive failed: {s}", .{@errorName(e)}) catch "HTTP MCP receive failed" };
+        };
+        const status: u16 = @backingInt(response.head.status);
+        const ct = a.dupe(u8, response.head.content_type orelse "") catch "";
+
+        var hit = response.head.iterateHeaders();
+        while (hit.next()) |hdr| {
+            if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-session-id") and hdr.value.len > 0) {
+                self.session_id = store_arena.dupe(u8, hdr.value) catch self.session_id;
+            }
+        }
+
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => self.gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max) catch return .{ .err = "out of memory" },
+            .deflate, .gzip => self.gpa.alloc(u8, std.compress.flate.max_window_len) catch return .{ .err = "out of memory" },
+            .compress => return .{ .err = "unsupported HTTP MCP content encoding" },
+        };
+        defer if (decompress_buf.len > 0) self.gpa.free(decompress_buf);
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        var decompress: http.Decompress = undefined;
+        const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+        const resp_body = r.allocRemaining(a, .limited(max_http_response_bytes)) catch |e| {
+            if (wd.timed_out.load(.acquire)) return .{ .err = "HTTP MCP request timed out" };
+            return .{ .err = a.print("HTTP MCP body read failed: {s}", .{@errorName(e)}) catch "HTTP MCP body read failed" };
+        };
+        close_conn = false;
+        return .{ .ok = .{ .status = status, .content_type = ct, .body = resp_body } };
+    }
+
+    fn rpcHttp(self: *Server, a: Allocator, method: []const u8, params_json: []const u8, timeout_ms: i64, store_arena: Allocator) Rpc {
+        if (self.dead) return .{ .err = self.error_text };
+        self.next_id += 1;
+        const id = self.next_id;
+        const req_body = a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{f},\"params\":{s}}}", .{ id, json.fmtString(method), params_json }) catch return .{ .err = "out of memory" };
+        const res = switch (self.httpPost(a, req_body, timeout_ms, store_arena)) {
+            .err => |msg| return .{ .err = msg },
+            .ok => |r| r,
+        };
+        if (res.status < 200 or res.status >= 300) {
+            return .{ .err = a.print("HTTP MCP status {d}: {s}", .{ res.status, util.firstLine(util.trimSpace(res.body), 240) }) catch "HTTP MCP error" };
+        }
+        const is_sse = std.ascii.findIgnoreCase(res.content_type, "text/event-stream") != null;
+        const v_opt: ?json.Value = if (is_sse)
+            parseSseJsonRpc(a, res.body, id)
+        else
+            json.parseOrNull(a, util.trimSpace(res.body));
+        const v = v_opt orelse return .{ .err = "HTTP MCP returned invalid JSON-RPC payload" };
+        if (json.get(v, "error")) |e| {
+            const msg = json.strOr(e, "message", "unknown error");
+            return .{ .err = a.print("MCP error {d}: {s}", .{ json.int(e, "code"), msg }) catch "MCP error" };
+        }
+        return .{ .ok = json.get(v, "result") orelse json.emptyObject() };
+    }
+
+    fn rpc(self: *Server, a: Allocator, method: []const u8, params_json: []const u8, timeout_ms: i64, store_arena: Allocator) Rpc {
+        if (self.cfg.transport == .http) {
+            return self.rpcHttp(a, method, params_json, timeout_ms, store_arena);
+        }
         if (self.dead) return .{ .err = self.error_text };
         self.next_id += 1;
         const id = self.next_id;
         const line = a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{f},\"params\":{s}}}", .{ id, json.fmtString(method), params_json }) catch return .{ .err = "out of memory" };
-        if (!self.send(line)) {
+        if (!self.sendStdio(line)) {
             self.dead = true;
             self.error_text = "MCP server closed stdin";
             return .{ .err = self.error_text };
@@ -147,7 +369,7 @@ const Server = struct {
                 // Server-initiated request: reply to ping; ignore notifications.
                 if (json.str(v, "method").len > 0 and rid >= 0 and eql(u8, json.str(v, "method"), "ping")) {
                     const reply = a.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}", .{rid}) catch continue;
-                    _ = self.send(reply);
+                    _ = self.sendStdio(reply);
                 }
                 continue;
             }
@@ -167,29 +389,33 @@ const Server = struct {
             self.error_text = self.cfg.unsupported;
             return;
         }
-        var env = base_env.clone(a) catch {
-            self.dead = true;
-            self.error_text = "out of memory";
-            return;
-        };
-        for (self.cfg.env) |e| env.put(e.name, e.value) catch {};
-        var argv: std.ArrayList([]const u8) = .empty;
-        argv.append(a, self.cfg.command) catch {};
-        argv.appendSlice(a, self.cfg.args) catch {};
-        self.child = std.process.spawn(self.io, .{
-            .argv = argv.items,
-            .cwd = .{ .path = cwd },
-            .environ_map = &env,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        }) catch |e| {
-            self.dead = true;
-            self.error_text = a.print("cannot start MCP server {s}: {s}", .{ self.cfg.name, @errorName(e) }) catch "cannot start MCP server";
-            return;
-        };
+        const timeout_ms: i64 = @intCast(std.math.clamp(self.cfg.timeout_ms, 1_000, 120_000));
+        if (self.cfg.transport == .stdio) {
+            var env = base_env.clone(a) catch {
+                self.dead = true;
+                self.error_text = "out of memory";
+                return;
+            };
+            for (self.cfg.env) |e| env.put(e.name, e.value) catch {};
+            var argv: std.ArrayList([]const u8) = .empty;
+            argv.append(a, self.cfg.command) catch {};
+            argv.appendSlice(a, self.cfg.args) catch {};
+            self.child = std.process.spawn(self.io, .{
+                .argv = argv.items,
+                .cwd = .{ .path = cwd },
+                .environ_map = &env,
+                .stdin = .pipe,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            }) catch |e| {
+                self.dead = true;
+                self.error_text = a.print("cannot start MCP server {s}: {s}", .{ self.cfg.name, @errorName(e) }) catch "cannot start MCP server";
+                return;
+            };
+        }
+
         const init_params = a.print("{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"jig\",\"version\":{f}}}}}", .{json.fmtString(version)}) catch "";
-        switch (self.rpc(a, "initialize", init_params, 20_000)) {
+        switch (self.rpc(a, "initialize", init_params, timeout_ms, a)) {
             .err => |msg| {
                 self.error_text = a.dupe(u8, msg) catch "MCP initialize failed";
                 self.stop();
@@ -198,8 +424,12 @@ const Server = struct {
             .ok => {},
         }
         const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
-        _ = self.send(note);
-        const list = switch (self.rpc(a, "tools/list", "{}", 20_000)) {
+        if (self.cfg.transport == .http) {
+            _ = self.httpPost(a, note, timeout_ms, a);
+        } else {
+            _ = self.sendStdio(note);
+        }
+        const list = switch (self.rpc(a, "tools/list", "{}", timeout_ms, a)) {
             .err => |msg| {
                 self.error_text = a.dupe(u8, msg) catch "MCP tools/list failed";
                 self.stop();
@@ -208,6 +438,7 @@ const Server = struct {
             .ok => |res| res,
         };
         for (json.arr(list, "tools")) |t| {
+            if (self.tools.items.len >= max_tools_per_server) break;
             const name = json.str(t, "name");
             if (name.len == 0) continue;
             var exposed = name;
@@ -225,13 +456,37 @@ const Server = struct {
                 .orig_name = a.dupe(u8, name) catch name,
                 .exposed = a.dupe(u8, exposed) catch exposed,
                 .description = a.dupe(u8, json.str(t, "description")) catch "",
-                .input_schema = json.get(t, "inputSchema") orelse json.emptyObject(),
+                .input_schema = json.clone(a, json.get(t, "inputSchema") orelse json.emptyObject()) catch json.emptyObject(),
                 .server = self,
             }) catch {};
         }
         self.connected = true;
     }
 };
+
+fn parseTransport(val: json.Value, cmd: []const u8, url: []const u8) Transport {
+    const t = json.str(val, "transport");
+    if (eql(u8, t, "http") or eql(u8, t, "streamable-http") or eql(u8, t, "streamable_http")) return .http;
+    if (eql(u8, t, "stdio")) return .stdio;
+    if (url.len > 0 and cmd.len == 0) return .http;
+    return .stdio;
+}
+
+fn validateServerConfig(transport: Transport, cmd: []const u8, url: []const u8) []const u8 {
+    switch (transport) {
+        .stdio => {
+            if (cmd.len == 0) return "MCP server has no command";
+            return "";
+        },
+        .http => {
+            if (url.len == 0) return "HTTP MCP server has no url";
+            if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://")) {
+                return "HTTP MCP server url must start with http:// or https://";
+            }
+            return "";
+        },
+    }
+}
 
 pub const Manager = struct {
     gpa: Allocator,
@@ -258,8 +513,8 @@ pub const Manager = struct {
     pub fn load(self: *Manager, io: Io, a: Allocator, agent_dir: []const u8, cwd: []const u8) void {
         const aa = self.arena.allocator();
         // Only the user-controlled agent directory is loaded automatically.
-        // Project-local MCP configs could execute arbitrary commands from a
-        // cloned repository, so they are intentionally not auto-loaded.
+        // Project-local MCP configs could execute arbitrary commands or contact
+        // attacker endpoints from a cloned repository, so they are not auto-loaded.
         _ = cwd;
         const p_agent = util.join(a, &.{ agent_dir, "mcp.json" }) catch "";
         const paths = [_][]const u8{p_agent};
@@ -276,6 +531,8 @@ pub const Manager = struct {
                 if (!json.boolOr(val, "enabled", true)) continue;
                 if (self.findServer(name) != null) continue;
                 const cmd = json.str(val, "command");
+                const url = json.str(val, "url");
+                const transport = parseTransport(val, cmd, url);
                 const srv = aa.create(Server) catch continue;
                 var args_list: std.ArrayList([]const u8) = .empty;
                 for (json.arr(val, "args")) |av| {
@@ -288,15 +545,28 @@ pub const Manager = struct {
                         if (json.asStr(ee.value_ptr.*)) |sv| env_list.append(aa, .{ .name = aa.dupe(u8, ee.key_ptr.*) catch continue, .value = aa.dupe(u8, sv) catch continue }) catch {};
                     }
                 };
+                var hdr_list: std.ArrayList(EnvPair) = .empty;
+                if (json.get(val, "headers")) |hv| if (hv == .object) {
+                    var hit = hv.object.iterator();
+                    while (hit.next()) |he| {
+                        if (json.asStr(he.value_ptr.*)) |sv| hdr_list.append(aa, .{ .name = aa.dupe(u8, he.key_ptr.*) catch continue, .value = aa.dupe(u8, sv) catch continue }) catch {};
+                    }
+                };
+                const raw_to = json.intOr(val, "timeout_ms", 20_000);
+                const to_ms: u32 = @intCast(std.math.clamp(raw_to, 1_000, 120_000));
                 const exposure: Exposure = if (eql(u8, json.str(val, "exposure"), "deferred")) .deferred else .direct;
                 srv.* = .{
                     .cfg = .{
                         .name = aa.dupe(u8, name) catch continue,
+                        .transport = transport,
                         .command = aa.dupe(u8, cmd) catch continue,
                         .args = args_list.toOwnedSlice(aa) catch &.{},
                         .env = env_list.toOwnedSlice(aa) catch &.{},
+                        .url = aa.dupe(u8, url) catch continue,
+                        .headers = hdr_list.toOwnedSlice(aa) catch &.{},
+                        .timeout_ms = to_ms,
                         .exposure = exposure,
-                        .unsupported = if (cmd.len == 0) (if (json.str(val, "url").len > 0) "HTTP MCP servers are not supported in v1" else "MCP server has no command") else "",
+                        .unsupported = validateServerConfig(transport, cmd, url),
                     },
                     .io = io,
                     .gpa = self.gpa,
@@ -433,7 +703,8 @@ pub const Manager = struct {
         }
         const args_text = json.stringify(a, input) catch return .{ .content = "out of memory", .is_error = true };
         const params = a.print("{{\"name\":{f},\"arguments\":{s}}}", .{ json.fmtString(t.orig_name), args_text }) catch return .{ .content = "out of memory", .is_error = true };
-        const res = switch (t.server.rpc(a, "tools/call", params, 120_000)) {
+        const call_timeout: i64 = @max(@as(i64, t.server.cfg.timeout_ms), 60_000);
+        const res = switch (t.server.rpc(a, "tools/call", params, call_timeout, self.arena.allocator())) {
             .err => |msg| return .{ .content = msg, .is_error = true },
             .ok => |r| r,
         };
@@ -473,25 +744,67 @@ pub fn parseConfig(a: Allocator, raw: []const u8) ![]const ServerConfig {
         for (json.arr(val, "args")) |av| {
             if (json.asStr(av)) |s| try args_list.append(a, s);
         }
+        const cmd = json.str(val, "command");
+        const url = json.str(val, "url");
+        const transport = parseTransport(val, cmd, url);
+        const raw_to = json.intOr(val, "timeout_ms", 20_000);
         try out.append(a, .{
             .name = e.key_ptr.*,
-            .command = json.str(val, "command"),
+            .transport = transport,
+            .command = cmd,
             .args = try args_list.toOwnedSlice(a),
+            .url = url,
+            .timeout_ms = @intCast(std.math.clamp(raw_to, 1_000, 120_000)),
             .exposure = if (eql(u8, json.str(val, "exposure"), "deferred")) .deferred else .direct,
+            .unsupported = validateServerConfig(transport, cmd, url),
         });
     }
     return out.toOwnedSlice(a);
 }
 
-test "mcp config parsing" {
+test "mcp config parsing supports stdio and http transports" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const cfgs = try parseConfig(a,
-        \\{"mcpServers":{"mockmcp":{"command":"python3","args":["server.py","--log","x"],"exposure":"deferred"}}}
+        \\{"mcpServers":{
+        \\  "mockmcp":{"command":"python3","args":["server.py","--log","x"],"exposure":"deferred"},
+        \\  "remote":{"url":"http://127.0.0.1:9000/mcp","exposure":"direct","timeout_ms":15000}
+        \\}}
     );
-    try std.testing.expectEqual(@as(usize, 1), cfgs.len);
-    try std.testing.expectEqualStrings("mockmcp", cfgs[0].name);
-    try std.testing.expectEqual(@as(usize, 3), cfgs[0].args.len);
-    try std.testing.expectEqual(Exposure.deferred, cfgs[0].exposure);
+    try std.testing.expectEqual(@as(usize, 2), cfgs.len);
+    var saw_stdio = false;
+    var saw_http = false;
+    for (cfgs) |c| {
+        if (eql(u8, c.name, "mockmcp")) {
+            saw_stdio = true;
+            try std.testing.expectEqual(Transport.stdio, c.transport);
+            try std.testing.expectEqual(@as(usize, 3), c.args.len);
+            try std.testing.expectEqual(Exposure.deferred, c.exposure);
+        } else if (eql(u8, c.name, "remote")) {
+            saw_http = true;
+            try std.testing.expectEqual(Transport.http, c.transport);
+            try std.testing.expectEqualStrings("http://127.0.0.1:9000/mcp", c.url);
+            try std.testing.expectEqual(@as(u32, 15_000), c.timeout_ms);
+            try std.testing.expectEqualStrings("", c.unsupported);
+        }
+    }
+    try std.testing.expect(saw_stdio and saw_http);
+}
+
+test "http mcp sse json-rpc extractor" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sse_body =
+        \\event: message
+        \\data: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}
+        \\
+        \\event: message
+        \\data: {"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"ping"}]}}
+        \\
+    ;
+    const v = parseSseJsonRpc(a, sse_body, 7).?;
+    try std.testing.expectEqual(@as(i64, 7), json.int(v, "id"));
+    try std.testing.expectEqual(@as(usize, 1), json.arr(json.get(v, "result").?, "tools").len);
 }

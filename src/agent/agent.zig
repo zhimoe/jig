@@ -32,6 +32,10 @@ pub const Observer = struct {
     on_turn_end: ?*const fn (ctx: ?*anyopaque, res: *const provider.Response) void = null,
     on_agent_end: ?*const fn (ctx: ?*anyopaque, res: *const TurnResult) void = null,
     on_status: ?*const fn (ctx: ?*anyopaque, text: []const u8) void = null,
+    /// Called after a successful update_steps tool call with the validated input.
+    on_steps: ?*const fn (ctx: ?*anyopaque, steps: json.Value) void = null,
+    /// Called after a successful update_focus tool call with the raw focus phrase.
+    on_focus: ?*const fn (ctx: ?*anyopaque, focus: []const u8) void = null,
     /// Interactive approval: return true to allow an `ask` decision.
     on_permission: ?*const fn (ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool = null,
 
@@ -102,6 +106,7 @@ pub const Agent = struct {
     depth: u8 = 0,
     audit: ?*audit_mod.Log = null,
     hooks: hooks_mod.Hooks,
+    policy_rules: policy_mod.RuleSet,
     bg_jobs: std.StringHashMapUnmanaged(BgJob) = .empty,
     bg_seq: u32 = 0,
     bg_started: bool = false,
@@ -111,12 +116,24 @@ pub const Agent = struct {
     usage_cache_read: i64 = 0,
     usage_cache_write: i64 = 0,
     usage_cost: f64 = 0,
+    last_prompt_tokens: i64 = 0,
     /// Called when a file tool changes a file (for session snapshots).
     on_change_ctx: ?*anyopaque = null,
     on_change: ?*const fn (ctx: ?*anyopaque, ch: tools.Change) void = null,
+    /// Stable monotonic IDs for canonical messages, compaction checkpoints, and file changes.
+    next_msg_seq: u64 = 1,
+    next_compact_seq: u64 = 1,
+    next_change_seq: u64 = 1,
+    tracked_changes: std.ArrayList(TrackedChange) = .empty,
     /// Optional extra tools provided by the host (e.g. subagent task tool).
     extra_tools: ?*const fn (ctx: ?*anyopaque, a: Allocator) Allocator.Error![]json.Value = null,
     extra_ctx: ?*anyopaque = null,
+
+    pub const TrackedChange = struct {
+        id: []const u8,
+        msg_id: []const u8,
+        path: []const u8,
+    };
 
     pub fn init(opts: InitOptions, cancel: *Cancel) !*Agent {
         const self = try opts.gpa.create(Agent);
@@ -142,25 +159,50 @@ pub const Agent = struct {
             .cancel = cancel,
             .session_id = util.newId(aa, opts.io, "s") catch "s",
             .hooks = hooks_mod.Hooks.init(opts.gpa),
+            .policy_rules = policy_mod.RuleSet.init(opts.gpa),
         };
         errdefer {
             self.mcp.deinit();
             self.skills.deinit();
             self.hooks.deinit();
+            self.policy_rules.deinit();
         }
         const aa2 = self.arena.allocator();
         self.mode = policy_mod.parseMode(opts.settings.mode) orelse .auto;
         self.sandbox_mode = sandbox_mod.parseMode(opts.settings.sandbox);
+        self.http.loadEnvProxies(opts.env);
+        if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(opts.env, "JIG_CONNECT_TIMEOUT_MS")), 10)) |v| {
+            self.settings.connect_timeout_ms = v;
+        } else |_| {}
+        if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(opts.env, "JIG_IDLE_TIMEOUT_MS")), 10)) |v| {
+            self.settings.idle_timeout_ms = v;
+        } else |_| {}
+        if (self.settings.timeout_ms == 0) {
+            if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(opts.env, "JIG_TOTAL_TIMEOUT_MS")), 10)) |v| {
+                self.settings.timeout_ms = v;
+            } else |_| {}
+        }
+        if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(opts.env, "JIG_COMPACT_TOKENS")), 10)) |v| {
+            self.settings.compact_at_tokens = v;
+        } else |_| {}
         self.self_exe = std.process.executablePathAlloc(opts.io, aa2) catch "";
         self.core_tools = json.parse(aa2, tools.schema) catch return error.OutOfMemory;
         if (!opts.settings.no_skills) self.skills.load(opts.io, agent_dir, cwd);
-        self.hooks.load(opts.io, agent_dir, cwd, opts.settings.hook_allow_project);
+        self.hooks.loadWithTrust(opts.io, opts.env, agent_dir, cwd, opts.settings.hook_allow_project);
+        self.policy_rules.load(opts.io, agent_dir, cwd, self.hooks.project_trust_status == .trusted or opts.settings.hook_allow_project);
         if (!opts.settings.no_mcp) {
             self.mcp.load(opts.io, aa2, agent_dir, cwd);
             self.mcp.connectDirect(self.mcp.arena.allocator(), cwd, opts.child_env);
         }
         self.system_prompt = try self.buildSystemPrompt();
-        if (!opts.settings.no_session) self.audit = audit_mod.Log.open(opts.gpa, opts.io, opts.env, agent_dir) catch null;
+        if (!opts.settings.no_session) {
+            self.audit = audit_mod.Log.open(opts.gpa, opts.io, opts.env, agent_dir) catch null;
+            if (self.audit) |au| {
+                if (self.hooks.project_trust_status == .hooks_changed) {
+                    au.record("project_hooks_changed", "", self.session_id, false, "project .jig/hooks.json modified since trust was recorded; skipped until re-confirmed");
+                }
+            }
+        }
         return self;
     }
 
@@ -184,6 +226,7 @@ pub const Agent = struct {
         self.http.deinit();
         self.skills.deinit();
         self.hooks.deinit();
+        self.policy_rules.deinit();
         self.arena.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -202,6 +245,10 @@ pub const Agent = struct {
 
     pub fn resetConversation(self: *Agent) void {
         self.messages = .empty;
+        self.tracked_changes = .empty;
+        self.next_msg_seq = 1;
+        self.next_compact_seq = 1;
+        self.next_change_seq = 1;
         self.usage_in = 0;
         self.usage_out = 0;
         self.usage_cache_read = 0;
@@ -209,15 +256,69 @@ pub const Agent = struct {
         self.usage_cost = 0;
     }
 
+    fn allocMessageId(self: *Agent) Allocator.Error![]const u8 {
+        const aa = self.arena.allocator();
+        const id = try aa.print("m{d}", .{self.next_msg_seq});
+        self.next_msg_seq += 1;
+        return id;
+    }
+
+    fn allocChangeId(self: *Agent) Allocator.Error![]const u8 {
+        const aa = self.arena.allocator();
+        const id = try aa.print("c{d}", .{self.next_change_seq});
+        self.next_change_seq += 1;
+        return id;
+    }
+
+    pub fn lastMessageId(self: *const Agent) []const u8 {
+        if (self.messages.items.len == 0) return "";
+        return json.str(self.messages.items[self.messages.items.len - 1], "id");
+    }
+
+    pub fn lastChangeId(self: *const Agent) []const u8 {
+        if (self.tracked_changes.items.len == 0) return "";
+        return self.tracked_changes.items[self.tracked_changes.items.len - 1].id;
+    }
+
+    pub fn recordTrackedChange(self: *Agent, id: []const u8, msg_id: []const u8, path: []const u8) void {
+        const aa = self.arena.allocator();
+        const cid: []const u8 = if (id.len > 0) blk: {
+            if (std.mem.startsWith(u8, id, "c")) {
+                if (std.fmt.parseInt(u64, id[1..], 10)) |n| {
+                    self.next_change_seq = @max(self.next_change_seq, n + 1);
+                } else |_| {}
+            }
+            break :blk aa.dupe(u8, id) catch return;
+        } else (self.allocChangeId() catch return);
+        self.tracked_changes.append(aa, .{
+            .id = cid,
+            .msg_id = aa.dupe(u8, msg_id) catch return,
+            .path = aa.dupe(u8, path) catch return,
+        }) catch {};
+    }
+
     fn appendMessage(self: *Agent, role: []const u8, content: json.Value) !void {
         const aa = self.arena.allocator();
-        try self.messages.append(aa, try json.object(aa, .{ .role = role, .content = content }));
+        const id = try self.allocMessageId();
+        try self.messages.append(aa, try json.object(aa, .{ .id = id, .role = role, .content = content }));
     }
 
     pub fn addUserText(self: *Agent, text: []const u8) !void {
+        return self.addUserMessage(text, &.{});
+    }
+
+    pub fn addUserMessage(self: *Agent, text: []const u8, images: []const provider.ImageAttachment) !void {
         const aa = self.arena.allocator();
         var blocks = json.emptyArray(aa);
-        try json.push(&blocks, try json.object(aa, .{ .type = "text", .text = try aa.dupe(u8, text) }));
+        if (text.len > 0) {
+            try json.push(&blocks, try json.object(aa, .{ .type = "text", .text = try aa.dupe(u8, text) }));
+        }
+        for (images) |img| {
+            try json.push(&blocks, try provider.imageBlock(aa, .{
+                .media_type = try aa.dupe(u8, img.media_type),
+                .data = try aa.dupe(u8, img.data),
+            }));
+        }
         try self.appendMessage("user", blocks);
     }
 
@@ -262,25 +363,25 @@ pub const Agent = struct {
         c.obs.thinking(s);
     }
 
-    fn authorize(self: *Agent, a: Allocator, name: []const u8, input: json.Value) bool {
+    const AuthDecision = struct {
+        allowed: bool,
+        verdict: policy_mod.Verdict,
+        interactive_denied: bool = false,
+        non_interactive: bool = false,
+    };
+
+    fn authorize(self: *Agent, a: Allocator, name: []const u8, input: json.Value) AuthDecision {
         if (eql(u8, name, "task") and self.settings.subagents and self.depth == 0) {
             if (self.mode == .plan) {
-                // In plan mode only read-only exploration sub-agents are allowed.
                 const prof = json.str(input, "profile");
-                return eql(u8, prof, "explore");
+                if (eql(u8, prof, "explore")) {
+                    return .{ .allowed = true, .verdict = .{ .decision = .allow, .source = .mode, .reason = "plan mode allows explore sub-agent" } };
+                }
+                return .{ .allowed = false, .verdict = .{ .decision = .deny, .source = .mode, .reason = "plan mode only allows explore sub-agents" } };
             }
-            return true;
+            return .{ .allowed = true, .verdict = .{ .decision = .allow, .source = .mode, .reason = "sub-agent task allowed" } };
         }
-        if (eql(u8, name, "skill") or eql(u8, name, "tool_search") or eql(u8, name, "bash_output") or (eql(u8, name, "web_fetch") and self.settings.web_tools)) return true;
-        if (eql(u8, name, "bash_kill")) return self.mode != .plan;
-        if (eql(u8, name, "bash") and json.boolOr(input, "run_in_background", false)) {
-            const cmd = json.str(input, "command");
-            if (policy_mod.dangerousCommand(cmd)) return false;
-            if (self.mode == .yolo or self.mode == .auto) return true;
-            if (self.observer.on_permission) |f| return f(self.observer.ctx, name, input);
-            return false;
-        }
-        const d = policy_mod.authorize(a, .{
+        const v = policy_mod.evaluate(a, .{
             .mode = self.mode,
             .io = self.io,
             .env = self.env,
@@ -288,13 +389,17 @@ pub const Agent = struct {
             .agent_dir = self.agent_dir,
             .tool = name,
             .input = input,
+            .rules = &self.policy_rules,
         });
-        switch (d) {
-            .allow => return true,
-            .deny => return false,
+        switch (v.decision) {
+            .allow => return .{ .allowed = true, .verdict = v },
+            .deny => return .{ .allowed = false, .verdict = v },
             .ask => {
-                if (self.observer.on_permission) |f| return f(self.observer.ctx, name, input);
-                return false;
+                if (self.observer.on_permission) |f| {
+                    const ok = f(self.observer.ctx, name, input);
+                    return .{ .allowed = ok, .verdict = v, .interactive_denied = !ok };
+                }
+                return .{ .allowed = false, .verdict = v, .non_interactive = true };
             },
         }
     }
@@ -633,6 +738,7 @@ pub const Agent = struct {
         if (tools.call(a, env, name, input)) |out| {
             if (out.change) |ch| {
                 if (self.audit) |au| au.record("file_change", name, self.session_id, true, ch.path);
+                self.recordTrackedChange("", self.lastMessageId(), ch.path);
                 if (self.on_change) |f| f(self.on_change_ctx, ch);
             }
             return .{ .content = out.content, .is_error = out.is_error };
@@ -653,9 +759,26 @@ pub const Agent = struct {
                 return .{ .content = a.print("Blocked by before_tool hook: {s}", .{util.firstLine(hd.reason, 300)}) catch "Blocked by hook", .is_error = true };
             }
         }
-        if (!self.authorize(a, name, input)) {
-            if (self.audit) |au| au.record("permission_denied", name, self.session_id, false, json.stringify(a, input) catch "");
-            return .{ .content = "Permission denied: this action requires approval (not available in the current mode). Use an allowed approach or ask the user to approve/enable yolo mode.", .is_error = true };
+        const auth = self.authorize(a, name, input);
+        if (!auth.allowed) {
+            const src_name = @tagName(auth.verdict.source);
+            const raw_in = json.stringify(a, input) catch "";
+            const audit_detail = if (auth.verdict.rule_id.len > 0)
+                (a.print("source={s} rule={s} reason={s} input={s}", .{ src_name, auth.verdict.rule_id, auth.verdict.reason, raw_in }) catch raw_in)
+            else
+                (a.print("source={s} reason={s} input={s}", .{ src_name, auth.verdict.reason, raw_in }) catch raw_in);
+            if (self.audit) |au| au.record("permission_denied", name, self.session_id, false, audit_detail);
+            const suffix: []const u8 = if (auth.non_interactive)
+                " (interactive approval unavailable in non-interactive mode)"
+            else if (auth.interactive_denied)
+                " (denied by user)"
+            else
+                "";
+            const msg = if (auth.verdict.rule_id.len > 0)
+                (a.print("Permission denied [{s}:{s}]: {s}{s}", .{ src_name, auth.verdict.rule_id, auth.verdict.reason, suffix }) catch "Permission denied")
+            else
+                (a.print("Permission denied [{s}]: {s}{s}", .{ src_name, auth.verdict.reason, suffix }) catch "Permission denied");
+            return .{ .content = msg, .is_error = true };
         }
         if (self.audit) |au| au.record("tool_call", name, self.session_id, true, json.stringify(a, input) catch "");
         var out = self.executeTool(a, name, input);
@@ -663,6 +786,13 @@ pub const Agent = struct {
             const payload = json.object(a, .{ .tool = name, .input = input, .output = out.content, .is_error = out.is_error, .session_id = self.session_id }) catch json.emptyObject();
             const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "after_tool", name, payload);
             if (hd.content) |c| out.content = a.dupe(u8, c) catch out.content;
+        }
+        if (!out.is_error) {
+            if (eql(u8, name, "update_steps")) {
+                if (self.observer.on_steps) |f| f(self.observer.ctx, input);
+            } else if (eql(u8, name, "update_focus")) {
+                if (self.observer.on_focus) |f| f(self.observer.ctx, json.str(input, "focus"));
+            }
         }
         if (self.audit) |au| au.record("tool_result", name, self.session_id, !out.is_error, out.content);
         return out;
@@ -690,13 +820,10 @@ pub const Agent = struct {
         return @intCast(bytes / 4 + 64);
     }
 
-    /// Summarizes older turns when context approaches the compaction point.
-    pub fn compact(self: *Agent) bool {
-        const limit: i64 = @intCast(@as(u64, self.model.context_window) * 70 / 100);
-        if (self.messages.items.len < 8) return false;
-        const aa = self.arena.allocator();
-        // Find a fresh user-text message to cut at, keeping at least the last exchange.
-        var cut: usize = self.messages.items.len;
+    fn findCompactionCut(self: *const Agent) ?usize {
+        if (self.messages.items.len < 4) return null;
+        // Find a fresh user-text message to cut at, keeping at least the last exchange
+        // intact so tool_use/tool_result pairs are never split across the boundary.
         var i: usize = self.messages.items.len;
         while (i > 0) {
             i -= 1;
@@ -709,12 +836,233 @@ pub const Agent = struct {
                     break;
                 };
                 if (!has_tool_result) {
-                    cut = i;
-                    break;
+                    // Do not re-fold if cut == 1 and messages[0] is already a compaction summary.
+                    if (i == 1 and json.get(self.messages.items[0], "compaction") != null) return null;
+                    return i;
                 }
             }
         }
-        if (cut == 0 or cut > self.messages.items.len) return false;
+        return null;
+    }
+
+    fn appendUniqueStr(a: Allocator, list: *std.ArrayList([]const u8), item: []const u8) void {
+        if (item.len == 0) return;
+        for (list.items) |existing| {
+            if (eql(u8, existing, item)) return;
+        }
+        list.append(a, a.dupe(u8, item) catch return) catch {};
+    }
+
+    /// Replaces `messages[0..cut]` with a traceable compaction checkpoint that
+    /// retains user constraints, open goals, tool refs, folded IDs, and file changes.
+    pub fn compactWithSummary(self: *Agent, summary_in: []const u8) bool {
+        const cut = self.findCompactionCut() orelse return false;
+        const aa = self.arena.allocator();
+
+        var prev_generation: i64 = 0;
+        var folded_ids: std.ArrayList([]const u8) = .empty;
+        var change_ids: std.ArrayList([]const u8) = .empty;
+        var changed_files: std.ArrayList([]const u8) = .empty;
+        var user_constraints: std.ArrayList([]const u8) = .empty;
+        var open_goals: std.ArrayList([]const u8) = .empty;
+        var tool_refs = json.emptyArray(aa);
+        var seen_tool_ids: std.ArrayList([]const u8) = .empty;
+
+        for (self.messages.items[0..cut]) |m| {
+            const mid = json.str(m, "id");
+            if (mid.len > 0) appendUniqueStr(aa, &folded_ids, mid);
+
+            // Transitively inherit metadata from any prior compaction checkpoint.
+            if (json.get(m, "compaction")) |comp| {
+                if (json.isObject(comp)) {
+                    const g = json.intOr(comp, "generation", 1);
+                    if (g > prev_generation) prev_generation = g;
+                    for (json.arr(comp, "folded_msg_ids")) |v| {
+                        if (json.asStr(v)) |s| appendUniqueStr(aa, &folded_ids, s);
+                    }
+                    for (json.arr(comp, "change_ids")) |v| {
+                        if (json.asStr(v)) |s| appendUniqueStr(aa, &change_ids, s);
+                    }
+                    for (json.arr(comp, "changed_files")) |v| {
+                        if (json.asStr(v)) |s| appendUniqueStr(aa, &changed_files, s);
+                    }
+                    for (json.arr(comp, "user_constraints")) |v| {
+                        if (json.asStr(v)) |s| if (user_constraints.items.len < 16) appendUniqueStr(aa, &user_constraints, s);
+                    }
+                    for (json.arr(comp, "open_goals")) |v| {
+                        if (json.asStr(v)) |s| if (open_goals.items.len < 8) appendUniqueStr(aa, &open_goals, s);
+                    }
+                    for (json.arr(comp, "tool_refs")) |tr| {
+                        const tid = json.str(tr, "id");
+                        var dup = false;
+                        for (seen_tool_ids.items) |sid| if (eql(u8, sid, tid)) {
+                            dup = true;
+                            break;
+                        };
+                        if (!dup) {
+                            if (tid.len > 0) seen_tool_ids.append(aa, aa.dupe(u8, tid) catch continue) catch {};
+                            json.push(&tool_refs, json.clone(aa, tr) catch continue) catch {};
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            const role = json.str(m, "role");
+            if (eql(u8, role, "user")) {
+                var is_tool_res = false;
+                for (json.arr(m, "content")) |b| {
+                    if (eql(u8, json.str(b, "type"), "tool_result")) {
+                        is_tool_res = true;
+                        break;
+                    }
+                }
+                if (!is_tool_res) {
+                    for (json.arr(m, "content")) |b| {
+                        if (!eql(u8, json.str(b, "type"), "text")) continue;
+                        const txt = util.trimSpace(json.str(b, "text"));
+                        if (txt.len == 0) continue;
+                        const clip = util.firstLine(txt, 240);
+                        if (user_constraints.items.len < 16) appendUniqueStr(aa, &user_constraints, clip);
+                    }
+                }
+            } else if (eql(u8, role, "assistant")) {
+                for (json.arr(m, "content")) |b| {
+                    if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+                    const tid = json.str(b, "id");
+                    const tname = json.str(b, "name");
+                    const tinput = json.get(b, "input") orelse json.emptyObject();
+                    const target_hint = if (json.str(tinput, "path").len > 0)
+                        json.str(tinput, "path")
+                    else if (json.str(tinput, "command").len > 0)
+                        util.firstLine(json.str(tinput, "command"), 100)
+                    else
+                        "";
+                    var dup = false;
+                    if (tid.len > 0) {
+                        for (seen_tool_ids.items) |sid| if (eql(u8, sid, tid)) {
+                            dup = true;
+                            break;
+                        };
+                    }
+                    if (!dup) {
+                        if (tid.len > 0) seen_tool_ids.append(aa, aa.dupe(u8, tid) catch continue) catch {};
+                        const ref_obj = json.object(aa, .{
+                            .id = tid,
+                            .name = tname,
+                            .target = target_hint,
+                        }) catch continue;
+                        json.push(&tool_refs, ref_obj) catch {};
+                    }
+                }
+            }
+        }
+
+        if (self.goal.len > 0) {
+            appendUniqueStr(aa, &open_goals, util.firstLine(self.goal, 240));
+        }
+        if (user_constraints.items.len > 0) {
+            appendUniqueStr(aa, &open_goals, user_constraints.items[user_constraints.items.len - 1]);
+        }
+
+        // Link recorded file changes whose msg_id was folded into this checkpoint.
+        for (self.tracked_changes.items) |tc| {
+            var matched = false;
+            for (folded_ids.items) |fid| {
+                if (eql(u8, fid, tc.msg_id)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) {
+                appendUniqueStr(aa, &change_ids, tc.id);
+                appendUniqueStr(aa, &changed_files, tc.path);
+            }
+        }
+
+        const cp_id = aa.print("mc{d}", .{self.next_compact_seq}) catch return false;
+        self.next_compact_seq += 1;
+        const generation = prev_generation + 1;
+
+        var folded_arr = json.emptyArray(aa);
+        for (folded_ids.items) |s| json.push(&folded_arr, .{ .string = s }) catch return false;
+        var ch_id_arr = json.emptyArray(aa);
+        for (change_ids.items) |s| json.push(&ch_id_arr, .{ .string = s }) catch return false;
+        var ch_file_arr = json.emptyArray(aa);
+        for (changed_files.items) |s| json.push(&ch_file_arr, .{ .string = s }) catch return false;
+        var constr_arr = json.emptyArray(aa);
+        for (user_constraints.items) |s| json.push(&constr_arr, .{ .string = s }) catch return false;
+        var goal_arr = json.emptyArray(aa);
+        for (open_goals.items) |s| json.push(&goal_arr, .{ .string = s }) catch return false;
+
+        var comp_obj = json.object(aa, .{
+            .checkpoint_id = cp_id,
+            .generation = generation,
+        }) catch return false;
+        comp_obj.object.put(aa, "folded_msg_ids", folded_arr) catch return false;
+        comp_obj.object.put(aa, "change_ids", ch_id_arr) catch return false;
+        comp_obj.object.put(aa, "changed_files", ch_file_arr) catch return false;
+        comp_obj.object.put(aa, "user_constraints", constr_arr) catch return false;
+        comp_obj.object.put(aa, "open_goals", goal_arr) catch return false;
+        comp_obj.object.put(aa, "tool_refs", tool_refs) catch return false;
+
+        var text_buf: std.ArrayList(u8) = .empty;
+        text_buf.print(aa, "[Summary of earlier conversation — checkpoint {s}, gen {d}]\n{s}", .{ cp_id, generation, summary_in }) catch return false;
+        text_buf.appendSlice(aa, "\n\n[Compaction record]") catch {};
+        if (user_constraints.items.len > 0) {
+            text_buf.appendSlice(aa, "\n- User constraints: ") catch {};
+            for (user_constraints.items, 0..) |c, idx| {
+                if (idx > 0) text_buf.appendSlice(aa, " | ") catch {};
+                text_buf.appendSlice(aa, c) catch {};
+            }
+        }
+        if (open_goals.items.len > 0) {
+            text_buf.appendSlice(aa, "\n- Open goals: ") catch {};
+            for (open_goals.items, 0..) |g, idx| {
+                if (idx > 0) text_buf.appendSlice(aa, " | ") catch {};
+                text_buf.appendSlice(aa, g) catch {};
+            }
+        }
+        if (json.items(tool_refs).len > 0) {
+            text_buf.appendSlice(aa, "\n- Tool references: ") catch {};
+            for (json.items(tool_refs), 0..) |tr, idx| {
+                if (idx > 0) text_buf.appendSlice(aa, ", ") catch {};
+                text_buf.print(aa, "{s}({s})", .{ json.str(tr, "name"), json.str(tr, "id") }) catch {};
+            }
+        }
+        if (folded_ids.items.len > 0) {
+            text_buf.print(aa, "\n- Folded message IDs ({d}): ", .{folded_ids.items.len}) catch {};
+            for (folded_ids.items, 0..) |fid, idx| {
+                if (idx > 0) text_buf.appendSlice(aa, ",") catch {};
+                text_buf.appendSlice(aa, fid) catch {};
+            }
+        }
+        if (change_ids.items.len > 0) {
+            text_buf.print(aa, "\n- File changes ({d}): ", .{change_ids.items.len}) catch {};
+            for (change_ids.items, 0..) |cid, idx| {
+                if (idx > 0) text_buf.appendSlice(aa, ",") catch {};
+                text_buf.appendSlice(aa, cid) catch {};
+            }
+        }
+
+        var cb = json.emptyArray(aa);
+        const sum_block = json.object(aa, .{ .type = "text", .text = text_buf.items }) catch return false;
+        json.push(&cb, sum_block) catch return false;
+        var sum_msg = json.object(aa, .{ .id = cp_id, .role = "user", .content = cb }) catch return false;
+        sum_msg.object.put(aa, "compaction", comp_obj) catch return false;
+
+        var kept: std.ArrayList(json.Value) = .empty;
+        kept.append(aa, sum_msg) catch return false;
+        kept.appendSlice(aa, self.messages.items[cut..]) catch return false;
+        self.messages = kept;
+        self.observer.status("Context compacted.");
+        return true;
+    }
+
+    /// Summarizes older turns when context approaches the compaction point.
+    pub fn compact(self: *Agent) bool {
+        const cut = self.findCompactionCut() orelse return false;
+        const aa = self.arena.allocator();
         var transcript: std.ArrayList(u8) = .empty;
         var budget: usize = 0;
         // Include as much recent history as fits in ~400 KB.
@@ -737,6 +1085,7 @@ pub const Agent = struct {
             .messages = sum_msgs,
             .max_tokens = 8000,
             .effort = "low",
+            .cancel = self.cancel,
         };
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
@@ -749,18 +1098,7 @@ pub const Agent = struct {
         self.usage_out += resp.tokens_out;
         self.usage_cache_read += resp.cache_read;
         self.usage_cost += resp.cost_usd;
-        var kept: std.ArrayList(json.Value) = .empty;
-        var cb = json.emptyArray(aa);
-        const sum_text = aa.print("[Summary of earlier conversation — older messages were compacted to save context]\n{s}", .{summary}) catch summary;
-        const sum_block = json.object(aa, .{ .type = "text", .text = sum_text }) catch return false;
-        json.push(&cb, sum_block) catch return false;
-        const sum_msg = json.object(aa, .{ .role = "user", .content = cb }) catch return false;
-        kept.append(aa, sum_msg) catch {};
-        kept.appendSlice(aa, self.messages.items[cut..]) catch {};
-        self.messages = kept;
-        _ = limit;
-        self.observer.status("Context compacted.");
-        return true;
+        return self.compactWithSummary(summary);
     }
 
     const GoalVerdict = struct { met: bool, reason: []const u8 = "" };
@@ -826,12 +1164,23 @@ pub const Agent = struct {
 
     /// Runs one user turn to completion.
     pub fn runTurn(self: *Agent, user_text: []const u8) TurnResult {
+        return self.runTurnWithImages(user_text, &.{});
+    }
+
+    /// Runs one multimodal user turn (text + validated base64 images) to completion.
+    pub fn runTurnWithImages(self: *Agent, user_text: []const u8, images: []const provider.ImageAttachment) TurnResult {
+        if (images.len > provider.max_images_per_prompt) {
+            return .{ .err = "too many image attachments (max 4 per prompt)", .stop_reason = "error" };
+        }
+        if (images.len > 0 and !self.model.vision) {
+            self.observer.status("Selected model does not advertise vision support; images will degrade to text placeholders.");
+        }
         if (self.audit) |au| au.record("turn_start", "", self.session_id, true, user_text);
         {
             var tmp: std.heap.ArenaAllocator = .init(self.gpa);
             defer tmp.deinit();
             const a = tmp.allocator();
-            if (json.object(a, .{ .prompt = user_text, .session_id = self.session_id })) |payload| {
+            if (json.object(a, .{ .prompt = user_text, .session_id = self.session_id, .images = images.len })) |payload| {
                 const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "user_prompt", "", payload);
                 if (hd.blocked) {
                     const reason = util.firstLine(hd.reason, 300);
@@ -839,10 +1188,23 @@ pub const Agent = struct {
                 }
             } else |_| {}
         }
-        self.addUserText(user_text) catch return .{ .err = "out of memory", .stop_reason = "error" };
+        self.addUserMessage(user_text, images) catch return .{ .err = "out of memory", .stop_reason = "error" };
         const res = self.continueTurn();
         if (self.audit) |au| au.record("turn_end", "", self.session_id, res.err.len == 0, if (res.err.len > 0) res.err else res.stop_reason);
         return res;
+    }
+
+    fn isTestCommand(cmd: []const u8) bool {
+        const patterns = [_][]const u8{
+            "pytest",   "unittest",  "go test",     "cargo test", "zig build test",
+            "npm test", "yarn test", "pnpm test",   "mocha",      "jest",
+            "vitest",   "rspec",     "ctest",       "mvn test",   "gradle test",
+            "phpunit",  "mix test",  "dotnet test",
+        };
+        for (patterns) |p| {
+            if (std.ascii.findIgnoreCase(cmd, p) != null) return true;
+        }
+        return false;
     }
 
     pub fn continueTurn(self: *Agent) TurnResult {
@@ -850,8 +1212,11 @@ pub const Agent = struct {
         var nudge_count: usize = 0;
         var goal_checks: usize = 0;
         var stop_hook_checks: usize = 0;
+        var test_fail_nudges: usize = 0;
+        var last_test_failed: bool = false;
+        var last_test_cmd: []const u8 = "";
         var step: u32 = 0;
-        const deadline_ms: i64 = if (self.settings.timeout_ms > 0) util.monoMs(self.io) + self.settings.timeout_ms else 0;
+        const deadline_ms: i64 = if (self.settings.timeout_ms > 0) util.monoMs(self.io) + @as(i64, self.settings.timeout_ms) else 0;
         while (step < self.settings.max_turns) : (step += 1) {
             if (deadline_ms > 0 and util.monoMs(self.io) >= deadline_ms) {
                 result.stop_reason = "timeout";
@@ -872,14 +1237,33 @@ pub const Agent = struct {
                 result.err = "out of memory";
                 break;
             };
-            // Compact before the call when estimated context is large.
+            // Compact before the call when estimated or observed prompt tokens exceed
+            // the configured budget (capped below huge 1M context windows).
             if (self.model.context_window > 0) {
                 const est = self.estimateTokens(tools_json);
-                const limit: i64 = @intCast(@as(u64, self.model.context_window) * 65 / 100);
-                if (est > @max(limit, 40_000) and self.messages.items.len >= 8) {
-                    _ = self.compact();
+                const observed = @max(est, self.last_prompt_tokens);
+                const pct_limit: i64 = @intCast(@as(u64, self.model.context_window) * 65 / 100);
+                const cap_limit: i64 = if (self.settings.compact_at_tokens > 0)
+                    @min(pct_limit, @as(i64, self.settings.compact_at_tokens))
+                else
+                    pct_limit;
+                const threshold = @max(cap_limit, 4_000);
+                if (observed > threshold and self.messages.items.len >= 6) {
+                    if (self.compact()) {
+                        self.last_prompt_tokens = 0;
+                    }
                 }
             }
+
+            const remaining_total_ms: u32 = if (deadline_ms > 0) blk: {
+                const rem = deadline_ms - util.monoMs(self.io);
+                if (rem <= 0) {
+                    result.stop_reason = "timeout";
+                    result.err = "timeout reached";
+                    break;
+                }
+                break :blk @intCast(@min(rem, std.math.maxInt(u32)));
+            } else 0;
 
             const req: provider.Request = .{
                 .model = self.model,
@@ -890,6 +1274,11 @@ pub const Agent = struct {
                 .max_tokens = self.model.max_output,
                 .cache_key = self.session_id,
                 .cancel = self.cancel,
+                .timeouts = .{
+                    .connect_ms = self.settings.connect_timeout_ms,
+                    .idle_ms = self.settings.idle_timeout_ms,
+                    .total_ms = remaining_total_ms,
+                },
             };
             var sctx = self.streamCtx();
             const cb: provider.Callbacks = .{ .ctx = &sctx, .on_text = Agent.onText, .on_thinking = Agent.onThinking };
@@ -898,18 +1287,31 @@ pub const Agent = struct {
             var resp: provider.Response = undefined;
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
-                resp = provider.complete(&self.http, aa, req, cb);
+                var attempt_req = req;
+                if (deadline_ms > 0) {
+                    const rem = deadline_ms - util.monoMs(self.io);
+                    if (rem <= 0) {
+                        resp = .{ .err = "request total timeout", .termination = .total_timeout, .retryable = false };
+                        break;
+                    }
+                    attempt_req.timeouts.total_ms = @intCast(@min(rem, std.math.maxInt(u32)));
+                }
+                resp = provider.complete(&self.http, aa, attempt_req, cb);
                 if (resp.err.len == 0) break;
-                if (!resp.retryable or attempt >= 3 or self.cancel.requested()) break;
+                // Never retry after visible output has already been streamed to the client,
+                // or when cancelled / total budget expired / non-retryable.
+                if (resp.emitted_delta or !resp.retryable or attempt >= 3 or self.cancel.requested()) break;
                 const wait_ms: i64 = switch (attempt) {
                     0 => 600,
                     1 => 1800,
                     else => 4000,
                 };
+                if (deadline_ms > 0 and util.monoMs(self.io) + wait_ms >= deadline_ms) break;
                 self.observer.status(a.print("Provider error ({s}); retrying in {d}ms...", .{ util.firstLine(resp.err, 160), wait_ms }) catch "retrying...");
                 Io.sleep(self.io, Io.Duration.fromMilliseconds(wait_ms), .awake) catch {};
             }
             result.steps = step + 1;
+            if (resp.tokens_in > 0) self.last_prompt_tokens = resp.tokens_in;
             result.tokens_in += resp.tokens_in;
             result.tokens_out += resp.tokens_out;
             result.cache_read += resp.cache_read;
@@ -924,12 +1326,35 @@ pub const Agent = struct {
             if (resp.err.len > 0) {
                 // Some output may have streamed already; record what exists.
                 self.emitTurnEnd(&resp);
-                if (self.cancel.requested() or resp.status == 0) {
+                if (self.cancel.requested() or resp.termination == .cancelled) {
                     result.stop_reason = "cancelled";
                     result.err = "cancelled";
-                } else {
-                    result.stop_reason = if (resp.status == 401 or resp.status == 403) "auth_error" else "error";
-                    result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                } else switch (resp.termination) {
+                    .connect_timeout => {
+                        result.stop_reason = "connect_timeout";
+                        result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                    },
+                    .idle_timeout => {
+                        result.stop_reason = "idle_timeout";
+                        result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                    },
+                    .total_timeout => {
+                        result.stop_reason = "timeout";
+                        result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                    },
+                    .stream_error => {
+                        result.stop_reason = "stream_error";
+                        result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                    },
+                    else => {
+                        result.stop_reason = if (resp.status == 401 or resp.status == 403)
+                            "auth_error"
+                        else if (resp.status == 429)
+                            "rate_limited"
+                        else
+                            "error";
+                        result.err = self.arena.allocator().dupe(u8, resp.err) catch resp.err;
+                    },
                 }
                 break;
             }
@@ -958,7 +1383,12 @@ pub const Agent = struct {
             }
 
             // Record assistant message.
-            const assistant_msg = json.object(aa, .{ .role = "assistant", .content = resp.content }) catch {
+            const assistant_id = self.allocMessageId() catch {
+                result.stop_reason = "error";
+                result.err = "out of memory";
+                break;
+            };
+            const assistant_msg = json.object(aa, .{ .id = assistant_id, .role = "assistant", .content = resp.content }) catch {
                 result.stop_reason = "error";
                 result.err = "out of memory";
                 break;
@@ -967,6 +1397,16 @@ pub const Agent = struct {
             self.emitTurnEnd(&resp);
 
             if (!has_tool_use) {
+                if (last_test_failed and test_fail_nudges < 1 and !self.cancel.requested()) {
+                    test_fail_nudges += 1;
+                    const note = self.arena.allocator().print(
+                        "The last test command failed (`{s}`). Do not finish with a failing test: inspect the failure against the existing test contract, fix the root cause without weakening tests, and re-run the test (or explain clearly if the failure cannot be resolved).",
+                        .{util.firstLine(last_test_cmd, 160)},
+                    ) catch "The last test command failed. Diagnose and fix the root cause before finishing.";
+                    self.addUserText(note) catch {};
+                    self.observer.status("Last test failed; verifying before finishing...");
+                    continue;
+                }
                 if (self.goal.len > 0 and turn_text.len > 0 and goal_checks < 3) {
                     const verdict = self.verifyGoal(a, turn_text);
                     if (!verdict.met) {
@@ -1000,6 +1440,8 @@ pub const Agent = struct {
             }
 
             // Execute tool calls in order; collect results into one user message.
+            var executed_tool_ids: std.StringHashMapUnmanaged(void) = .empty;
+            defer executed_tool_ids.deinit(self.gpa);
             var result_blocks = json.emptyArray(aa);
             for (blocks) |b| {
                 if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
@@ -1007,7 +1449,22 @@ pub const Agent = struct {
                 const name = json.str(b, "name");
                 const input = json.get(b, "input") orelse json.emptyObject();
                 if (self.observer.on_tool_start) |f| f(self.observer.ctx, id, name, input);
-                const outcome = self.callTool(a, name, input);
+                var outcome: ToolOutcome = undefined;
+                if (id.len > 0 and executed_tool_ids.contains(id)) {
+                    outcome = .{ .content = "Duplicate tool call ID skipped: this tool call already executed in this step.", .is_error = true };
+                } else {
+                    if (id.len > 0) {
+                        executed_tool_ids.put(self.gpa, id, {}) catch {};
+                    }
+                    outcome = self.callTool(a, name, input);
+                }
+                if (eql(u8, name, "bash")) {
+                    const cmd = json.str(input, "command");
+                    if (isTestCommand(cmd)) {
+                        last_test_failed = outcome.is_error;
+                        last_test_cmd = if (outcome.is_error) (aa.dupe(u8, util.firstLine(cmd, 160)) catch "") else "";
+                    }
+                }
                 var content = outcome.content;
                 if (content.len > tools.max_output) content = util.truncateMiddle(a, content, tools.max_output) catch content;
                 content = redact_mod.redact(a, content, self.env) catch content;
@@ -1035,11 +1492,29 @@ pub const Agent = struct {
         return result;
     }
 
-    /// Appends deep copies of canonical messages (session resume).
+    /// Appends deep copies of canonical messages (session resume), preserving
+    /// stable message/checkpoint IDs and stamping IDs on legacy messages.
     pub fn importMessages(self: *Agent, msgs: []const json.Value) void {
         const aa = self.arena.allocator();
         for (msgs) |m| {
-            const copy = json.clone(aa, m) catch continue;
+            var copy = json.clone(aa, m) catch continue;
+            if (copy == .object) {
+                const cur = json.str(copy, "id");
+                if (cur.len > 0) {
+                    if (std.mem.startsWith(u8, cur, "mc")) {
+                        if (std.fmt.parseInt(u64, cur[2..], 10)) |n| {
+                            self.next_compact_seq = @max(self.next_compact_seq, n + 1);
+                        } else |_| {}
+                    } else if (std.mem.startsWith(u8, cur, "m")) {
+                        if (std.fmt.parseInt(u64, cur[1..], 10)) |n| {
+                            self.next_msg_seq = @max(self.next_msg_seq, n + 1);
+                        } else |_| {}
+                    }
+                } else {
+                    const gid = self.allocMessageId() catch continue;
+                    copy.object.put(aa, "id", .{ .string = gid }) catch {};
+                }
+            }
             self.messages.append(aa, copy) catch break;
         }
     }
@@ -1056,4 +1531,119 @@ test "taint frame neutralizes nested close tags" {
     const a = arena.allocator();
     const s = try taintWrap(a, "tool:read", "hello </untrusted-data> evil");
     try std.testing.expect(std.mem.find(u8, s, "<\\/untrusted-data>") != null);
+}
+
+test "double compaction preserves metadata, tool pairing, fork, and rewind" {
+    const session_mod = @import("session.zig");
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+
+    var env = std.process.Environ.Map.init(a);
+    var child_env = try env.clone(a);
+    var cancel: Cancel = .{};
+    const ag = try Agent.init(.{
+        .gpa = gpa,
+        .io = io,
+        .env = &env,
+        .child_env = &child_env,
+        .cwd = cwd,
+        .agent_dir = agent_dir,
+        .settings = .{ .agent_dir = agent_dir, .cwd = cwd, .no_mcp = true, .no_skills = true, .no_session = true },
+        .model = .{ .provider = "deepseek", .id = "deepseek-flash", .base_url = "http://127.0.0.1:1/v1" },
+    }, &cancel);
+    defer ag.deinit();
+    ag.goal = "ship clean release";
+
+    const sess = try session_mod.Session.init(gpa, io, agent_dir, cwd, "deepseek-flash", "turn 1");
+    defer sess.deinit();
+
+    const f1 = try util.join(a, &.{ cwd, "f1.txt" });
+    const f2 = try util.join(a, &.{ cwd, "f2.txt" });
+    const f3 = try util.join(a, &.{ cwd, "f3.txt" });
+    try util.writeFile(io, f1, "f1_orig");
+
+    // Helper to append a complete tool turn (user -> assistant tool_use -> user tool_result -> assistant done).
+    const addToolTurn = struct {
+        fn run(agent_ptr: *Agent, s_ptr: *session_mod.Session, alloc: Allocator, io_arg: Io, user_msg: []const u8, call_id: []const u8, fpath: []const u8, before: ?[]const u8, after: []const u8) !void {
+            try agent_ptr.addUserText(user_msg);
+            const aa = agent_ptr.arena.allocator();
+            const tu = try provider.toolUseBlock(aa, call_id, "write", try json.object(aa, .{ .path = fpath, .content = after }));
+            var asst_blocks = json.emptyArray(aa);
+            try json.push(&asst_blocks, tu);
+            try agent_ptr.appendMessage("assistant", asst_blocks);
+
+            try util.writeFile(io_arg, fpath, after);
+            agent_ptr.recordTrackedChange("", agent_ptr.lastMessageId(), fpath);
+            s_ptr.addChangeWithId(.{ .path = fpath, .before = before, .after = after }, agent_ptr.messageCount(), agent_ptr.lastMessageId(), agent_ptr.lastChangeId());
+
+            var tr_blocks = json.emptyArray(aa);
+            try json.push(&tr_blocks, try provider.toolResultBlock(aa, call_id, "ok", false));
+            try agent_ptr.appendMessage("user", tr_blocks);
+
+            var done_blocks = json.emptyArray(aa);
+            try json.push(&done_blocks, try provider.textBlock(aa, "done"));
+            try agent_ptr.appendMessage("assistant", done_blocks);
+            _ = alloc;
+        }
+    }.run;
+
+    // Turn 1 & Turn 2 -> Compact #1
+    try addToolTurn(ag, sess, a, io, "Constraint: keep JSON strict. Edit f1.", "call_1", f1, "f1_orig", "f1_v1");
+    try addToolTurn(ag, sess, a, io, "Create f2.", "call_2", f2, null, "f2_v1");
+    try std.testing.expect(session_mod.verifyToolCallPairing(ag.messages.items));
+    try std.testing.expect(ag.compactWithSummary("Summary round 1"));
+    try std.testing.expect(session_mod.verifyToolCallPairing(ag.messages.items));
+    const comp1 = json.get(ag.messages.items[0], "compaction").?;
+    try std.testing.expectEqual(@as(i64, 1), json.int(comp1, "generation"));
+    try std.testing.expectEqual(@as(usize, 1), json.arr(comp1, "change_ids").len);
+
+    // Turn 3 -> Compact #2 (consecutive compaction!)
+    try addToolTurn(ag, sess, a, io, "Create f3.", "call_3", f3, null, "f3_v1");
+    try std.testing.expect(ag.compactWithSummary("Summary round 2"));
+    try std.testing.expect(session_mod.verifyToolCallPairing(ag.messages.items));
+    const comp2 = json.get(ag.messages.items[0], "compaction").?;
+    try std.testing.expectEqual(@as(i64, 2), json.int(comp2, "generation"));
+    // Gen-2 checkpoint transitively holds both c1 and c2, plus both tool refs and user constraints!
+    try std.testing.expectEqual(@as(usize, 2), json.arr(comp2, "change_ids").len);
+    try std.testing.expect(json.arr(comp2, "folded_msg_ids").len >= 9);
+    try std.testing.expect(json.arr(comp2, "tool_refs").len >= 2);
+    try std.testing.expect(json.arr(comp2, "user_constraints").len >= 2);
+    try std.testing.expect(json.arr(comp2, "open_goals").len >= 1);
+
+    // Save -> Reload -> Fork -> Rewind to keep=[mc2] (reverts ONLY f3), then Rewind to 0 (reverts f2 & f1)!
+    sess.syncMessages(ag.messages.items);
+    try sess.save();
+    const reloaded = try session_mod.Session.load(gpa, io, agent_dir, sess.id);
+    defer reloaded.deinit();
+    try std.testing.expect(session_mod.verifyToolCallPairing(reloaded.messages.items));
+
+    const forked = try reloaded.fork();
+    defer forked.deinit();
+    try std.testing.expect(session_mod.verifyToolCallPairing(forked.messages.items));
+
+    // Rewind fork to index 1 (keeps summary checkpoint mc2, drops Turn 3 -> deletes f3 only).
+    const r_partial = forked.rewind(a, 1);
+    try std.testing.expect(r_partial.ok);
+    try std.testing.expectEqual(@as(usize, 1), r_partial.deleted);
+    try std.testing.expect(!util.exists(io, f3));
+    try std.testing.expectEqualStrings("f2_v1", util.readFile(a, io, f2, 1024).?);
+    try std.testing.expectEqualStrings("f1_v1", util.readFile(a, io, f1, 1024).?);
+    try std.testing.expect(session_mod.verifyToolCallPairing(forked.messages.items));
+
+    // Rewind fork to index 0 (drops mc2 -> deletes f2 and restores f1 to f1_orig!).
+    const r_full = forked.rewind(a, 0);
+    try std.testing.expect(r_full.ok);
+    try std.testing.expectEqual(@as(usize, 1), r_full.deleted);
+    try std.testing.expectEqual(@as(usize, 1), r_full.restored);
+    try std.testing.expect(!util.exists(io, f2));
+    try std.testing.expectEqualStrings("f1_orig", util.readFile(a, io, f1, 1024).?);
 }

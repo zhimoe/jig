@@ -8,7 +8,7 @@ import inspect
 import json
 import ssl
 import threading
-from typing import Any, AsyncIterator, Iterator
+from typing import Any, AsyncIterator, Iterator, Sequence
 from urllib.parse import urlparse
 
 from .errors import (
@@ -23,6 +23,7 @@ from .types import (
     AgentEnd,
     AgentEvent,
     AsyncPermissionCallback,
+    ImageAttachment,
     PermissionCallback,
     PermissionMode,
     PermissionRequest,
@@ -147,8 +148,11 @@ class HttpTransport:
     def delete_session(self, session_id: str) -> None:
         self.request_json("DELETE", f"/api/sessions/{session_id}")
 
-    def start_prompt(self, session_id: str, text: str) -> int:
-        res = self.request_json("POST", f"/api/sessions/{session_id}/prompt", {"text": text})
+    def start_prompt(self, session_id: str, text: str, *, images: Sequence[ImageAttachment] = ()) -> int:
+        body: dict[str, Any] = {"text": text}
+        if images:
+            body["images"] = [im.to_dict() for im in images]
+        res = self.request_json("POST", f"/api/sessions/{session_id}/prompt", body)
         return int(res.get("after_seq", 0))
 
     def cancel(self, session_id: str) -> None:
@@ -177,8 +181,11 @@ class HttpTransport:
     def compact(self, session_id: str) -> dict[str, Any]:
         return self.request_json("POST", f"/api/sessions/{session_id}/compact", {})
 
-    def rewind(self, session_id: str, index: int) -> dict[str, Any]:
-        return self.request_json("POST", f"/api/sessions/{session_id}/rewind", {"index": index})
+    def rewind(self, session_id: str, index: int, *, dry_run: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {"index": index}
+        if dry_run:
+            payload["dry_run"] = True
+        return self.request_json("POST", f"/api/sessions/{session_id}/rewind", payload)
 
     def fork(self, session_id: str) -> SessionInfo:
         return SessionInfo.from_dict(self.request_json("POST", f"/api/sessions/{session_id}/fork", {}))
@@ -262,9 +269,10 @@ class HttpSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
-        after_seq = self._transport.start_prompt(self.id, prompt)
+        after_seq = self._transport.start_prompt(self.id, prompt, images=images)
         yield from self._transport.iter_events(
             self.id,
             after=after_seq,
@@ -276,12 +284,13 @@ class HttpSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: PermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        for ev in self.stream(prompt, on_permission=on_permission):
+        for ev in self.stream(prompt, images=images, on_permission=on_permission):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -326,8 +335,8 @@ class HttpSession:
     def compact(self) -> dict[str, Any]:
         return self._transport.compact(self.id)
 
-    def rewind(self, index: int) -> dict[str, Any]:
-        return self._transport.rewind(self.id, index)
+    def rewind(self, index: int, *, dry_run: bool = False) -> dict[str, Any]:
+        return self._transport.rewind(self.id, index, dry_run=dry_run)
 
     def fork(self) -> HttpSession:
         return HttpSession(self._transport, self._transport.fork(self.id))
@@ -355,9 +364,10 @@ class AsyncHttpSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: AsyncPermissionCallback | None = None,
     ) -> AsyncIterator[AgentEvent]:
-        after_seq = await asyncio.to_thread(self._transport.start_prompt, self.id, prompt)
+        after_seq = await asyncio.to_thread(self._transport.start_prompt, self.id, prompt, images=images)
         async for ev in self.subscribe(after=after_seq, stop_on_agent_end=True, on_permission=on_permission):
             yield ev
 
@@ -415,12 +425,13 @@ class AsyncHttpSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: AsyncPermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        async for ev in self.stream(prompt, on_permission=on_permission):
+        async for ev in self.stream(prompt, images=images, on_permission=on_permission):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)

@@ -29,15 +29,15 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/jig auth status
 ./zig-out/bin/jig auth check deepseek --json
 ./zig-out/bin/jig auth list
-./zig-out/bin/jig auth logout deepseek
+# When finished, remove the saved credential with jig auth logout deepseek
 
 # interactive TUI
 ./zig-out/bin/jig
 
 # one-shot headless (text, JSONL events, or one JSON object)
-./zig-out/bin/jig -p "fix the failing test" --yolo
-./zig-out/bin/jig -p "fix the failing test" --yolo --mode json
-./zig-out/bin/jig -p "summarize this repo" --yolo --json
+./zig-out/bin/jig -p "fix the failing test"
+./zig-out/bin/jig -p "fix the failing test" --mode json
+./zig-out/bin/jig -p "summarize this repo" --json
 
 # local HTTP API + SSE + embedded Web UI
 ./zig-out/bin/jig serve --port 4096 --web
@@ -51,9 +51,9 @@ Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `creden
 
 ## Highlights
 
-- **Two first-class interfaces, one runtime**: full-screen terminal UI with a niya-style startup banner (dashed rules, brand tagline, Model / Resources / Shortcuts rows), streaming transcript, thinking, tool cards, approvals, multiline editor, history, slash commands, rewind/fork/resume; and a web app (session sidebar, live SSE streaming, tool cards, approval modal, model/mode switching). Both use an agy-inspired palette: dark neutral surfaces, periwinkle `#5F87FF` accent, lavender `#AF87FF`, and coral/gold/lime status hues.
+- **Terminal and Web UI** share the Agent runtime. The TUI supports streaming Markdown, collapsible blocks, approvals and session commands. The embedded Web UI provides a session sidebar, live SSE updates, tool cards and approval dialogs.
 - **Credential management**: `jig auth login` (numbered provider picker, hidden API-key input, blank uses the provider env var), `logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL defaults to `config.json`.
-- **Built for accuracy**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, glob `find`, cancellable `bash`, skills routing, deferred MCP tool discovery, empty-reply nudges, and a goal verifier that checks completion against evidence.
+- **Built for accuracy**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, `glob` file search, cancellable `bash`, skills routing, deferred MCP tool discovery, empty-reply nudges, and a goal verifier that checks completion against evidence.
 - **Security in the runtime, not just prompts**: permission modes (`ask`/`auto`/`plan`/`yolo`), protected-path denial, catastrophic-command blocking, untrusted-data framing, secret redaction, hash-chained audit log, API keys stripped from child environments, and an OS sandbox helper (Seatbelt on macOS, Landlock on Linux) that self-confines and re-execs.
 - **Fast and portable**: one native binary (~1.8 MB ReleaseFast, no runtime dependencies), ~3 ms median startup and ~2 MB RSS for `--version`, five cross-compiled targets (macOS/Linux/Windows, arm64/x86_64), and no external Zig packages (`scripts/bench.sh`, `scripts/cross.sh`).
 - **Extensible**: Agent Skills (`SKILL.md`), stdio MCP servers (direct or deferred via `tool_search`), lifecycle hooks (`user_prompt`, `before_tool`, `after_tool`, `stop`), sub-agents (`--subagents`, including git worktree isolation), background shell jobs, and Markdown session export.
@@ -76,26 +76,10 @@ jig __sandbox ...                  internal OS sandbox helper
 
 The interactive TUI opens with a styled startup banner (version, model, mode, sandbox, workspace, and quick key hints) and `/help` lists every slash command and key binding. `jig --help` covers every flag, with per-command help via `jig help <command>` or `jig <command> --help`. See [`docs/FEATURES.md`](docs/FEATURES.md) for the full capability checklist.
 
-## Development
+## Development and documentation
 
-```bash
-zig build test                     # unit tests (session, tools, regex, MCP, policy, hooks, audit…)
-python3 tests/e2e.py               # offline end-to-end tests against a mock LLM server
-zig fmt --check src/               # formatting gate
-zig build check -Dtarget=x86_64-windows
-zig build check -Dtarget=x86_64-linux
-zig build check -Dtarget=aarch64-linux
-zig build check -Dtarget=aarch64-macos
-zig build check -Dtarget=x86_64-macos
-python3 scripts/check_deprecated.py src  # Zig 0.17 deprecated-API scan
-```
+Build with Zig 0.17.1. Run `zig build test` for unit tests and `make e2e` for a fresh ReleaseFast build and the offline suite. See the [test matrix](tests/README.md) for prerequisites, selective runs, formatting, API scanning and cross-target checks.
 
-Zig 0.17.1 rules used in this codebase are documented in [`docs/ZIG-0.17.md`](docs/ZIG-0.17.md).
-
-## Documentation
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — layers, data model, threading, ownership rules
-- [`docs/FEATURES.md`](docs/FEATURES.md) — feature matrix against mote 2.0.2, niya 0.8.6, pi 1.10.0, and known gaps
-- [`docs/HTTP-API.md`](docs/HTTP-API.md) — `jig serve` routes and SSE event format
-- [`docs/SECURITY.md`](docs/SECURITY.md) — permission modes, sandbox, redaction, audit, web/RPC boundaries, limitations
-- [`docs/ZIG-0.17.md`](docs/ZIG-0.17.md) — Zig 0.17.1 idioms, pitfalls, and verification gates
+- [Documentation index](docs/README.md) · [演进计划](docs/PLAN.md) · [Feature comparison](docs/FEATURES.md)
+- [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Zig notes](docs/ZIG-0.17.md)
+- [HTTP and SSE](docs/HTTP-API.md) · [RPC and ACP](docs/STDIO.md)

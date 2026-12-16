@@ -2,8 +2,48 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Literal, Union
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal, Sequence, Union
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGES_PER_PROMPT = 4
+ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def sniff_image_mime(raw: bytes) -> str | None:
+    if len(raw) >= 8 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(raw) >= 3 and raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(raw) >= 6 and raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+@dataclass(slots=True, frozen=True)
+class ImageAttachment:
+    """Validated base64 image attachment for multimodal prompts (PNG/JPEG/GIF/WebP, max 5 MiB)."""
+
+    media_type: str
+    data: str
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> ImageAttachment:
+        p = Path(path)
+        raw = p.read_bytes()
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f"image exceeds {MAX_IMAGE_BYTES} byte limit: {p}")
+        mime = sniff_image_mime(raw)
+        if mime is None or mime not in ALLOWED_IMAGE_MIMES:
+            raise ValueError(f"unsupported image format (expected PNG/JPEG/GIF/WebP): {p}")
+        return cls(media_type=mime, data=base64.b64encode(raw).decode("ascii"))
+
+    def to_dict(self) -> dict[str, str]:
+        return {"media_type": self.media_type, "data": self.data}
 
 PermissionMode = Literal["ask", "auto", "plan", "yolo"]
 ThinkingEffort = Literal["off", "low", "medium", "high"]
@@ -126,6 +166,9 @@ class SessionInfo:
     messages: int = 0
     updated_ns: int = 0
     last_seq: int = 0
+    read_only: bool = False
+    pending_rewind_index: int | None = None
+    vision: bool = False
     raw_messages: list[dict[str, Any]] | None = None
 
     @classmethod
@@ -137,6 +180,7 @@ class SessionInfo:
         else:
             msg_count = int(msgs or 0)
             raw_msgs = None
+        pri = d.get("pending_rewind_index")
         return cls(
             id=str(d.get("id", "")),
             title=str(d.get("title", "")),
@@ -148,6 +192,9 @@ class SessionInfo:
             messages=msg_count,
             updated_ns=int(d.get("updated_ns", 0)),
             last_seq=int(d.get("last_seq", 0)),
+            read_only=bool(d.get("read_only", False)),
+            pending_rewind_index=int(pri) if isinstance(pri, int) else None,
+            vision=bool(d.get("vision", False)),
             raw_messages=raw_msgs,
         )
 

@@ -32,8 +32,8 @@ pub const Output = struct {
     }
 };
 
-pub const max_output: usize = 30_000;
-pub const read_default_limit: usize = 2000;
+pub const max_output: usize = 20_000;
+pub const read_default_limit: usize = 500;
 const max_read_file: usize = 64 << 20;
 
 pub const Env = struct {
@@ -50,12 +50,14 @@ pub const Env = struct {
 
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 30 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 2000)"}},"required":["path"]}},
+    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 20 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the exact given content. Parent directories are created. Existing line endings and bytes elsewhere are untouched because the whole file is replaced.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true. All bytes outside the replacement are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
     \\{"name":"bash","description":"Run a shell command in the workspace (bash -c). Returns combined stdout/stderr and the exit code. Use it to run tests, builds, git, scripts and searches that need shell tools. Commands time out after timeout_ms (default 120000, max 600000). Use non-interactive flags; stdin is closed. Set run_in_background for servers/watchers: returns an id for bash_output and bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"milliseconds (default 120000, max 600000)"},"run_in_background":{"type":"boolean","description":"start a background job and return its id immediately"}},"required":["command"]}},
     \\{"name":"grep","description":"Search file contents recursively with a regular expression (or literal string). Returns path:line:text. Use glob (e.g. **/*.py) to filter files and path to narrow the directory.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"file or directory (default .)"},"glob":{"type":"string","description":"optional path glob filter"},"ignore_case":{"type":"boolean"},"literal":{"type":"boolean"}},"required":["pattern"]}},
-    \\{"name":"glob","description":"Find files matching a glob pattern (** crosses directories, * within a name, ? one char). Returns paths relative to path (default .), sorted.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"search root (default .)"}},"required":["pattern"]}}
+    \\{"name":"glob","description":"Find files matching a glob pattern (** crosses directories, * within a name, ? one char). Returns paths relative to path (default .), sorted.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"search root (default .)"}},"required":["pattern"]}},
+    \\{"name":"update_steps","description":"Shows the user a live checklist of the steps you are carrying out.\n\nWhen to use:\n- Call it once you have committed to an ordered list of 3 to 12 distinct steps for the current request, whatever their source: an approved plan, a list the user gave you, a skill's procedure, or steps you worked out yourself.\n- Skip it for requests that take 1-2 steps, pure questions, and open-ended exploration where you cannot name the steps yet (use update_focus for that). Never invent steps just to fill the list.\n\nHow to use:\n- Always send the full list. Each call replaces the previous one, so to re-plan, send the new list. Keep steps in the order you do them: when you split or add a step, put it where it happens, not at the end.\n- Mark the step you are working on \"in_progress\"; the rest are \"pending\", \"done\", \"skipped\" or \"failed\". When you work on several steps at once (for example, parallel subagents), mark each of them \"in_progress\".\n- Call it in parallel with the first tool call of a step, so it adds no extra turn: once at the start (first step in_progress), then each time you move on (mark the finished step done and the next one in_progress in the same call).\n- When the last step is finished, call it once more with every step done before writing your final reply.\n\nTitles:\n- Short and imperative (2-6 words), in plain words the user would use, e.g. \"Merge branch into main\".\n- No numbers, IDs or labels from your plan (\"0.1\", \"Step 2:\", \"P0\"), and no code identifiers unless the user named them.\n- Aim for 3 to 8 steps; group small tasks into one step rather than listing each.\n- Keep using update_focus for the finer-grained activity inside a step.","input_schema":{"type":"object","properties":{"steps":{"type":"array","maxItems":12,"description":"The full ordered list of steps (at most 12). Replaces any previous list.","items":{"type":"object","properties":{"title":{"type":"string","description":"Short imperative title of the step (2-6 words), e.g. 'Merge branch into main'."},"status":{"type":"string","enum":["pending","in_progress","done","skipped","failed"],"description":"Current status of the step."}},"required":["title","status"]}}},"required":["steps"]}},
+    \\{"name":"update_focus","description":"Update the live activity phrase shown to the user with what you are currently doing. Use it as the finer-grained activity inside a step.","input_schema":{"type":"object","properties":{"focus":{"type":"string","description":"Concise present-participle phrase (3-8 words) describing the high-level task you are currently working on, e.g. 'Inspecting auth token refresh flow' or 'Running unit tests to verify fix'."}},"required":["focus"]}}
     \\]
 ;
 
@@ -373,6 +375,107 @@ pub fn glob(a: Allocator, e: Env, input: json.Value) Output {
     return .{ .content = r.content, .is_error = r.is_error };
 }
 
+pub const max_steps: usize = 12;
+
+pub const StepStatus = enum {
+    pending,
+    in_progress,
+    done,
+    skipped,
+    failed,
+
+    pub fn isTerminal(self: StepStatus) bool {
+        return self == .done or self == .skipped or self == .failed;
+    }
+};
+
+pub fn parseStepStatus(s: []const u8) ?StepStatus {
+    if (std.mem.eql(u8, s, "pending")) return .pending;
+    if (std.mem.eql(u8, s, "in_progress")) return .in_progress;
+    if (std.mem.eql(u8, s, "done")) return .done;
+    if (std.mem.eql(u8, s, "skipped")) return .skipped;
+    if (std.mem.eql(u8, s, "failed")) return .failed;
+    return null;
+}
+
+pub fn statusName(s: StepStatus) []const u8 {
+    return @tagName(s);
+}
+
+/// Trims and collapses runs of ASCII whitespace to single spaces.
+pub fn collapseSpaces(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pending_space = false;
+    for (s) |c| {
+        const ws = c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\x0b' or c == '\x0c';
+        if (ws) {
+            pending_space = out.items.len > 0;
+            continue;
+        }
+        if (pending_space) {
+            try out.append(a, ' ');
+            pending_space = false;
+        }
+        try out.append(a, c);
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn update_steps(a: Allocator, input: json.Value) Output {
+    const raw = json.get(input, "steps") orelse return .{ .content = "steps is required", .is_error = true };
+    const steps: []const json.Value = switch (raw) {
+        .array => |arr| arr.items,
+        else => return .{ .content = "steps must be an array", .is_error = true },
+    };
+    if (steps.len > max_steps) {
+        return Output.err(a, "at most {d} steps are allowed", .{max_steps});
+    }
+    var done: usize = 0;
+    var in_progress: usize = 0;
+    var pending: usize = 0;
+    var skipped: usize = 0;
+    var failed: usize = 0;
+    for (steps, 0..) |st, i| {
+        const raw_title = json.str(st, "title");
+        const title = collapseSpaces(a, raw_title) catch return .{ .content = "out of memory", .is_error = true };
+        if (title.len == 0) {
+            return Output.err(a, "step {d} has an empty title", .{i + 1});
+        }
+        const status_raw = json.str(st, "status");
+        const status = parseStepStatus(status_raw) orelse {
+            return Output.err(a, "step {d} has invalid status \"{s}\"; use pending, in_progress, done, skipped or failed", .{ i + 1, status_raw });
+        };
+        switch (status) {
+            .pending => pending += 1,
+            .in_progress => in_progress += 1,
+            .done => done += 1,
+            .skipped => skipped += 1,
+            .failed => failed += 1,
+        }
+    }
+    if (steps.len == 0) return .{ .content = "Cleared the step checklist." };
+    var out: std.ArrayList(u8) = .empty;
+    out.print(a, "Step checklist updated ({d}/{d} done", .{ done, steps.len }) catch {};
+    if (in_progress > 0) out.print(a, ", {d} in progress", .{in_progress}) catch {};
+    if (pending > 0) out.print(a, ", {d} pending", .{pending}) catch {};
+    if (skipped > 0) out.print(a, ", {d} skipped", .{skipped}) catch {};
+    if (failed > 0) out.print(a, ", {d} failed", .{failed}) catch {};
+    out.appendSlice(a, "):\n") catch {};
+    for (steps, 0..) |st, i| {
+        const title = collapseSpaces(a, json.str(st, "title")) catch "";
+        const status = parseStepStatus(json.str(st, "status")) orelse .pending;
+        out.print(a, "{d}. [{s}] {s}\n", .{ i + 1, statusName(status), title }) catch {};
+    }
+    return .{ .content = std.mem.trimEnd(u8, out.items, "\n") };
+}
+
+pub fn update_focus(a: Allocator, input: json.Value) Output {
+    const focus = collapseSpaces(a, json.str(input, "focus")) catch return .{ .content = "out of memory", .is_error = true };
+    if (focus.len == 0) return .{ .content = "focus is required", .is_error = true };
+    const shown = util.cutUtf8(focus, 120);
+    return Output.ok(a, "Focus set: {s}", .{shown});
+}
+
 /// Dispatches a core tool by name. Returns null when `name` is not core.
 pub fn call(a: Allocator, e: Env, name: []const u8, input: json.Value) ?Output {
     if (std.mem.eql(u8, name, "read")) return read(a, e, input);
@@ -381,6 +484,8 @@ pub fn call(a: Allocator, e: Env, name: []const u8, input: json.Value) ?Output {
     if (std.mem.eql(u8, name, "bash")) return bash(a, e, input);
     if (std.mem.eql(u8, name, "grep")) return grep(a, e, input);
     if (std.mem.eql(u8, name, "glob")) return glob(a, e, input);
+    if (std.mem.eql(u8, name, "update_steps")) return update_steps(a, input);
+    if (std.mem.eql(u8, name, "update_focus")) return update_focus(a, input);
     return null;
 }
 
@@ -445,4 +550,50 @@ test "write then read numbered lines" {
     try std.testing.expect(!w.is_error);
     const r = read(a, e, try json.parse(a, "{\"path\":\"d/f.txt\"}"));
     try std.testing.expectEqualStrings("     1\tone\n     2\ttwo\n", r.content);
+}
+
+test "update_steps validates titles, statuses, and count" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ok_in = try json.parse(a, "{\"steps\":[{\"title\":\"  Fix   HTTPS\\nproxy \",\"status\":\"in_progress\"},{\"title\":\"Add clipboard helpers\",\"status\":\"pending\"}]}");
+    const out = update_steps(a, ok_in);
+    try std.testing.expect(!out.is_error);
+    try std.testing.expect(std.mem.find(u8, out.content, "0/2 done, 1 in progress, 1 pending") != null);
+    try std.testing.expect(std.mem.find(u8, out.content, "1. [in_progress] Fix HTTPS proxy") != null);
+    try std.testing.expect(std.mem.find(u8, out.content, "2. [pending] Add clipboard helpers") != null);
+
+    const empty = update_steps(a, try json.parse(a, "{\"steps\":[]}"));
+    try std.testing.expect(!empty.is_error);
+
+    const bad_title = update_steps(a, try json.parse(a, "{\"steps\":[{\"title\":\"   \",\"status\":\"pending\"}]}"));
+    try std.testing.expect(bad_title.is_error);
+    try std.testing.expect(std.mem.find(u8, bad_title.content, "step 1 has an empty title") != null);
+
+    const bad_status = update_steps(a, try json.parse(a, "{\"steps\":[{\"title\":\"Do it\",\"status\":\"running\"}]}"));
+    try std.testing.expect(bad_status.is_error);
+    try std.testing.expect(std.mem.find(u8, bad_status.content, "invalid status") != null);
+
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(a, "{\"steps\":[");
+    for (0..max_steps + 1) |i| {
+        if (i > 0) try many.append(a, ',');
+        try many.appendSlice(a, "{\"title\":\"Step\",\"status\":\"pending\"}");
+    }
+    try many.appendSlice(a, "]}");
+    const too_many = update_steps(a, try json.parse(a, many.items));
+    try std.testing.expect(too_many.is_error);
+    try std.testing.expect(std.mem.find(u8, too_many.content, "at most 12 steps") != null);
+}
+
+test "update_focus collapses whitespace and rejects empty" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const out = update_focus(a, try json.parse(a, "{\"focus\":\"  Reading\\n the   parser \"}"));
+    try std.testing.expect(!out.is_error);
+    try std.testing.expectEqualStrings("Focus set: Reading the parser", out.content);
+    const bad = update_focus(a, try json.parse(a, "{\"focus\":\"   \"}"));
+    try std.testing.expect(bad.is_error);
 }

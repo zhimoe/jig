@@ -131,6 +131,106 @@ pub fn write(t: Tty, s: []const u8) void {
     }
 }
 
+pub const CopyResult = struct {
+    ok: bool,
+    method: []const u8,
+};
+
+fn pipeClipboardCmd(io: Io, env: *const std.process.Environ.Map, argv: []const []const u8, payload: []const u8) bool {
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return false;
+    if (child.stdin) |f| {
+        f.writeStreamingAll(io, payload) catch {};
+        f.close(io);
+        child.stdin = null;
+    }
+    const term_res = child.wait(io) catch return false;
+    return switch (term_res) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn encodeUtf16LeBom(a: Allocator, text: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, &.{ 0xFF, 0xFE });
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(i + len, text.len);
+        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(text[i..end]) catch 0xFFFD) else text[i];
+        if (cp <= 0xFFFF) {
+            const u: u16 = @intCast(cp);
+            try out.append(a, @truncate(u));
+            try out.append(a, @truncate(u >> 8));
+        } else {
+            const v: u32 = cp - 0x10000;
+            const hi: u16 = @intCast(0xD800 | (v >> 10));
+            const lo: u16 = @intCast(0xDC00 | (v & 0x3FF));
+            try out.append(a, @truncate(hi));
+            try out.append(a, @truncate(hi >> 8));
+            try out.append(a, @truncate(lo));
+            try out.append(a, @truncate(lo >> 8));
+        }
+        i = end;
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// Copies `text` to the system clipboard using native OS commands plus OSC 52
+/// terminal escape sequence fallback (modeled after niya).
+pub fn copyToClipboard(a: Allocator, io: Io, env: *const std.process.Environ.Map, tty: ?Tty, text: []const u8) CopyResult {
+    if (text.len == 0) return .{ .ok = false, .method = "empty" };
+
+    var osc_sent = false;
+    if (tty) |t| {
+        const b64_len = std.base64.standard.Encoder.calcSize(text.len);
+        if (a.alloc(u8, b64_len)) |b64| {
+            defer a.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, text);
+            if (a.print("\x1b]52;c;{s}\x07", .{b64})) |seq| {
+                defer a.free(seq);
+                write(t, seq);
+                osc_sent = true;
+            } else |_| {}
+        } else |_| {}
+    }
+
+    if (builtin.target.os.tag == .macos) {
+        if (pipeClipboardCmd(io, env, &.{"pbcopy"}, text)) {
+            return .{ .ok = true, .method = if (osc_sent) "pbcopy + OSC 52" else "pbcopy" };
+        }
+    } else if (builtin.target.os.tag == .windows) {
+        if (encodeUtf16LeBom(a, text)) |payload| {
+            defer a.free(payload);
+            if (pipeClipboardCmd(io, env, &.{"clip.exe"}, payload) or pipeClipboardCmd(io, env, &.{"clip"}, payload)) {
+                return .{ .ok = true, .method = if (osc_sent) "clip.exe + OSC 52" else "clip.exe" };
+            }
+        } else |_| {}
+    } else {
+        if (util.getenv(env, "WAYLAND_DISPLAY").len > 0) {
+            if (pipeClipboardCmd(io, env, &.{"wl-copy"}, text)) {
+                return .{ .ok = true, .method = if (osc_sent) "wl-copy + OSC 52" else "wl-copy" };
+            }
+        }
+        if (pipeClipboardCmd(io, env, &.{ "xclip", "-selection", "clipboard" }, text)) {
+            return .{ .ok = true, .method = if (osc_sent) "xclip + OSC 52" else "xclip" };
+        }
+        if (pipeClipboardCmd(io, env, &.{ "xsel", "--clipboard", "--input" }, text)) {
+            return .{ .ok = true, .method = if (osc_sent) "xsel + OSC 52" else "xsel" };
+        }
+    }
+
+    if (osc_sent) return .{ .ok = true, .method = "OSC 52" };
+    return .{ .ok = false, .method = "unavailable" };
+}
+
 /// True when input is waiting within `timeout_ms` (< 0 waits forever).
 pub fn wait(t: Tty, timeout_ms: i32) bool {
     if (is_windows) return win.waitInput(t.input, timeout_ms);

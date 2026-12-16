@@ -6,7 +6,7 @@ The deprecated-API scanner is vendored under `scripts/`.
 ## Entry point and I/O
 
 - `pub fn main(init: std.process.Init) !void`; pass `init.io` (an `std.Io.Threaded`) down explicitly. `std.Io.Evented` does not compile on 0.17.x.
-- `init.gpa` is `SafeAllocator` in Debug/ReleaseSafe: it reports every leak at exit and never reuses memory. All tests and E2E runs are leak-clean.
+- `init.gpa` is `SafeAllocator` in Debug/ReleaseSafe: it reports every leak at exit and never reuses memory. Use allocator-backed unit tests for leak checks.
 - Files use `std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(max))` and `writeFile(io, .{ .sub_path, .data })`; paths use `std.Io.Dir.path` / `Io.Dir` (`std.fs` is deprecated).
 - HTTP uses `std.http.Client` (`{ .allocator, .io }`) with `req.sendBodyUnflushed`, `receiveHead`, and `response.readerDecompressing`; SSE responses are read chunk-by-chunk. Non-SSE 2xx bodies are delivered as one `message` event.
 - Subprocesses use `std.process.spawn(io, .{ .argv, .cwd, .environ_map, .stdin/stdout/stderr })`; `Child.Term` is switched exhaustively (`.exited`, `.signal`, …).
@@ -52,14 +52,14 @@ The deprecated-API scanner is vendored under `scripts/`.
 ```bash
 zig fmt --check src/
 zig build test
-python3 tests/e2e.py
 zig build -Doptimize=ReleaseFast
+python3 tests/e2e.py
 zig build check -Dtarget=x86_64-windows
 zig build check -Dtarget=x86_64-linux
 zig build check -Dtarget=aarch64-linux
 zig build check -Dtarget=aarch64-macos
 zig build check -Dtarget=x86_64-macos
-python3 <zig-skill>/scripts/check_deprecated.py src
+python3 scripts/check_deprecated.py src
 ```
 
 The vendored `scripts/check_deprecated.py` scanner is run in CI-style verification; findings are fixed rather than suppressed.

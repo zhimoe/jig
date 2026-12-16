@@ -9,13 +9,14 @@ import os
 import queue
 import subprocess
 import threading
-from typing import Any, AsyncIterator, Iterator
+from typing import Any, AsyncIterator, Iterator, Sequence
 
 from .errors import JigProcessError
 from .types import (
     AgentEnd,
     AgentEvent,
     AsyncPermissionCallback,
+    ImageAttachment,
     PermissionCallback,
     PermissionMode,
     PermissionRequest,
@@ -131,6 +132,7 @@ class RpcSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
         if self._proc is None:
@@ -145,7 +147,10 @@ class RpcSession:
         waiter: queue.Queue[dict[str, Any]] = queue.Queue()
         self._pending[rid] = waiter
         try:
-            self._send({"id": rid, "method": "prompt", "params": {"text": prompt}})
+            params: dict[str, Any] = {"text": prompt}
+            if images:
+                params["images"] = [im.to_dict() for im in images]
+            self._send({"id": rid, "method": "prompt", "params": params})
             while True:
                 item = self._events.get()
                 if item is None:
@@ -171,12 +176,13 @@ class RpcSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: PermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        for ev in self.stream(prompt, on_permission=on_permission):
+        for ev in self.stream(prompt, images=images, on_permission=on_permission):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -362,6 +368,7 @@ class AsyncRpcSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: AsyncPermissionCallback | None = None,
     ) -> AsyncIterator[AgentEvent]:
         if self._proc is None:
@@ -375,7 +382,10 @@ class AsyncRpcSession:
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         try:
-            await self._send({"id": rid, "method": "prompt", "params": {"text": prompt}})
+            params: dict[str, Any] = {"text": prompt}
+            if images:
+                params["images"] = [im.to_dict() for im in images]
+            await self._send({"id": rid, "method": "prompt", "params": params})
             while True:
                 item = await self._events.get()
                 if item is None:
@@ -402,12 +412,13 @@ class AsyncRpcSession:
         self,
         prompt: str,
         *,
+        images: Sequence[ImageAttachment] = (),
         on_permission: AsyncPermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        async for ev in self.stream(prompt, on_permission=on_permission):
+        async for ev in self.stream(prompt, images=images, on_permission=on_permission):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)

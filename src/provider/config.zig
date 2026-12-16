@@ -15,6 +15,7 @@ pub const ModelPreset = struct {
     context_window: u32 = 128_000,
     max_output: u32 = 16_384,
     reasoning: bool = false,
+    vision: bool = false,
     cost_in: f64 = 0,
     cost_out: f64 = 0,
     cost_cache: f64 = 0,
@@ -48,10 +49,10 @@ pub const presets = [_]ProviderPreset{
         .env = "OPENAI_API_KEY",
         .default_model = "gpt-5",
         .models = &.{
-            .{ .id = "gpt-5", .context_window = 400_000, .max_output = 64_000, .reasoning = true, .cost_in = 1.25, .cost_out = 10.0, .cost_cache = 0.125 },
-            .{ .id = "gpt-5-mini", .context_window = 400_000, .max_output = 64_000, .reasoning = true, .cost_in = 0.25, .cost_out = 2.0, .cost_cache = 0.025 },
-            .{ .id = "gpt-4.1", .context_window = 1_000_000, .max_output = 32_768, .cost_in = 2.0, .cost_out = 8.0, .cost_cache = 0.5 },
-            .{ .id = "o4-mini", .context_window = 200_000, .max_output = 100_000, .reasoning = true, .cost_in = 1.1, .cost_out = 4.4, .cost_cache = 0.275 },
+            .{ .id = "gpt-5", .context_window = 400_000, .max_output = 64_000, .reasoning = true, .vision = true, .cost_in = 1.25, .cost_out = 10.0, .cost_cache = 0.125 },
+            .{ .id = "gpt-5-mini", .context_window = 400_000, .max_output = 64_000, .reasoning = true, .vision = true, .cost_in = 0.25, .cost_out = 2.0, .cost_cache = 0.025 },
+            .{ .id = "gpt-4.1", .context_window = 1_000_000, .max_output = 32_768, .vision = true, .cost_in = 2.0, .cost_out = 8.0, .cost_cache = 0.5 },
+            .{ .id = "o4-mini", .context_window = 200_000, .max_output = 100_000, .reasoning = true, .vision = true, .cost_in = 1.1, .cost_out = 4.4, .cost_cache = 0.275 },
         },
     },
     .{
@@ -61,9 +62,9 @@ pub const presets = [_]ProviderPreset{
         .env = "ANTHROPIC_API_KEY",
         .default_model = "claude-sonnet-5-5",
         .models = &.{
-            .{ .id = "claude-opus-5-5", .context_window = 200_000, .max_output = 64_000, .reasoning = true, .cost_in = 15.0, .cost_out = 75.0, .cost_cache = 1.5 },
-            .{ .id = "claude-sonnet-5-5", .context_window = 200_000, .max_output = 64_000, .reasoning = true, .cost_in = 3.0, .cost_out = 15.0, .cost_cache = 0.3 },
-            .{ .id = "claude-haiku-5-5", .context_window = 200_000, .max_output = 32_000, .reasoning = true, .cost_in = 0.8, .cost_out = 4.0, .cost_cache = 0.08 },
+            .{ .id = "claude-opus-5-5", .context_window = 200_000, .max_output = 64_000, .reasoning = true, .vision = true, .cost_in = 15.0, .cost_out = 75.0, .cost_cache = 1.5 },
+            .{ .id = "claude-sonnet-5-5", .context_window = 200_000, .max_output = 64_000, .reasoning = true, .vision = true, .cost_in = 3.0, .cost_out = 15.0, .cost_cache = 0.3 },
+            .{ .id = "claude-haiku-5-5", .context_window = 200_000, .max_output = 32_000, .reasoning = true, .vision = true, .cost_in = 0.8, .cost_out = 4.0, .cost_cache = 0.08 },
         },
     },
     .{
@@ -78,8 +79,8 @@ pub const presets = [_]ProviderPreset{
         .env = "GEMINI_API_KEY",
         .default_model = "gemini-2.5-pro",
         .models = &.{
-            .{ .id = "gemini-2.5-pro", .context_window = 1_000_000, .max_output = 65_536, .reasoning = true, .cost_in = 1.25, .cost_out = 10.0, .cost_cache = 0.31 },
-            .{ .id = "gemini-2.5-flash", .context_window = 1_000_000, .max_output = 65_536, .reasoning = true, .cost_in = 0.30, .cost_out = 2.50, .cost_cache = 0.075 },
+            .{ .id = "gemini-2.5-pro", .context_window = 1_000_000, .max_output = 65_536, .reasoning = true, .vision = true, .cost_in = 1.25, .cost_out = 10.0, .cost_cache = 0.31 },
+            .{ .id = "gemini-2.5-flash", .context_window = 1_000_000, .max_output = 65_536, .reasoning = true, .vision = true, .cost_in = 0.30, .cost_out = 2.50, .cost_cache = 0.075 },
         },
     },
     .{
@@ -116,6 +117,7 @@ pub const Model = struct {
     context_window: u32 = 128_000,
     max_output: u32 = 16_384,
     reasoning: bool = false,
+    vision: bool = false,
     cost_in: f64 = 0,
     cost_out: f64 = 0,
     cost_cache: f64 = 0,
@@ -236,6 +238,9 @@ pub const Settings = struct {
     no_context_files: bool = false,
     max_turns: u32 = 80,
     timeout_ms: u32 = 0,
+    connect_timeout_ms: u32 = 30_000,
+    idle_timeout_ms: u32 = 90_000,
+    compact_at_tokens: u32 = 120_000,
     hook_allow_project: bool = false,
     /// Enable the built-in `task` sub-agent tool (off by default: keeps the
     /// default tool surface small and token-efficient).
@@ -335,6 +340,16 @@ pub fn resolveModel(a: Allocator, env: *const std.process.Environ.Map, auth: *co
     _ = default_effort_on;
     const resolved_max_out = if (mp) |m| m.max_output else 16_384;
     const max_tokens_override = if (s.max_tokens > 0) s.max_tokens else cfg.max_tokens;
+    const vision_env = util.trimSpace(util.getenv(env, "JIG_MODEL_VISION"));
+    const vision_cap: bool = if (std.mem.eql(u8, vision_env, "1") or std.ascii.eqlIgnoreCase(vision_env, "true"))
+        true
+    else if (std.mem.eql(u8, vision_env, "0") or std.ascii.eqlIgnoreCase(vision_env, "false"))
+        false
+    else if (mp) |m|
+        m.vision
+    else
+        p.wire == .anthropic;
+
     const model = Model{
         .provider = parts.provider,
         .id = parts.id,
@@ -344,6 +359,7 @@ pub fn resolveModel(a: Allocator, env: *const std.process.Environ.Map, auth: *co
         .context_window = if (mp) |m| m.context_window else 128_000,
         .max_output = if (max_tokens_override > 0) max_tokens_override else resolved_max_out,
         .reasoning = if (mp) |m| m.reasoning else true,
+        .vision = vision_cap,
         .cost_in = if (mp) |m| m.cost_in else 0,
         .cost_out = if (mp) |m| m.cost_out else 0,
         .cost_cache = if (mp) |m| m.cost_cache else 0,

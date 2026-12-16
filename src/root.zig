@@ -51,6 +51,8 @@ pub const tui_kit = struct {
     pub const ansi = @import("tui/ansi.zig");
 };
 
+pub const sdk = @import("sdk.zig");
+
 pub const frontends = struct {
     pub const tui = @import("frontends/tui.zig");
     pub const server = @import("frontends/server.zig");
@@ -112,12 +114,15 @@ test {
     _ = runtime.observer;
     _ = runtime.session;
     _ = runtime.approval;
+    _ = sdk;
     _ = tui_kit.term;
     _ = tui_kit.theme;
     _ = tui_kit.markdown;
     _ = tui_kit.ansi;
     _ = frontends.tui;
     _ = frontends.server;
+    _ = frontends.rpc;
+    _ = frontends.acp;
     _ = frontends.cli;
 }
 

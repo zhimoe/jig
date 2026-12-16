@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const config = @import("../provider/config.zig");
+const provider_mod = @import("../provider/provider.zig");
 const agent_mod = @import("../agent/agent.zig");
 const observer_mod = @import("../agent/observer.zig");
 const skills_mod = @import("../coding/skills.zig");
@@ -34,6 +35,7 @@ pub const help_text =
     \\
     \\Core options:
     \\  -p, --print <text>        Prompt (also accepted as positional arguments)
+    \\      --image <path>        Attach an image file (PNG/JPEG/GIF/WebP, max 5 MiB, repeatable up to 4)
     \\  -m, --model <ref>         Model as provider/model or a known model name
     \\      --provider <name>     deepseek, openai, anthropic, openrouter, gemini,
     \\                            xai, groq
@@ -255,6 +257,7 @@ const Options = struct {
     help_topic: []const u8 = "",
     sub_args: std.ArrayList([]const u8) = .empty,
     prompt_parts: std.ArrayList([]const u8) = .empty,
+    image_paths: std.ArrayList([]const u8) = .empty,
     model: []const u8 = "",
     provider: []const u8 = "",
     thinking: []const u8 = "",
@@ -502,6 +505,11 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
                 o.goal = argValue(args, &i, inline_val) orelse return .{ .err = "option --goal requires a value" };
                 continue;
             }
+            if (std.mem.eql(u8, name, "--image")) {
+                const v = argValue(args, &i, inline_val) orelse return .{ .err = "option --image requires a file path" };
+                try o.image_paths.append(gpa, v);
+                continue;
+            }
             if (std.mem.eql(u8, name, "--subagents")) {
                 o.subagents = true;
                 continue;
@@ -674,7 +682,7 @@ const SessionHook = struct {
     agent: *agent_mod.Agent,
     fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *SessionHook = @ptrCast(@alignCast(ctx.?));
-        self.sess.addChange(ch, self.agent.messageCount());
+        self.sess.addChangeWithId(ch, self.agent.messageCount(), self.agent.lastMessageId(), self.agent.lastChangeId());
     }
 };
 
@@ -764,6 +772,7 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
             if (session_mod.Session.load(gpa, io, ctx.agent_dir, existing_id)) |loaded| {
                 sess = loaded;
                 agent.importMessages(loaded.messages.items);
+                for (loaded.changes.items) |c| agent.recordTrackedChange(c.id, c.msg_id, c.path);
             } else |_| {}
         }
         if (sess == null) {
@@ -793,7 +802,21 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
     }
     defer if (use_jsonl) jsonl_obs.deinit();
 
-    const result = agent.runTurn(prompt);
+    var images: std.ArrayList(provider_mod.ImageAttachment) = .empty;
+    if (o.image_paths.items.len > provider_mod.max_images_per_prompt) {
+        eprint(io, "error: too many --image attachments (maximum {d})\n", .{provider_mod.max_images_per_prompt});
+        return 2;
+    }
+    for (o.image_paths.items) |img_p| {
+        const img_abs = util.canonicalPath(a, io, env, ctx.cwd, img_p) catch img_p;
+        const att = provider_mod.loadImageFile(a, io, img_abs) catch |e| {
+            eprint(io, "error: cannot attach image '{s}': {s}\n", .{ img_p, @errorName(e) });
+            return 2;
+        };
+        images.append(a, att) catch return 1;
+    }
+
+    const result = agent.runTurnWithImages(prompt, images.items);
     if (sess) |sp| {
         sp.syncMessages(agent.messages.items);
         sp.save() catch {};
@@ -1250,7 +1273,10 @@ fn cmdDoctor(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ
         if (util.readFile(a, io, mcp_path, 4 << 20)) |raw| {
             if (mcp_mod.parseConfig(a, raw)) |cfgs| {
                 out.print(a, "mcp servers: {d}\n", .{cfgs.len}) catch {};
-                for (cfgs) |c| out.print(a, "  - {s} ({s}): {s}\n", .{ c.name, @tagName(c.exposure), c.command }) catch {};
+                for (cfgs) |c| {
+                    const target = if (c.transport == .http) c.url else c.command;
+                    out.print(a, "  - {s} ({s}, {s}): {s}\n", .{ c.name, @tagName(c.transport), @tagName(c.exposure), target }) catch {};
+                }
             } else |_| {}
         }
     }
@@ -1318,9 +1344,13 @@ fn cmdMcp(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ.Ma
     var out: std.ArrayList(u8) = .empty;
     if (cfgs.len == 0) out.appendSlice(a, "No MCP servers configured.\n") catch {};
     for (cfgs) |c| {
-        out.print(a, "{s}\t{s}\t{s}", .{ c.name, @tagName(c.exposure), c.command }) catch {};
-        for (c.args) |arg| out.print(a, " {s}", .{arg}) catch {};
-        out.append(a, '\n') catch {};
+        if (c.transport == .http) {
+            out.print(a, "{s}\thttp\t{s}\t{s}\n", .{ c.name, @tagName(c.exposure), c.url }) catch {};
+        } else {
+            out.print(a, "{s}\tstdio\t{s}\t{s}", .{ c.name, @tagName(c.exposure), c.command }) catch {};
+            for (c.args) |arg| out.print(a, " {s}", .{arg}) catch {};
+            out.append(a, '\n') catch {};
+        }
     }
     stdout(io, out.items);
     return 0;

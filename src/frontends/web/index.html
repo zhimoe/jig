@@ -54,8 +54,17 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
 .msg.user .avatar { background: #2a3f6e; color: #cfe0ff; }
 .msg.assistant .avatar { background: linear-gradient(135deg, #5f87ff, #af87ff); color: #0b0d13; }
 .msg .body { flex: 1; min-width: 0; }
-.msg .name { font-size: 11px; color: var(--muted); margin-bottom: 3px; font-weight: 600; letter-spacing: .3px; text-transform: uppercase; }
+.msg .name { font-size: 11px; color: var(--muted); margin-bottom: 3px; font-weight: 600; letter-spacing: .3px; text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
+.rewind-btn { margin-left: auto; border: 1px solid var(--border); background: transparent; color: var(--muted); border-radius: 6px; padding: 1px 7px; font-size: 11px; text-transform: none; letter-spacing: 0; font-weight: 500; }
+.rewind-btn:hover:not(:disabled) { border-color: var(--warn); color: var(--warn); }
+.rewind-btn:disabled { opacity: .35; cursor: not-allowed; }
+.conflict-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; margin: 10px 0; }
+.conflict-item { background: var(--code); border: 1px solid #6a2b2b; border-radius: 9px; padding: 8px 10px; font-size: 12px; }
+.conflict-item .cpath { font-family: var(--mono); color: var(--text); word-break: break-all; }
+.conflict-item .ckind { display: inline-block; font-family: var(--mono); font-size: 11px; color: var(--warn); margin-left: 6px; }
+.conflict-item .creason { color: #ffb3b3; margin-top: 3px; }
 .bubble { background: var(--user); padding: 10px 13px; border-radius: 4px var(--radius) var(--radius) var(--radius); white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-img { display: block; max-width: 320px; max-height: 240px; border-radius: 8px; border: 1px solid var(--border); margin-top: 6px; }
 .assistant .md { overflow-wrap: anywhere; }
 .assistant .md > :first-child { margin-top: 0; }
 .assistant .md > :last-child { margin-bottom: 0; }
@@ -165,6 +174,17 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     </div>
   </div>
 </div>
+<div class="modal-bg" id="rewindModal">
+  <div class="modal">
+    <h3 id="rewindTitle">Rewind blocked</h3>
+    <div style="color:var(--muted);font-size:12px;margin-bottom:8px" id="rewindSummary"></div>
+    <div class="conflict-list" id="rewindList"></div>
+    <div class="row">
+      <button class="btn" id="rewindClose">Close</button>
+      <button class="btn primary" id="rewindRetry" style="display:none">Retry recovery</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <script>
 (() => {
@@ -176,7 +196,12 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     const text = await res.text();
     let data = null; try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
-    if (!res.ok) throw new Error((data && data.error) || (res.status + ' ' + res.statusText));
+    if (!res.ok) {
+      const err = new Error((data && data.error) || (res.status + ' ' + res.statusText));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
     return data;
   };
   const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -221,6 +246,7 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
   let lastAssistantWrap = null;
   let toolCards = new Map();
   let pendingPerm = null;
+  let pendingRewindTarget = null;
   let toastTimer = null;
 
   function toast(msg) {
@@ -241,6 +267,7 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     $('hConn').className = 'pill' + (state.running || state.es ? ' live' : '');
     $('stopBtn').style.display = state.running ? 'grid' : 'none';
     $('sendBtn').disabled = state.running;
+    for (const b of document.querySelectorAll('.rewind-btn')) b.disabled = state.running;
     $('prompt').placeholder = state.running ? 'Agent is working… (Stop to cancel)' : 'Describe a task…  (Enter to send, Shift+Enter for a new line)';
     if (s) {
       $('modelSel').value = s.model || '';
@@ -284,10 +311,61 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     $('messages').appendChild(wrap);
     return wrap.querySelector('.body');
   }
-  function addUser(text) {
+  function addUser(text, msgIdx = null) {
     const body = newWrap('user', 'You');
+    if (msgIdx !== null) {
+      const btn = document.createElement('button');
+      btn.className = 'rewind-btn';
+      btn.textContent = '↺ Rewind';
+      btn.title = 'Revert messages and workspace files to before this message';
+      btn.disabled = state.running;
+      btn.onclick = () => rewindTo(msgIdx);
+      body.querySelector('.name').appendChild(btn);
+    }
     const b = document.createElement('div'); b.className = 'bubble'; b.textContent = text; body.appendChild(b);
     scrollBottom(true);
+  }
+  function showRewindConflicts(idx, data) {
+    const conflicts = (data && data.conflicts) || [];
+    const failures = (data && data.failures) || [];
+    const pending = !!(data && data.pending);
+    $('rewindTitle').textContent = conflicts.length ? 'Rewind blocked by conflicts' : 'Rewind failed';
+    $('rewindSummary').textContent = (data && data.error) || 'History and untouched files were preserved.';
+    const list = $('rewindList');
+    list.innerHTML = '';
+    for (const c of conflicts) {
+      const item = document.createElement('div');
+      item.className = 'conflict-item';
+      item.innerHTML = `<div><span class="cpath">${esc(c.path || '(session)')}</span><span class="ckind">[${esc(c.kind || 'conflict')}]</span></div><div class="creason">${esc(c.reason || '')}</div>`;
+      list.appendChild(item);
+    }
+    for (const f of failures) {
+      const item = document.createElement('div');
+      item.className = 'conflict-item';
+      item.innerHTML = `<div><span class="cpath">${esc(f.path || '(session)')}</span><span class="ckind">[failure]</span></div><div class="creason">${esc(f.reason || '')}</div>`;
+      list.appendChild(item);
+    }
+    pendingRewindTarget = pending ? (typeof data.target_index === 'number' ? data.target_index : idx) : null;
+    $('rewindRetry').style.display = pending ? 'inline-block' : 'none';
+    $('rewindModal').classList.add('show');
+  }
+  async function rewindTo(idx) {
+    if (!state.current || state.running) return;
+    try {
+      const res = await api(`/api/sessions/${encodeURIComponent(state.current.id)}/rewind`, {
+        method: 'POST',
+        body: JSON.stringify({ index: idx }),
+      });
+      toast(`Rewound: removed ${res.removed} msgs, restored ${res.restored}, deleted ${res.deleted}`);
+      await selectSession(state.current.id);
+      await loadSessions();
+    } catch (err) {
+      if (err.data && (err.data.conflicts || err.data.failures)) {
+        showRewindConflicts(idx, err.data);
+      } else {
+        toast('Rewind failed: ' + err.message);
+      }
+    }
   }
   function addAssistant() {
     if (lastAssistantWrap && !streamText && !streamThink) return lastAssistantWrap;
@@ -325,12 +403,19 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     $('messages').innerHTML = '';
     lastAssistantWrap = null; streamText = null; streamThink = null; toolCards = new Map();
     if (!messages || !messages.length) { renderEmpty(); return; }
-    for (const m of messages) {
+    for (let idx = 0; idx < messages.length; idx++) {
+      const m = messages[idx];
       const role = m.role;
+      const isUserTurn = role === 'user' && !(m.content || []).some(b => b.type === 'tool_result');
       for (const b of (m.content || [])) {
         if (b.type === 'text') {
-          if (role === 'user') addUser(b.text);
+          if (role === 'user') addUser(b.text, isUserTurn ? idx : null);
           else if (b.text && b.text.trim()) { const body = addAssistant(); const d = document.createElement('div'); d.className = 'md'; d.innerHTML = md(b.text); body.appendChild(d); streamText = null; }
+        } else if (b.type === 'image' && b.data) {
+          const body = role === 'user' ? newWrap('user', 'You') : addAssistant();
+          const img = document.createElement('img'); img.className = 'msg-img';
+          img.src = `data:${b.media_type || 'image/png'};base64,${b.data}`;
+          body.appendChild(img);
         } else if (b.type === 'thinking') {
           const body = addAssistant();
           const det = document.createElement('details'); det.className = 'thinking';
@@ -467,6 +552,12 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
   }
   $('permAllow').onclick = () => answerPermission(true);
   $('permDeny').onclick = () => answerPermission(false);
+  $('rewindClose').onclick = () => { $('rewindModal').classList.remove('show'); };
+  $('rewindRetry').onclick = () => {
+    const target = pendingRewindTarget;
+    $('rewindModal').classList.remove('show');
+    if (target !== null) rewindTo(target);
+  };
 
   async function selectSession(id) {
     if (state.es) { state.es.close(); state.es = null; }

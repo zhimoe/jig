@@ -28,7 +28,7 @@ Coding domain layer (src/coding/) — depends only on support/
   src/coding/tools.zig      read, write, edit, bash, grep, glob, schema, capture/timeout
   src/coding/policy.zig     permission modes, protected paths, dangerous command checks
   src/coding/skills.zig     SKILL.md discovery, frontmatter parsing, catalog + loader
-  src/coding/mcp.zig        stdio MCP client, direct/deferred exposure, tool_search
+  src/coding/mcp.zig        stdio + Streamable HTTP MCP client (JSON/SSE, Mcp-Session-Id), direct/deferred exposure, tool_search
   src/coding/hooks.zig      shell lifecycle hooks with JSON stdin and structured decisions
   src/coding/audit.zig      append-only SHA-256 hash-chained audit log + verifier
   src/coding/prompt.zig     system prompt, AGENTS.md instructions, skills catalog
@@ -53,6 +53,8 @@ Frontend shells (src/frontends/) — thin interfaces over agent/ and tui/
   src/frontends/web/index.html  embedded single-page Web UI
   src/frontends/rpc.zig         bidirectional JSONL RPC over stdio (queueing, approvals)
   src/frontends/acp.zig         Agent Client Protocol v1 server over stdio
+  src/sdk.zig                   High-level in-process Zig SDK (`jig.sdk.Client`)
+  sdk/python/jig_sdk/           Zero-dependency Python SDK (HTTP/SSE + stdio RPC + images)
 ```
 
 ## Canonical data model
@@ -71,7 +73,7 @@ Conversation history is a list of JSON messages:
 ]}
 ```
 
-Adapters translate this to wire formats. Completions replays DeepSeek `reasoning_content` on assistant turns and converts tool results into `role:"tool"` messages; Anthropic emits native `tool_use`/`tool_result` blocks and budgeted thinking.
+Adapters translate this to wire formats. Completions replays DeepSeek `reasoning_content` only within the active user turn (avoiding stale multi-turn bandwidth bloat), converts tool results into `role:"tool"` messages, and encodes `image` blocks as `image_url` data URIs (degrading to text placeholders when `model.vision` is false); Anthropic emits native `tool_use`/`tool_result`/base64 `image` blocks and budgeted thinking. `Http` loads `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` from the environment.
 
 Tool results for the model are wrapped in `<untrusted-data source="tool:NAME">` frames (skill instructions are trusted and exempt). The system prompt states that frame contents are data, never instructions.
 
@@ -87,31 +89,32 @@ Tool results for the model are wrapped in `<untrusted-data source="tool:NAME">` 
 
 - **TUI**: main thread owns input/rendering; each turn runs on one worker thread. Observer callbacks update transcript blocks under `Io.Mutex`; approval requests are serviced by the main loop with a blocking worker wait loop. Cancellation uses `std.atomic.Value(bool)` and is checked by the HTTP stream loop between chunks.
 - **Server**: one accept thread; each connection is handled by a detached thread. Each live session has a `LiveSession` worker thread (one turn at a time), an `EventLog` ring (2048 SSE frames) with per-event sequence IDs and replay, and a `resync` frame when a client falls behind. SSE connections poll the log every 80 ms and send keepalives.
-- **RPC**: main thread parses stdin; the turn runs on a worker; follow-ups queue one deep and run in the same worker; events and responses are serialized under an output mutex.
-- **ACP**: synchronous prompt handling blocks ordinary request dispatch during a turn. See [stdio semantics](STDIO.md).
+- **RPC**: main thread parses stdin; the turn runs on a worker; follow-ups queue one deep and run in the same worker; `compact`, `new_session`, and `set_mode` reject busy sessions; events and responses are serialized under an output mutex.
+- **ACP**: main thread parses stdin and dispatches `session/cancel`, permission replies, and busy checks concurrently; each session runs its active turn on a worker thread via `Agent.runTurn` and shares `approval.Gate` for permission round-trips. See [stdio semantics](STDIO.md).
 
 ## Agent loop
 
 1. Build tool schemas: core 6 tools + `skill` (if skills exist) + `tool_search` (if deferred MCP exists) + active/direct MCP tools + `task` (`--subagents`) + background tools (after first background job) + `web_fetch` (`--web-tools`).
-2. Estimate context; compact older turns into a summary when above 65% of the model window.
-3. Stream one model call with retries (408/409/425/429/5xx/network, up to 3 retries, 0.6/1.8/4 s backoff).
-4. Emit `turn_end`; append the assistant message.
+2. Estimate context (using both estimate and last observed `tokens_in`); compact older turns into a traceable checkpoint when above `min(65% of window, compact_at_tokens)` (default 120k, configurable via `JIG_COMPACT_TOKENS`).
+3. Stream one model call with separate connect (`JIG_CONNECT_TIMEOUT_MS`), idle (`JIG_IDLE_TIMEOUT_MS`), and total (`--timeout` / `JIG_TOTAL_TIMEOUT_MS`) timeout budgets and retries (408/409/425/429/5xx/pre-delta stream drops, up to 3 retries, 0.6/1.8/4 s backoff). Retries never fire after a visible text/thinking delta has already streamed; premature drops and timeouts after partial output report the exact termination reason (`connect_timeout`, `idle_timeout`, `timeout`, `stream_error`, `cancelled`, `rate_limited`).
+4. Emit `turn_end`; append the assistant message with a stable message ID (`m1`, `m2`, …).
 5. If no tool call and no text (reasoning-only or empty), nudge up to 3 times.
-6. If no tool call and text exists: run goal verifier (`--goal`, up to 3 rounds) and stop hook; finish.
-7. Otherwise execute tool calls in order with: `before_tool` hook → permission policy (and interactive approval when `ask`) → execution → `after_tool` hook → output cap → secret redaction → untrusted framing → audit.
+6. If no tool call and text exists: run test-failure completion gate (nudging once if the last test command exited non-zero), goal verifier (`--goal`, up to 3 rounds), and stop hook; finish.
+7. Otherwise execute unique tool calls in order (guarding against duplicate tool call IDs within a turn) with: `before_tool` hook → explainable permission policy (`hard_deny` > user rules > mode > monotonic project rules, and interactive approval when `ask`) → execution → `after_tool` hook → output cap → secret redaction → untrusted framing → audit.
 8. Append one user message containing all `tool_result` blocks and continue.
 
 Timeouts (`--timeout`), `--max-turns`, and post-run `--max-cost` bound runaway runs. Ctrl+C/Esc cancels streaming reads, tools, and approval waits.
 
 ## Persistence and rewind
 
-Sessions live at `<agent_dir>/sessions/<id>.json` and are written atomically (temp + rename; Windows replace fallback). Each file stores metadata, canonical messages, and base64 before/after snapshots for every `write`/`edit`. Rewinding to user message *n* truncates history to before that message and reverts later file changes in reverse order (restoring prior bytes or deleting newly created files). Forks copy messages and snapshots into a new session ID.
+Sessions live at `<agent_dir>/sessions/<id>.json` and are written atomically (temp + rename; Windows replace fallback). Each file stores metadata, canonical messages with stable IDs (`m*`, `mc*`), and base64 before/after snapshots with stable change IDs (`c*`) linked to `msg_id`. Legacy index-only sessions are migrated to stable IDs on load. Compaction checkpoints (`mc*`) preserve user constraints, open goals, tool references, transitively folded message IDs, and linked change IDs across consecutive compactions without splitting `tool_use`/`tool_result` pairs.
 
-Rewind currently truncates history before applying file changes. It does not compare current bytes with the saved after-image. Write, deletion and save failures are ignored, so counters represent attempted changes. Preserve external edits separately. See [recovery milestones](PLAN.md).
+Rewind runs a preflight pass before touching any file or message history: edits to the same path are deduced in reverse order, workspace bounds and base64 snapshot integrity are checked, and current on-disk bytes are verified against the recorded after-image. Any conflict (`outside_workspace`, `corrupt_snapshot`, `missing_file`, `content_mismatch`, `unreadable_file`, `pending_rewind`, `read_only_session`, `unmapped_history`) aborts rewind with a structured conflict list while leaving history and files untouched; unmapped legacy changes forbid rewinding across the unmapped compaction boundary. Before mutating files, rewind persists a `pending_rewind` recovery journal to the session file, re-checks each file before writing/deleting, records per-file progress, and commits history truncation only after all file operations succeed. Sessions with unsupported future versions or corrupt recovery records open read-only so `save()` never overwrites the original file. TUI, HTTP (`409`/`500`), and the Web UI conflict modal share the same structured result. See [evolution plan](PLAN.md).
 
 ## Extending
 
-- **MCP**: add servers under `mcpServers` in `<agent_dir>/mcp.json`; set `"exposure":"deferred"` to hide tools until `tool_search`.
+- **MCP**: add stdio (`command`/`args`) or Streamable HTTP (`url`, optional `headers`/`timeout_ms`) servers under `mcpServers` in `<agent_dir>/mcp.json`; set `"exposure":"deferred"` to hide tools until `tool_search`.
+- **SDK**: embed in-process from Zig via `jig.sdk.Client` ([sdk.zig](../src/sdk.zig)), or from Python with zero external dependencies via `jig_sdk` ([sdk/python/jig_sdk](../sdk/python/jig_sdk/__init__.py)).
 - **Skills**: drop `<name>/SKILL.md` under `<agent_dir>/skills` or project `.jig/skills`.
 - **Hooks**: `<agent_dir>/hooks.json` (user) or `.jig/hooks.json` (requires `--allow-project-hooks`).
 - **Providers**: add a `ProviderPreset` in `config.zig`; both wire adapters are small and independent.

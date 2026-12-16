@@ -9,15 +9,25 @@ mistakes and prompt injection.
 | Mode | Reads | Workspace writes | Shell / MCP / outside writes |
 | --- | --- | --- | --- |
 | `ask` | auto | prompt | prompt |
-| `auto` (default) | auto | auto | shell auto except `sudo`/catastrophic; outside or protected writes ask |
-| `plan` | auto | denied | denied (read-only planning) |
+| `auto` (default) | auto | auto | ordinary shell and MCP auto, `sudo ` prompts, outside file writes ask, protected writes denied |
+| `plan` | auto | denied | foreground bash denied, MCP may prompt |
 | `yolo` | auto | auto | auto, except hard denials |
 
 Hard denials that apply in every mode:
 
 - Writes to protected credential paths: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gcloud`, `~/.netrc`, `<agent-dir>/auth.json`, `<agent-dir>/credentials.json`.
 - Catastrophic shell patterns (`rm -rf /`, `mkfs`, raw `dd` to devices, `shutdown`/`reboot`, `halt`/`poweroff`, fork bombs).
-- Plan mode blocks `write`, `edit`, non-explore `bash`, and background jobs.
+
+Plan mode permits the explore task profile and blocks foreground/background bash, file changes and `bash_kill`. Read-only classification also includes enabled web fetches and `bash_output`. Do not rely on plan mode for OS isolation.
+
+## Explainable policy rules & workspace trust
+
+Every authorization check produces a structured verdict carrying `decision` (`allow` / `ask` / `deny`), `source` (`hard_deny` / `user_rule` / `project_rule` / `mode`), `rule_id`, and `reason`. Denials include the source and reason in both the tool error and the redacted audit log.
+
+- **User rules**: `<agent_dir>/policy.json` (`{"rules":[{"id","decision","tools","path","command","reason"}]}`). Paths are canonicalized (`..`, symlinks, `~/`) before matching so path aliases cannot bypass rules.
+- **Project rules**: `<cwd>/.jig/policy.json` (loaded for trusted workspaces).
+- **Precedence**: Hard denials have highest precedence. Within a rule set, conflicts are deny-first (`deny > ask > allow`). Project rules are strictly monotonic: they can tighten permissions (`allow -> ask -> deny`) and can never relax user rules, hard denials, or `plan` mode.
+- **Workspace trust & hook re-confirmation**: `<agent_dir>/trust.json` records trusted workspaces keyed by canonical workspace path along with the SHA-256 digest of `<cwd>/.jig/hooks.json`. Passing `--allow-project-hooks` records (or refreshes) trust for the current hook digest; if `.jig/hooks.json` changes afterwards, project hooks are skipped and `project_hooks_changed` is audited until re-confirmed.
 
 Interactive modes (`ask`) surface an approval UI in the TUI and Web UI; RPC
 and ACP round-trip `permission` requests to the client. Headless runs without an
@@ -43,7 +53,7 @@ are guarded by the permission policy rather than the OS sandbox.
 
 ## Secrets
 
-- API keys are read from environment variables or `auth.json` (0600); they are never written into prompts, logs, or child environments.
+- API keys are read from environment variables or `auth.json` (0600); keep credentials out of prompts and files submitted to the model.
 - Child processes (`bash`, hooks, MCP servers, sub-agents) get an environment copy with provider API key variables removed.
 - Tool results are redacted before entering history, observers, or audit details: high-confidence token shapes (`sk-…`, `ghp_…`, `AKIA…`, `xox…`, `AIza…`, `glpat-…`, `hf_…`) and secret-looking environment values (names containing KEY/TOKEN/SECRET/PASSWORD).
 
@@ -58,7 +68,7 @@ explicit log path), and `jig doctor` reports audit-chain status.
 
 ## Web/RPC/ACP boundaries
 
-- `jig serve` binds `127.0.0.1` by default; non-loopback binds require `--host` and always generate a bearer token. Every API request checks the Host header (DNS-rebinding guard) and mutating requests check Origin; a bearer token (or `?token=`) is required when enabled.
+- `jig serve` binds `127.0.0.1` by default; non-loopback binds require `--host` and use a configured or generated bearer token. Every API request checks the Host header (DNS-rebinding guard) and mutating requests check Origin; a bearer token (or `?token=`) is required when enabled.
 - The Web UI receives streaming events over SSE; a ring of 2,048 events supports `Last-Event-ID` replay with a `resync` signal when a client falls behind.
 - `web_fetch` (opt-in) allows only `http`/`https`, rejects loopback/private/link-local/metadata hosts, and revalidates every redirect hop.
 - Project-local hooks (`.jig/hooks.json`) are opt-in via `--allow-project-hooks`; project-local MCP configs are not auto-loaded (only `<agent-dir>/mcp.json`).
@@ -66,8 +76,8 @@ explicit log path), and `jig doctor` reports audit-chain status.
 
 ## Known limitations
 
-- No workspace-trust prompt; the user is expected to choose the agent directory and flags.
-- Pattern-based allow/ask/deny rule files are not implemented yet (modes + hooks + protected paths only).
+- Saved file snapshots contain reversible base64 data. Protect the agent directory.
+- The local audit chain is unkeyed. A writer with access to the log can recompute it.
 - Sandbox is not a substitute for containers when running untrusted code; the agent process itself is not sandboxed.
 - DNS rebinding for `web_fetch` relies on literal-host checks, not pinned DNS resolution.
 - Audit chaining detects tampering of individual lines, not truncation of the tail.

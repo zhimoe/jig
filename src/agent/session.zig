@@ -1,21 +1,32 @@
-//! Durable sessions with file-change snapshots and rewind.
+//! Durable sessions with file-change snapshots, preflight rewind validation,
+//! and crash-safe recovery journaling.
 //! One JSON file per session under `<agent_dir>/sessions/<id>.json`, written
 //! atomically (temp + rename). Messages are canonical JSON blocks; changes
-//! store base64 before/after contents for crash-safe workspace rewind.
+//! store base64 before/after contents for safe workspace rewind.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const tools = @import("../coding/tools.zig");
 
+pub const current_version: i64 = 1;
+const max_snapshot_read: usize = 64 << 20;
+
 pub const Change = struct {
+    id: []const u8 = "",
+    msg_id: []const u8 = "",
     path: []const u8,
     before: ?[]const u8,
     after: []const u8,
-    /// Number of messages in the conversation when the change happened.
+    /// Legacy message index (kept for migration and backwards compatibility).
     msg_index: usize,
+    /// True if a legacy change could not be mapped to a surviving message ID.
+    unmapped: bool = false,
+    /// True if a saved snapshot failed strict base64 decoding on load.
+    decode_error: bool = false,
 };
 
 pub const Info = struct {
@@ -26,6 +37,277 @@ pub const Info = struct {
     updated_ns: i64,
     message_count: usize,
 };
+
+pub const ConflictKind = enum {
+    outside_workspace,
+    corrupt_snapshot,
+    missing_file,
+    content_mismatch,
+    unreadable_file,
+    pending_rewind,
+    read_only_session,
+    unmapped_history,
+};
+
+pub const Conflict = struct {
+    path: []const u8,
+    kind: ConflictKind,
+    reason: []const u8,
+};
+
+pub const Failure = struct {
+    path: []const u8,
+    reason: []const u8,
+};
+
+pub const PendingOp = struct {
+    path: []const u8,
+    expected: []const u8,
+    target: ?[]const u8,
+    applied: bool = false,
+};
+
+pub const PendingRewind = struct {
+    target_len: usize,
+    ops: []PendingOp,
+};
+
+pub const RewindResult = struct {
+    ok: bool = true,
+    pending: bool = false,
+    target_len: usize = 0,
+    restored: usize = 0,
+    deleted: usize = 0,
+    removed_messages: usize = 0,
+    conflicts: []const Conflict = &.{},
+    failures: []const Failure = &.{},
+};
+
+pub const ApplyError = error{
+    AccessDenied,
+    FileNotFound,
+    IsDir,
+    NoSpaceLeft,
+    ReadOnlyFileSystem,
+    OutOfMemory,
+    IoError,
+};
+
+const RewindHooks = struct {
+    ctx: ?*anyopaque = null,
+    write_fn: ?*const fn (ctx: ?*anyopaque, io: Io, path: []const u8, data: []const u8) ApplyError!void = null,
+    delete_fn: ?*const fn (ctx: ?*anyopaque, io: Io, path: []const u8) ApplyError!void = null,
+};
+
+fn trimTrailingSep(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and (p[end - 1] == '/' or p[end - 1] == '\\')) end -= 1;
+    return p[0..end];
+}
+
+/// Returns true iff `resolved_path` is strictly inside `resolved_root`.
+fn isStrictlyWithinWorkspace(resolved_path: []const u8, resolved_root: []const u8) bool {
+    if (resolved_root.len == 0 or resolved_path.len == 0) return false;
+    const r = trimTrailingSep(resolved_root);
+    const p = trimTrailingSep(resolved_path);
+    if (r.len == 1 and (r[0] == '/' or r[0] == '\\')) {
+        return p.len > 1 and (p[0] == '/' or p[0] == '\\');
+    }
+    if (p.len <= r.len) return false;
+    if (!std.mem.startsWith(u8, p, r)) return false;
+    return p[r.len] == '/' or p[r.len] == '\\';
+}
+
+/// Canonicalizes `p_in` against `base` without consulting environment variables.
+/// Existing path components are resolved via `realPathFileAlloc` so symlinked
+/// workspaces and symlink escapes are both resolved onto the same physical root.
+fn canonicalPathNoEnv(a: Allocator, io: Io, base: []const u8, p_in: []const u8) error{ OutOfMemory, InvalidPath }![]const u8 {
+    if (p_in.len == 0 or std.mem.findScalar(u8, p_in, 0) != null) return error.InvalidPath;
+    if (std.mem.startsWith(u8, p_in, "~/")) return error.InvalidPath;
+    const path_mod = Io.Dir.path;
+    const clean = if (path_mod.isAbsolute(p_in))
+        try path_mod.resolve(a, &.{p_in})
+    else if (base.len > 0)
+        try path_mod.resolve(a, &.{ base, p_in })
+    else
+        return error.InvalidPath;
+    var head: []const u8 = clean;
+    var tail: []const u8 = "";
+    while (true) {
+        if (Io.Dir.cwd().realPathFileAlloc(io, head, a)) |resolved| {
+            if (tail.len == 0) return resolved;
+            return util.join(a, &.{ resolved, tail });
+        } else |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        const parent = path_mod.dirname(head) orelse return clean;
+        if (std.mem.eql(u8, parent, head)) return clean;
+        const base_name = path_mod.basename(head);
+        tail = if (tail.len == 0) base_name else try util.join(a, &.{ base_name, tail });
+        head = parent;
+    }
+}
+
+fn encodeBase64(a: Allocator, bytes: []const u8) Allocator.Error![]u8 {
+    const enc = std.base64.standard.Encoder;
+    const buf = try a.alloc(u8, enc.calcSize(bytes.len));
+    _ = enc.encode(buf, bytes);
+    return buf;
+}
+
+fn decodeBase64Strict(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidBase64 }![]u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(raw) catch return error.InvalidBase64;
+    const buf = try a.alloc(u8, n);
+    errdefer a.free(buf);
+    dec.decode(buf, raw) catch return error.InvalidBase64;
+    return buf;
+}
+
+const DiskRead = union(enum) {
+    bytes: []u8,
+    missing,
+    not_regular,
+    too_large,
+    io_err: []const u8,
+};
+
+fn readDiskFile(a: Allocator, io: Io, file_path: []const u8, max_bytes: usize) Allocator.Error!DiskRead {
+    const st = Io.Dir.cwd().statFile(io, file_path, .{}) catch |e| switch (e) {
+        error.FileNotFound => return .missing,
+        error.IsDir => return .not_regular,
+        else => return .{ .io_err = @errorName(e) },
+    };
+    if (st.kind != .file) return .not_regular;
+    const limit = @min(@max(max_bytes, 1), max_snapshot_read);
+    if (st.size > limit) return .too_large;
+    const data = Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(limit)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .missing,
+        error.IsDir => return .not_regular,
+        error.StreamTooLong => return .too_large,
+        else => return .{ .io_err = @errorName(e) },
+    };
+    return .{ .bytes = data };
+}
+
+fn defaultWrite(io: Io, file_path: []const u8, data: []const u8) ApplyError!void {
+    util.writeFile(io, file_path, data) catch |e| return switch (e) {
+        error.AccessDenied => error.AccessDenied,
+        error.FileNotFound => error.FileNotFound,
+        error.IsDir => error.IsDir,
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
+        else => error.IoError,
+    };
+}
+
+fn defaultDelete(io: Io, file_path: []const u8) ApplyError!void {
+    Io.Dir.cwd().deleteFile(io, file_path) catch |e| return switch (e) {
+        error.AccessDenied => error.AccessDenied,
+        error.FileNotFound => error.FileNotFound,
+        error.IsDir => error.IsDir,
+        error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
+        else => error.IoError,
+    };
+}
+
+fn parseSeqSuffix(prefix: []const u8, s: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, s, prefix)) return null;
+    const rest = s[prefix.len..];
+    if (rest.len == 0) return null;
+    return std.fmt.parseInt(u64, rest, 10) catch null;
+}
+
+fn isLegacyUnstructuredSummary(msg: json.Value) bool {
+    if (!std.mem.eql(u8, json.str(msg, "role"), "user")) return false;
+    if (json.get(msg, "compaction") != null) return false;
+    for (json.arr(msg, "content")) |b| {
+        if (!std.mem.eql(u8, json.str(b, "type"), "text")) continue;
+        if (std.mem.startsWith(u8, json.str(b, "text"), "[Summary of earlier conversation")) return true;
+    }
+    return false;
+}
+
+fn messageOwnsChange(msg: json.Value, c: Change) bool {
+    if (c.msg_id.len > 0 and std.mem.eql(u8, json.str(msg, "id"), c.msg_id)) return true;
+    if (json.get(msg, "compaction")) |comp| {
+        if (json.isObject(comp)) {
+            if (c.msg_id.len > 0) {
+                for (json.arr(comp, "folded_msg_ids")) |v| {
+                    if (json.asStr(v)) |fid| {
+                        if (std.mem.eql(u8, fid, c.msg_id)) return true;
+                    }
+                }
+            }
+            if (c.id.len > 0) {
+                for (json.arr(comp, "change_ids")) |v| {
+                    if (json.asStr(v)) |cid| {
+                        if (std.mem.eql(u8, cid, c.id)) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Verifies that every `tool_use` in an assistant message is paired with a
+/// matching `tool_result` in the immediately following user message, and vice versa.
+pub fn verifyToolCallPairing(msgs: []const json.Value) bool {
+    var i: usize = 0;
+    while (i < msgs.len) : (i += 1) {
+        const m = msgs[i];
+        const role = json.str(m, "role");
+        const blocks = json.arr(m, "content");
+        if (std.mem.eql(u8, role, "assistant")) {
+            var tool_use_count: usize = 0;
+            for (blocks) |b| {
+                if (std.mem.eql(u8, json.str(b, "type"), "tool_use")) tool_use_count += 1;
+            }
+            if (tool_use_count > 0) {
+                if (i + 1 >= msgs.len) return false;
+                const next = msgs[i + 1];
+                if (!std.mem.eql(u8, json.str(next, "role"), "user")) return false;
+                const next_blocks = json.arr(next, "content");
+                for (blocks) |b| {
+                    if (!std.mem.eql(u8, json.str(b, "type"), "tool_use")) continue;
+                    const tid = json.str(b, "id");
+                    var matched = false;
+                    for (next_blocks) |nb| {
+                        if (std.mem.eql(u8, json.str(nb, "type"), "tool_result") and
+                            std.mem.eql(u8, json.str(nb, "tool_use_id"), tid))
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) return false;
+                }
+            }
+        } else if (std.mem.eql(u8, role, "user")) {
+            for (blocks) |b| {
+                if (!std.mem.eql(u8, json.str(b, "type"), "tool_result")) continue;
+                if (i == 0) return false;
+                const prev = msgs[i - 1];
+                if (!std.mem.eql(u8, json.str(prev, "role"), "assistant")) return false;
+                const tid = json.str(b, "tool_use_id");
+                var matched = false;
+                for (json.arr(prev, "content")) |pb| {
+                    if (std.mem.eql(u8, json.str(pb, "type"), "tool_use") and
+                        std.mem.eql(u8, json.str(pb, "id"), tid))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+        }
+    }
+    return true;
+}
 
 pub const Session = struct {
     gpa: Allocator,
@@ -40,6 +322,11 @@ pub const Session = struct {
     updated_ns: i64,
     messages: std.ArrayList(json.Value) = .empty,
     changes: std.ArrayList(Change) = .empty,
+    pending_rewind: ?PendingRewind = null,
+    read_only: bool = false,
+    read_only_reason: []const u8 = "",
+    next_msg_seq: u64 = 1,
+    next_change_seq: u64 = 1,
 
     pub fn init(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, model: []const u8, first_prompt: []const u8) !*Session {
         const self = try gpa.create(Session);
@@ -78,6 +365,42 @@ pub const Session = struct {
         return util.join(a, &.{ dir, try a.print("{s}.json", .{self.id}) });
     }
 
+    fn ensureMessageIds(self: *Session) void {
+        const a = self.arena.allocator();
+        for (self.messages.items) |*m| {
+            if (m.* != .object) continue;
+            const cur = json.str(m.*, "id");
+            if (cur.len > 0) {
+                if (parseSeqSuffix("m", cur)) |n| self.next_msg_seq = @max(self.next_msg_seq, n + 1);
+                continue;
+            }
+            const id = a.print("m{d}", .{self.next_msg_seq}) catch continue;
+            self.next_msg_seq += 1;
+            m.object.put(a, "id", .{ .string = id }) catch {};
+        }
+    }
+
+    fn hasLegacySummary(self: *const Session) ?usize {
+        for (self.messages.items, 0..) |m, idx| {
+            if (isLegacyUnstructuredSummary(m)) return idx;
+        }
+        return null;
+    }
+
+    fn backfillPendingChangeMsgIds(self: *Session) void {
+        if (self.hasLegacySummary() != null) return;
+        const a = self.arena.allocator();
+        for (self.changes.items) |*c| {
+            if (c.msg_id.len > 0 or c.unmapped) continue;
+            if (c.msg_index >= 1 and c.msg_index <= self.messages.items.len) {
+                const mid = json.str(self.messages.items[c.msg_index - 1], "id");
+                if (mid.len > 0) {
+                    c.msg_id = a.dupe(u8, mid) catch c.msg_id;
+                }
+            }
+        }
+    }
+
     /// Replaces the stored message list with a deep copy of `msgs`.
     pub fn syncMessages(self: *Session, msgs: []const json.Value) void {
         const a = self.arena.allocator();
@@ -87,30 +410,60 @@ pub const Session = struct {
             items.append(a, copy) catch break;
         }
         self.messages = items;
+        self.ensureMessageIds();
+        self.backfillPendingChangeMsgIds();
     }
 
     pub fn setMessages(self: *Session, msgs: []const json.Value) void {
         self.messages.clearRetainingCapacity();
         self.messages.appendSlice(self.arena.allocator(), msgs) catch {};
+        self.ensureMessageIds();
+        self.backfillPendingChangeMsgIds();
     }
 
     pub fn addChange(self: *Session, ch: tools.Change, msg_index: usize) void {
+        self.addChangeWithId(ch, msg_index, "", "");
+    }
+
+    pub fn addChangeWithId(self: *Session, ch: tools.Change, msg_index: usize, msg_id_in: []const u8, change_id_in: []const u8) void {
         const a = self.arena.allocator();
-        const before: ?[]const u8 = if (ch.before) |b| (a.dupe(u8, b) catch null) else null;
+        const before: ?[]const u8 = if (ch.before) |b| (a.dupe(u8, b) catch return) else null;
+        const p = a.dupe(u8, ch.path) catch return;
+        const after = a.dupe(u8, ch.after) catch return;
+        const cid: []const u8 = if (change_id_in.len > 0) blk: {
+            if (parseSeqSuffix("c", change_id_in)) |n| self.next_change_seq = @max(self.next_change_seq, n + 1);
+            break :blk a.dupe(u8, change_id_in) catch return;
+        } else blk: {
+            const gen = a.print("c{d}", .{self.next_change_seq}) catch return;
+            self.next_change_seq += 1;
+            break :blk gen;
+        };
+        var mid: []const u8 = "";
+        if (msg_id_in.len > 0) {
+            mid = a.dupe(u8, msg_id_in) catch return;
+        } else if (msg_index >= 1 and msg_index <= self.messages.items.len) {
+            const existing = json.str(self.messages.items[msg_index - 1], "id");
+            if (existing.len > 0) mid = a.dupe(u8, existing) catch "";
+        }
         self.changes.append(a, .{
-            .path = a.dupe(u8, ch.path) catch return,
+            .id = cid,
+            .msg_id = mid,
+            .path = p,
             .before = before,
-            .after = a.dupe(u8, ch.after) catch return,
+            .after = after,
             .msg_index = msg_index,
         }) catch {};
     }
 
     pub fn save(self: *Session) !void {
-        const a = self.arena.allocator();
+        if (self.read_only) return error.ReadOnlySession;
+        var tmp_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp_arena.deinit();
+        const a = tmp_arena.allocator();
         const now = util.nowNs(self.io);
         self.updated_ns = now;
         var root = json.object(a, .{
-            .version = 1,
+            .version = current_version,
             .id = self.id,
             .title = self.title,
             .cwd = self.cwd,
@@ -123,24 +476,41 @@ pub const Session = struct {
         root.object.put(a, "messages", msgs) catch return error.OutOfMemory;
         var chs = json.emptyArray(a);
         for (self.changes.items) |c| {
-            const enc = std.base64.standard.Encoder;
-            const b64_before: ?[]const u8 = if (c.before) |b| blk: {
-                const buf = a.alloc(u8, enc.calcSize(b.len)) catch break :blk null;
-                break :blk enc.encode(buf, b);
-            } else null;
-            const b64_after = blk: {
-                const buf = a.alloc(u8, enc.calcSize(c.after.len)) catch break :blk "";
-                break :blk enc.encode(buf, c.after);
-            };
-            json.push(&chs, json.object(a, .{
+            const b64_before: ?[]const u8 = if (c.before) |b| try encodeBase64(a, b) else null;
+            const b64_after = try encodeBase64(a, c.after);
+            const obj = json.object(a, .{
+                .id = c.id,
+                .msg_id = c.msg_id,
                 .path = c.path,
                 .has_before = c.before != null,
                 .before = b64_before,
                 .after = b64_after,
                 .msg_index = c.msg_index,
-            }) catch continue) catch continue;
+                .unmapped = c.unmapped,
+            }) catch return error.OutOfMemory;
+            json.push(&chs, obj) catch return error.OutOfMemory;
         }
         root.object.put(a, "changes", chs) catch return error.OutOfMemory;
+        if (self.pending_rewind) |pr| {
+            var ops_arr = json.emptyArray(a);
+            for (pr.ops) |op| {
+                const b64_expected = try encodeBase64(a, op.expected);
+                const b64_target: ?[]const u8 = if (op.target) |t| try encodeBase64(a, t) else null;
+                const op_obj = json.object(a, .{
+                    .path = op.path,
+                    .expected = b64_expected,
+                    .has_target = op.target != null,
+                    .target = b64_target,
+                    .applied = op.applied,
+                }) catch return error.OutOfMemory;
+                json.push(&ops_arr, op_obj) catch return error.OutOfMemory;
+            }
+            const pr_obj = json.object(a, .{
+                .target_len = pr.target_len,
+                .ops = ops_arr,
+            }) catch return error.OutOfMemory;
+            root.object.put(a, "pending_rewind", pr_obj) catch return error.OutOfMemory;
+        }
         const text = json.stringify(a, root) catch return error.OutOfMemory;
         const file = try self.path(a);
         const tmp = a.print("{s}.tmp", .{file}) catch return error.OutOfMemory;
@@ -151,7 +521,7 @@ pub const Session = struct {
         try f.writeStreamingAll(self.io, text);
         Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), file, self.io) catch |e| {
             // Windows rename fails when the destination exists; retry after removing.
-            if (@import("builtin").target.os.tag == .windows) {
+            if (builtin.target.os.tag == .windows) {
                 Io.Dir.cwd().deleteFile(self.io, file) catch {};
                 Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), file, self.io) catch return e;
             } else return e;
@@ -163,12 +533,33 @@ pub const Session = struct {
         defer tmp_arena.deinit();
         const ta = tmp_arena.allocator();
         const file = try util.join(ta, &.{ agent_dir, "sessions", try ta.print("{s}.json", .{id}) });
-        const raw = util.readFile(ta, io, file, 64 << 20) orelse return error.SessionNotFound;
+        const raw = util.readFile(ta, io, file, max_snapshot_read) orelse return error.SessionNotFound;
         const v = json.parse(ta, raw) catch return error.InvalidSession;
+        if (!json.isObject(v)) return error.InvalidSession;
+
         const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+
+        var read_only = false;
+        var read_only_reason: []const u8 = "";
+        if (json.get(v, "version")) |ver_v| {
+            switch (ver_v) {
+                .integer => |ver| {
+                    if (ver != current_version) {
+                        read_only = true;
+                        read_only_reason = try a.print("unsupported session version {d}; opened read-only", .{ver});
+                    }
+                },
+                else => {
+                    read_only = true;
+                    read_only_reason = "invalid session version field; opened read-only";
+                },
+            }
+        }
+
         self.* = .{
             .gpa = gpa,
             .arena = arena,
@@ -180,86 +571,775 @@ pub const Session = struct {
             .model = try a.dupe(u8, json.str(v, "model")),
             .created_ns = json.int(v, "created_ns"),
             .updated_ns = json.int(v, "updated_ns"),
+            .read_only = read_only,
+            .read_only_reason = read_only_reason,
         };
         for (json.arr(v, "messages")) |m| {
-            self.messages.append(a, try json.clone(a, m)) catch {};
+            try self.messages.append(a, try json.clone(a, m));
         }
+        // Stamp stable IDs on legacy messages that predate message IDs.
+        for (self.messages.items) |*m| {
+            if (m.* != .object) continue;
+            const cur = json.str(m.*, "id");
+            if (cur.len > 0) {
+                if (parseSeqSuffix("m", cur)) |n| self.next_msg_seq = @max(self.next_msg_seq, n + 1);
+            } else {
+                const gid = try a.print("m{d}", .{self.next_msg_seq});
+                self.next_msg_seq += 1;
+                try m.object.put(a, "id", .{ .string = gid });
+            }
+        }
+        const legacy_summary_idx = self.hasLegacySummary();
+
         for (json.arr(v, "changes")) |c| {
-            const dec = std.base64.standard.Decoder;
+            var decode_err = false;
             var before: ?[]const u8 = null;
             if (json.boolOr(c, "has_before", false)) {
-                const bs = json.str(c, "before");
-                const n = dec.calcSizeForSlice(bs) catch 0;
-                if (n > 0 or bs.len == 0) {
-                    const buf = try a.alloc(u8, n);
-                    dec.decode(buf, bs) catch {};
-                    before = buf;
+                if (json.get(c, "before")) |bv| {
+                    if (json.asStr(bv)) |bs| {
+                        before = decodeBase64Strict(a, bs) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.InvalidBase64 => blk: {
+                                decode_err = true;
+                                break :blk null;
+                            },
+                        };
+                    } else {
+                        decode_err = true;
+                    }
+                } else {
+                    decode_err = true;
                 }
             }
-            const as = json.str(c, "after");
             var after: []const u8 = "";
-            const an = dec.calcSizeForSlice(as) catch 0;
-            if (an > 0) {
-                const buf = try a.alloc(u8, an);
-                dec.decode(buf, as) catch {};
-                after = buf;
+            if (json.get(c, "after")) |av| {
+                if (json.asStr(av)) |as| {
+                    after = decodeBase64Strict(a, as) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidBase64 => blk: {
+                            decode_err = true;
+                            break :blk "";
+                        },
+                    };
+                } else {
+                    decode_err = true;
+                }
+            } else {
+                decode_err = true;
             }
-            const mi: usize = @intCast(@max(json.intOr(c, "msg_index", 0), 0));
-            self.changes.append(a, .{ .path = try a.dupe(u8, json.str(c, "path")), .before = before, .after = after, .msg_index = mi }) catch {};
+            const mi_raw = json.intOr(c, "msg_index", -1);
+            if (mi_raw < 0) decode_err = true;
+            const mi: usize = if (mi_raw >= 0) @intCast(mi_raw) else 0;
+            const ch_path = json.str(c, "path");
+
+            const cid_raw = json.str(c, "id");
+            const cid: []const u8 = if (cid_raw.len > 0) blk: {
+                if (parseSeqSuffix("c", cid_raw)) |n| self.next_change_seq = @max(self.next_change_seq, n + 1);
+                break :blk try a.dupe(u8, cid_raw);
+            } else blk: {
+                const gen = try a.print("c{d}", .{self.next_change_seq});
+                self.next_change_seq += 1;
+                break :blk gen;
+            };
+
+            const mid_raw = json.str(c, "msg_id");
+            var mid: []const u8 = if (mid_raw.len > 0) try a.dupe(u8, mid_raw) else "";
+            var unmapped = json.boolOr(c, "unmapped", false);
+
+            // Migrate legacy index-only changes onto stable message IDs when safe.
+            if (mid.len == 0 and !unmapped) {
+                if (legacy_summary_idx == null and mi >= 1 and mi <= self.messages.items.len) {
+                    const target_mid = json.str(self.messages.items[mi - 1], "id");
+                    if (target_mid.len > 0) {
+                        mid = try a.dupe(u8, target_mid);
+                    } else {
+                        unmapped = true;
+                    }
+                } else {
+                    unmapped = true;
+                }
+            }
+
+            try self.changes.append(a, .{
+                .id = cid,
+                .msg_id = mid,
+                .path = try a.dupe(u8, ch_path),
+                .before = before,
+                .after = after,
+                .msg_index = mi,
+                .unmapped = unmapped,
+                .decode_error = decode_err,
+            });
+        }
+        if (json.get(v, "pending_rewind")) |prv| {
+            if (prv != .null) {
+                if (parsePendingRewind(a, prv)) |pr| {
+                    self.pending_rewind = pr;
+                } else |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CorruptPendingRewind => {
+                        self.read_only = true;
+                        if (self.read_only_reason.len == 0) {
+                            self.read_only_reason = "corrupt pending_rewind recovery record; opened read-only";
+                        }
+                    },
+                }
+            }
         }
         self.arena = arena;
         return self;
     }
 
-    pub const RewindResult = struct {
-        restored: usize = 0,
-        deleted: usize = 0,
-        removed_messages: usize = 0,
+    fn parsePendingRewind(a: Allocator, prv: json.Value) error{ OutOfMemory, CorruptPendingRewind }!PendingRewind {
+        if (!json.isObject(prv)) return error.CorruptPendingRewind;
+        const tl_v = json.get(prv, "target_len") orelse return error.CorruptPendingRewind;
+        const target_len: usize = switch (tl_v) {
+            .integer => |n| if (n >= 0) @intCast(n) else return error.CorruptPendingRewind,
+            else => return error.CorruptPendingRewind,
+        };
+        const ops_v = json.get(prv, "ops") orelse return error.CorruptPendingRewind;
+        if (ops_v != .array) return error.CorruptPendingRewind;
+        var ops: std.ArrayList(PendingOp) = .empty;
+        for (ops_v.array.items) |ov| {
+            if (!json.isObject(ov)) return error.CorruptPendingRewind;
+            const pv = json.get(ov, "path") orelse return error.CorruptPendingRewind;
+            const op_path = json.asStr(pv) orelse return error.CorruptPendingRewind;
+            const ev = json.get(ov, "expected") orelse return error.CorruptPendingRewind;
+            const es = json.asStr(ev) orelse return error.CorruptPendingRewind;
+            const expected = decodeBase64Strict(a, es) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidBase64 => return error.CorruptPendingRewind,
+            };
+            const has_target_v = json.get(ov, "has_target") orelse return error.CorruptPendingRewind;
+            const has_target = switch (has_target_v) {
+                .bool => |b| b,
+                else => return error.CorruptPendingRewind,
+            };
+            var target: ?[]const u8 = null;
+            if (has_target) {
+                const tv = json.get(ov, "target") orelse return error.CorruptPendingRewind;
+                const ts = json.asStr(tv) orelse return error.CorruptPendingRewind;
+                target = decodeBase64Strict(a, ts) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidBase64 => return error.CorruptPendingRewind,
+                };
+            }
+            const applied_v = json.get(ov, "applied") orelse return error.CorruptPendingRewind;
+            const applied = switch (applied_v) {
+                .bool => |b| b,
+                else => return error.CorruptPendingRewind,
+            };
+            try ops.append(a, .{
+                .path = try a.dupe(u8, op_path),
+                .expected = expected,
+                .target = target,
+                .applied = applied,
+            });
+        }
+        return .{ .target_len = target_len, .ops = try ops.toOwnedSlice(a) };
+    }
+
+    const PlanEntry = struct {
+        raw_path: []const u8,
+        resolved_path: []const u8,
+        expected: []const u8,
+        target: ?[]const u8,
+        decode_error: bool = false,
+        outside_workspace: bool = false,
+        chain_mismatch: bool = false,
     };
 
-    /// Truncates messages to `keep_len` and reverts file changes made after
-    /// that point (in reverse order). Caller syncs Agent messages afterwards.
-    pub fn rewind(self: *Session, keep_len: usize) RewindResult {
-        var res: RewindResult = .{};
+    const Plan = struct {
+        target_len: usize,
+        resuming: bool,
+        resolved_cwd: []const u8,
+        ops: []PendingOp,
+        conflicts: []const Conflict,
+    };
+
+    /// Computes and validates the per-path rewind plan without mutating files or history.
+    /// Returned slices are allocated from `out_a`.
+    pub fn planRewind(self: *const Session, out_a: Allocator, keep_len: usize) Allocator.Error!RewindResult {
+        const plan = try self.buildPlan(out_a, keep_len);
+        return .{
+            .ok = plan.conflicts.len == 0,
+            .pending = self.pending_rewind != null,
+            .target_len = plan.target_len,
+            .conflicts = plan.conflicts,
+        };
+    }
+
+    fn buildPlan(self: *const Session, out_a: Allocator, keep_len: usize) Allocator.Error!Plan {
         const target = @min(keep_len, self.messages.items.len);
-        res.removed_messages = self.messages.items.len - target;
-        self.messages.shrinkRetainingCapacity(target);
-        var kept: std.ArrayList(Change) = .empty;
-        const a = self.arena.allocator();
+        var conflicts: std.ArrayList(Conflict) = .empty;
+
+        if (self.read_only) {
+            const reason = if (self.read_only_reason.len > 0) self.read_only_reason else "session is read-only; cannot rewind";
+            try conflicts.append(out_a, .{
+                .path = "",
+                .kind = .read_only_session,
+                .reason = try out_a.dupe(u8, reason),
+            });
+            return .{
+                .target_len = target,
+                .resuming = self.pending_rewind != null,
+                .resolved_cwd = "",
+                .ops = &.{},
+                .conflicts = try conflicts.toOwnedSlice(out_a),
+            };
+        }
+
+        const resolved_cwd: []const u8 = if (self.cwd.len > 0)
+            canonicalPathNoEnv(out_a, self.io, self.cwd, ".") catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPath => "",
+            }
+        else
+            "";
+
+        // Resume an interrupted/partially-failed rewind if one is recorded.
+        if (self.pending_rewind) |pr| {
+            if (pr.target_len != target) {
+                try conflicts.append(out_a, .{
+                    .path = "",
+                    .kind = .pending_rewind,
+                    .reason = try out_a.print(
+                        "an incomplete rewind to index {d} is pending; retry rewind to index {d} to finish recovery",
+                        .{ pr.target_len, pr.target_len },
+                    ),
+                });
+                return .{
+                    .target_len = target,
+                    .resuming = true,
+                    .resolved_cwd = resolved_cwd,
+                    .ops = &.{},
+                    .conflicts = try conflicts.toOwnedSlice(out_a),
+                };
+            }
+            for (pr.ops) |op| {
+                if (op.applied) continue;
+                const resolved = canonicalPathNoEnv(out_a, self.io, resolved_cwd, op.path) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidPath => {
+                        try conflicts.append(out_a, .{
+                            .path = try out_a.dupe(u8, op.path),
+                            .kind = .outside_workspace,
+                            .reason = "path is invalid or outside session workspace",
+                        });
+                        continue;
+                    },
+                };
+                if (!isStrictlyWithinWorkspace(resolved, resolved_cwd)) {
+                    try conflicts.append(out_a, .{
+                        .path = try out_a.dupe(u8, op.path),
+                        .kind = .outside_workspace,
+                        .reason = "path resolves outside session workspace",
+                    });
+                    continue;
+                }
+                const max_read = @max(op.expected.len, if (op.target) |t| t.len else 0) + 1;
+                switch (try readDiskFile(out_a, self.io, resolved, max_read)) {
+                    .bytes => |disk| {
+                        const matches_expected = std.mem.eql(u8, disk, op.expected);
+                        const matches_target = if (op.target) |t| std.mem.eql(u8, disk, t) else false;
+                        if (!matches_expected and !matches_target) {
+                            try conflicts.append(out_a, .{
+                                .path = try out_a.dupe(u8, op.path),
+                                .kind = .content_mismatch,
+                                .reason = "file on disk was modified externally during rewind recovery",
+                            });
+                        }
+                    },
+                    .missing => {
+                        if (op.target != null) {
+                            try conflicts.append(out_a, .{
+                                .path = try out_a.dupe(u8, op.path),
+                                .kind = .missing_file,
+                                .reason = "file is missing on disk; expected recorded content",
+                            });
+                        }
+                    },
+                    .not_regular => {
+                        try conflicts.append(out_a, .{
+                            .path = try out_a.dupe(u8, op.path),
+                            .kind = .unreadable_file,
+                            .reason = "path is not a regular file",
+                        });
+                    },
+                    .too_large => {
+                        try conflicts.append(out_a, .{
+                            .path = try out_a.dupe(u8, op.path),
+                            .kind = .content_mismatch,
+                            .reason = "file on disk differs from recorded snapshot",
+                        });
+                    },
+                    .io_err => |ename| {
+                        try conflicts.append(out_a, .{
+                            .path = try out_a.dupe(u8, op.path),
+                            .kind = .unreadable_file,
+                            .reason = try out_a.print("cannot read file: {s}", .{ename}),
+                        });
+                    },
+                }
+            }
+            return .{
+                .target_len = target,
+                .resuming = true,
+                .resolved_cwd = resolved_cwd,
+                .ops = pr.ops,
+                .conflicts = try conflicts.toOwnedSlice(out_a),
+            };
+        }
+
+        const ChangeDisposition = enum { keep, revert, unmapped };
+        const classifyChange = struct {
+            fn call(sess: *const Session, c: Change, target_len: usize, legacy_sum: ?usize) ChangeDisposition {
+                if (c.unmapped) {
+                    if (legacy_sum) |s_idx| {
+                        if (target_len > s_idx and c.msg_index > sess.messages.items.len) return .keep;
+                    }
+                    return .unmapped;
+                }
+                if (c.msg_id.len > 0 or c.id.len > 0) {
+                    for (sess.messages.items[0..target_len]) |m| {
+                        if (messageOwnsChange(m, c)) return .keep;
+                    }
+                    for (sess.messages.items[target_len..]) |m| {
+                        if (messageOwnsChange(m, c)) return .revert;
+                    }
+                    if (c.msg_id.len > 0) return .unmapped;
+                }
+                if (legacy_sum != null) return .unmapped;
+                return if (c.msg_index <= target_len) .keep else .revert;
+            }
+        }.call;
+
+        const legacy_sum = self.hasLegacySummary();
+
+        // Fresh rewind: walk changes after `target` in reverse chronological order
+        // and deduce expected current bytes and target bytes per canonical path.
+        var entries: std.ArrayList(PlanEntry) = .empty;
         var i = self.changes.items.len;
         while (i > 0) {
             i -= 1;
             const c = self.changes.items[i];
-            if (c.msg_index <= target) {
-                kept.append(a, c) catch {};
-                continue;
+            switch (classifyChange(self, c, target, legacy_sum)) {
+                .keep => continue,
+                .unmapped => {
+                    try conflicts.append(out_a, .{
+                        .path = try out_a.dupe(u8, c.path),
+                        .kind = .unmapped_history,
+                        .reason = "cannot rewind across unmapped compaction or legacy history boundary; recorded file change cannot be matched to a surviving message ID",
+                    });
+                    continue;
+                },
+                .revert => {},
             }
-            if (c.before) |b| {
-                util.writeFile(self.io, c.path, b) catch {};
-                res.restored += 1;
+
+            var outside = false;
+            const resolved = canonicalPathNoEnv(out_a, self.io, resolved_cwd, c.path) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPath => blk: {
+                    outside = true;
+                    break :blk try out_a.dupe(u8, c.path);
+                },
+            };
+            if (!outside and !isStrictlyWithinWorkspace(resolved, resolved_cwd)) {
+                outside = true;
+            }
+
+            var existing_idx: ?usize = null;
+            for (entries.items, 0..) |e_item, idx| {
+                if (std.mem.eql(u8, e_item.resolved_path, resolved)) {
+                    existing_idx = idx;
+                    break;
+                }
+            }
+
+            if (existing_idx) |idx| {
+                var entry = &entries.items[idx];
+                if (c.decode_error) entry.decode_error = true;
+                if (outside) entry.outside_workspace = true;
+                if (!entry.decode_error and !entry.chain_mismatch) {
+                    if (entry.target) |prev_before| {
+                        if (std.mem.eql(u8, prev_before, c.after)) {
+                            entry.target = c.before;
+                        } else {
+                            entry.chain_mismatch = true;
+                        }
+                    } else {
+                        entry.chain_mismatch = true;
+                    }
+                }
             } else {
-                Io.Dir.cwd().deleteFile(self.io, c.path) catch {};
-                res.deleted += 1;
+                try entries.append(out_a, .{
+                    .raw_path = try out_a.dupe(u8, c.path),
+                    .resolved_path = resolved,
+                    .expected = c.after,
+                    .target = c.before,
+                    .decode_error = c.decode_error,
+                    .outside_workspace = outside,
+                });
             }
         }
-        std.mem.reverse(Change, kept.items);
+
+        var ops: std.ArrayList(PendingOp) = .empty;
+        for (entries.items) |entry| {
+            if (entry.decode_error) {
+                try conflicts.append(out_a, .{
+                    .path = entry.raw_path,
+                    .kind = .corrupt_snapshot,
+                    .reason = "saved file snapshot could not be decoded",
+                });
+                continue;
+            }
+            if (entry.outside_workspace) {
+                try conflicts.append(out_a, .{
+                    .path = entry.raw_path,
+                    .kind = .outside_workspace,
+                    .reason = "path resolves outside session workspace",
+                });
+                continue;
+            }
+            if (entry.chain_mismatch) {
+                try conflicts.append(out_a, .{
+                    .path = entry.raw_path,
+                    .kind = .content_mismatch,
+                    .reason = "recorded edit chain diverged; intermediate external edit detected",
+                });
+                continue;
+            }
+            switch (try readDiskFile(out_a, self.io, entry.resolved_path, entry.expected.len + 1)) {
+                .bytes => |disk| {
+                    if (!std.mem.eql(u8, disk, entry.expected)) {
+                        try conflicts.append(out_a, .{
+                            .path = entry.raw_path,
+                            .kind = .content_mismatch,
+                            .reason = "file on disk differs from recorded snapshot",
+                        });
+                        continue;
+                    }
+                },
+                .missing => {
+                    try conflicts.append(out_a, .{
+                        .path = entry.raw_path,
+                        .kind = .missing_file,
+                        .reason = "file is missing on disk; expected recorded content",
+                    });
+                    continue;
+                },
+                .not_regular => {
+                    try conflicts.append(out_a, .{
+                        .path = entry.raw_path,
+                        .kind = .unreadable_file,
+                        .reason = "path is not a regular file",
+                    });
+                    continue;
+                },
+                .too_large => {
+                    try conflicts.append(out_a, .{
+                        .path = entry.raw_path,
+                        .kind = .content_mismatch,
+                        .reason = "file on disk differs from recorded snapshot",
+                    });
+                    continue;
+                },
+                .io_err => |ename| {
+                    try conflicts.append(out_a, .{
+                        .path = entry.raw_path,
+                        .kind = .unreadable_file,
+                        .reason = try out_a.print("cannot read file: {s}", .{ename}),
+                    });
+                    continue;
+                },
+            }
+            try ops.append(out_a, .{
+                .path = entry.resolved_path,
+                .expected = entry.expected,
+                .target = entry.target,
+                .applied = false,
+            });
+        }
+
+        return .{
+            .target_len = target,
+            .resuming = false,
+            .resolved_cwd = resolved_cwd,
+            .ops = try ops.toOwnedSlice(out_a),
+            .conflicts = try conflicts.toOwnedSlice(out_a),
+        };
+    }
+
+    /// Preflights, journals, applies file restores/deletes, and commits message
+    /// truncation only after all file operations succeed. Returned slices live in `out_a`.
+    pub fn rewind(self: *Session, out_a: Allocator, keep_len: usize) RewindResult {
+        return self.rewindWithHooks(out_a, keep_len, .{});
+    }
+
+    fn rewindWithHooks(self: *Session, out_a: Allocator, keep_len: usize, hooks: RewindHooks) RewindResult {
+        const plan = self.buildPlan(out_a, keep_len) catch {
+            var fail = out_a.alloc(Failure, 1) catch return .{ .ok = false, .pending = self.pending_rewind != null };
+            fail[0] = .{ .path = "", .reason = "out of memory" };
+            return .{ .ok = false, .pending = self.pending_rewind != null, .failures = fail };
+        };
+
+        var res: RewindResult = .{
+            .ok = false,
+            .pending = self.pending_rewind != null,
+            .target_len = plan.target_len,
+            .conflicts = plan.conflicts,
+        };
+        if (plan.conflicts.len > 0) return res;
+
+        var conflicts: std.ArrayList(Conflict) = .empty;
+        var failures: std.ArrayList(Failure) = .empty;
+
+        // Persist the recovery journal before mutating any workspace file.
+        if (plan.ops.len > 0 and !plan.resuming) {
+            const sa = self.arena.allocator();
+            const owned_ops = sa.alloc(PendingOp, plan.ops.len) catch {
+                failures.append(out_a, .{ .path = "", .reason = "out of memory" }) catch {};
+                res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                return res;
+            };
+            for (plan.ops, 0..) |op, idx| {
+                owned_ops[idx] = .{
+                    .path = sa.dupe(u8, op.path) catch {
+                        failures.append(out_a, .{ .path = op.path, .reason = "out of memory" }) catch {};
+                        res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                        return res;
+                    },
+                    .expected = sa.dupe(u8, op.expected) catch {
+                        failures.append(out_a, .{ .path = op.path, .reason = "out of memory" }) catch {};
+                        res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                        return res;
+                    },
+                    .target = if (op.target) |t| (sa.dupe(u8, t) catch {
+                        failures.append(out_a, .{ .path = op.path, .reason = "out of memory" }) catch {};
+                        res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                        return res;
+                    }) else null,
+                    .applied = false,
+                };
+            }
+            self.pending_rewind = .{ .target_len = plan.target_len, .ops = owned_ops };
+            self.save() catch |e| {
+                self.pending_rewind = null;
+                const sp = self.path(out_a) catch "";
+                failures.append(out_a, .{ .path = sp, .reason = @errorName(e) }) catch {};
+                res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                return res;
+            };
+            res.pending = true;
+        }
+
+        // Execute unapplied ops, re-checking each file immediately before modifying it.
+        if (self.pending_rewind) |*pr| {
+            for (pr.ops) |*op| {
+                if (op.applied) continue;
+
+                const resolved = canonicalPathNoEnv(out_a, self.io, plan.resolved_cwd, op.path) catch {
+                    conflicts.append(out_a, .{
+                        .path = out_a.dupe(u8, op.path) catch op.path,
+                        .kind = .outside_workspace,
+                        .reason = "path resolves outside session workspace",
+                    }) catch {};
+                    break;
+                };
+                if (!isStrictlyWithinWorkspace(resolved, plan.resolved_cwd)) {
+                    conflicts.append(out_a, .{
+                        .path = out_a.dupe(u8, op.path) catch op.path,
+                        .kind = .outside_workspace,
+                        .reason = "path resolves outside session workspace",
+                    }) catch {};
+                    break;
+                }
+
+                const max_read = @max(op.expected.len, if (op.target) |t| t.len else 0) + 1;
+                const disk_state = readDiskFile(out_a, self.io, resolved, max_read) catch {
+                    failures.append(out_a, .{ .path = out_a.dupe(u8, op.path) catch op.path, .reason = "out of memory" }) catch {};
+                    break;
+                };
+
+                var already_at_target = false;
+                switch (disk_state) {
+                    .bytes => |disk| {
+                        if (std.mem.eql(u8, disk, op.expected)) {
+                            // Matches expected pre-rewind state.
+                        } else if (plan.resuming and op.target != null and std.mem.eql(u8, disk, op.target.?)) {
+                            already_at_target = true;
+                        } else {
+                            conflicts.append(out_a, .{
+                                .path = out_a.dupe(u8, op.path) catch op.path,
+                                .kind = .content_mismatch,
+                                .reason = "file changed on disk before rewind could apply",
+                            }) catch {};
+                            break;
+                        }
+                    },
+                    .missing => {
+                        if (plan.resuming and op.target == null) {
+                            already_at_target = true;
+                        } else {
+                            conflicts.append(out_a, .{
+                                .path = out_a.dupe(u8, op.path) catch op.path,
+                                .kind = .missing_file,
+                                .reason = "file disappeared before rewind could apply",
+                            }) catch {};
+                            break;
+                        }
+                    },
+                    .not_regular => {
+                        conflicts.append(out_a, .{
+                            .path = out_a.dupe(u8, op.path) catch op.path,
+                            .kind = .unreadable_file,
+                            .reason = "path is not a regular file",
+                        }) catch {};
+                        break;
+                    },
+                    .too_large => {
+                        conflicts.append(out_a, .{
+                            .path = out_a.dupe(u8, op.path) catch op.path,
+                            .kind = .content_mismatch,
+                            .reason = "file changed on disk before rewind could apply",
+                        }) catch {};
+                        break;
+                    },
+                    .io_err => |ename| {
+                        failures.append(out_a, .{
+                            .path = out_a.dupe(u8, op.path) catch op.path,
+                            .reason = ename,
+                        }) catch {};
+                        break;
+                    },
+                }
+
+                if (already_at_target) {
+                    op.applied = true;
+                    self.save() catch {};
+                    continue;
+                }
+
+                if (op.target) |target_bytes| {
+                    const write_res = if (hooks.write_fn) |wf|
+                        wf(hooks.ctx, self.io, resolved, target_bytes)
+                    else
+                        defaultWrite(self.io, resolved, target_bytes);
+                    write_res catch |e| {
+                        failures.append(out_a, .{
+                            .path = out_a.dupe(u8, op.path) catch op.path,
+                            .reason = @errorName(e),
+                        }) catch {};
+                        self.save() catch {};
+                        break;
+                    };
+                    op.applied = true;
+                    res.restored += 1;
+                    self.save() catch {};
+                } else {
+                    const del_res = if (hooks.delete_fn) |df|
+                        df(hooks.ctx, self.io, resolved)
+                    else
+                        defaultDelete(self.io, resolved);
+                    del_res catch |e| {
+                        failures.append(out_a, .{
+                            .path = out_a.dupe(u8, op.path) catch op.path,
+                            .reason = @errorName(e),
+                        }) catch {};
+                        self.save() catch {};
+                        break;
+                    };
+                    op.applied = true;
+                    res.deleted += 1;
+                    self.save() catch {};
+                }
+            }
+        }
+
+        if (conflicts.items.len > 0 or failures.items.len > 0) {
+            res.conflicts = conflicts.toOwnedSlice(out_a) catch &.{};
+            res.failures = failures.toOwnedSlice(out_a) catch &.{};
+            res.pending = self.pending_rewind != null;
+            return res;
+        }
+
+        // All file ops succeeded; commit history truncation and save atomically.
+        const sa = self.arena.allocator();
+        const legacy_sum_commit = self.hasLegacySummary();
+        var kept: std.ArrayList(Change) = .empty;
+        for (self.changes.items) |c| {
+            var keep = false;
+            if (c.unmapped) {
+                if (legacy_sum_commit) |s_idx| {
+                    if (plan.target_len > s_idx and c.msg_index > self.messages.items.len) keep = true;
+                }
+            } else if (c.msg_id.len > 0 or c.id.len > 0) {
+                for (self.messages.items[0..plan.target_len]) |m| {
+                    if (messageOwnsChange(m, c)) {
+                        keep = true;
+                        break;
+                    }
+                }
+                if (!keep and c.msg_id.len == 0 and legacy_sum_commit == null and c.msg_index <= plan.target_len) {
+                    keep = true;
+                }
+            } else if (c.msg_index <= plan.target_len) {
+                keep = true;
+            }
+            if (keep) {
+                kept.append(sa, c) catch {
+                    failures.append(out_a, .{ .path = "", .reason = "out of memory" }) catch {};
+                    res.failures = failures.toOwnedSlice(out_a) catch &.{};
+                    res.pending = self.pending_rewind != null;
+                    return res;
+                };
+            }
+        }
+        const old_msg_len = self.messages.items.len;
+        const old_changes = self.changes;
+        const old_pending = self.pending_rewind;
+
+        self.messages.items.len = plan.target_len;
         self.changes = kept;
-        self.save() catch {};
+        self.pending_rewind = null;
+
+        self.save() catch |e| {
+            // Roll back in-memory state if committing the session file fails.
+            self.messages.items.len = old_msg_len;
+            self.changes = old_changes;
+            self.pending_rewind = old_pending;
+            const sp = self.path(out_a) catch "";
+            failures.append(out_a, .{ .path = sp, .reason = @errorName(e) }) catch {};
+            res.failures = failures.toOwnedSlice(out_a) catch &.{};
+            res.pending = self.pending_rewind != null;
+            return res;
+        };
+
+        res.removed_messages = old_msg_len - plan.target_len;
+        res.ok = true;
+        res.pending = false;
         return res;
     }
 
     /// Creates a new session (new id) with copies of this session's messages and changes.
     pub fn fork(self: *Session) !*Session {
         const child = try Session.init(self.gpa, self.io, self.agent_dir, self.cwd, self.model, self.title);
+        errdefer child.deinit();
         const ca = child.arena.allocator();
         child.title = try ca.print("{s} (fork)", .{self.title});
-        for (self.messages.items) |m| child.messages.append(ca, try json.clone(ca, m)) catch {};
-        for (self.changes.items) |c| child.changes.append(ca, .{
+        for (self.messages.items) |m| try child.messages.append(ca, try json.clone(ca, m));
+        for (self.changes.items) |c| try child.changes.append(ca, .{
+            .id = try ca.dupe(u8, c.id),
+            .msg_id = try ca.dupe(u8, c.msg_id),
             .path = try ca.dupe(u8, c.path),
             .before = if (c.before) |b| try ca.dupe(u8, b) else null,
             .after = try ca.dupe(u8, c.after),
             .msg_index = c.msg_index,
-        }) catch {};
+            .unmapped = c.unmapped,
+            .decode_error = c.decode_error,
+        });
+        child.next_msg_seq = self.next_msg_seq;
+        child.next_change_seq = self.next_change_seq;
         try child.save();
         return child;
     }
@@ -272,6 +1352,85 @@ pub const Session = struct {
     }
 };
 
+/// Formats a `RewindResult` for terminal/text surfaces (TUI, diagnostics).
+pub fn formatRewindMessage(a: Allocator, res: RewindResult) Allocator.Error![]u8 {
+    if (res.ok) {
+        return a.print("Rewound: removed {d} messages, restored {d} files, deleted {d} files.", .{
+            res.removed_messages,
+            res.restored,
+            res.deleted,
+        });
+    }
+    var out: std.ArrayList(u8) = .empty;
+    if (res.conflicts.len > 0) {
+        try out.print(a, "Rewind blocked by {d} conflict(s); history and files unchanged:\n", .{res.conflicts.len});
+        for (res.conflicts) |c| {
+            if (c.path.len > 0) {
+                try out.print(a, "  - {s} [{s}]: {s}\n", .{ c.path, @tagName(c.kind), c.reason });
+            } else {
+                try out.print(a, "  - [{s}]: {s}\n", .{ @tagName(c.kind), c.reason });
+            }
+        }
+    }
+    if (res.failures.len > 0) {
+        try out.print(a, "Rewind failed ({d} restored, {d} deleted before error; history preserved):\n", .{
+            res.restored,
+            res.deleted,
+        });
+        for (res.failures) |f| {
+            if (f.path.len > 0) {
+                try out.print(a, "  - {s}: {s}\n", .{ f.path, f.reason });
+            } else {
+                try out.print(a, "  - {s}\n", .{f.reason});
+            }
+        }
+    }
+    if (res.pending) {
+        try out.print(a, "Recovery checkpoint saved for index {d}; resolve the issue and rerun rewind to finish.\n", .{res.target_len});
+    }
+    return a.dupe(u8, std.mem.trimEnd(u8, out.items, "\n"));
+}
+
+/// Serializes a `RewindResult` into the JSON shape shared by HTTP and Web UI.
+pub fn rewindResultJson(a: Allocator, res: RewindResult, message_count: usize) Allocator.Error!json.Value {
+    var conflicts = json.emptyArray(a);
+    for (res.conflicts) |c| {
+        try json.push(&conflicts, try json.object(a, .{
+            .path = c.path,
+            .kind = @tagName(c.kind),
+            .reason = c.reason,
+        }));
+    }
+    var failures = json.emptyArray(a);
+    for (res.failures) |f| {
+        try json.push(&failures, try json.object(a, .{
+            .path = f.path,
+            .reason = f.reason,
+        }));
+    }
+    var obj = try json.object(a, .{
+        .ok = res.ok,
+        .pending = res.pending,
+        .target_index = res.target_len,
+        .removed = res.removed_messages,
+        .restored = res.restored,
+        .deleted = res.deleted,
+        .messages = message_count,
+        .conflicts = conflicts,
+        .failures = failures,
+    });
+    if (!res.ok) {
+        const err_msg: []const u8 = if (res.conflicts.len > 0)
+            "rewind blocked by file conflicts"
+        else if (res.pending)
+            "rewind partially failed; retry to finish recovery"
+        else
+            "rewind failed";
+        try obj.object.put(a, "error", .{ .string = err_msg });
+    }
+    return obj;
+}
+
 /// Lists sessions under `<agent_dir>/sessions`, newest first.
 pub fn list(a: Allocator, io: Io, agent_dir: []const u8) []Info {
     var out: std.ArrayList(Info) = .empty;
@@ -283,7 +1442,7 @@ pub fn list(a: Allocator, io: Io, agent_dir: []const u8) []Info {
         if (e.kind != .file) continue;
         if (!std.mem.endsWith(u8, e.name, ".json")) continue;
         const full = util.join(a, &.{ dir_path, e.name }) catch continue;
-        const raw = util.readFile(a, io, full, 64 << 20) orelse continue;
+        const raw = util.readFile(a, io, full, max_snapshot_read) orelse continue;
         const v = json.parse(a, raw) catch continue;
         out.append(a, .{
             .id = json.str(v, "id"),
@@ -310,6 +1469,14 @@ pub fn latestForCwd(a: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8
     return null;
 }
 
+fn addTestTurn(a: Allocator, s: *Session, user_text: []const u8, assistant_text: []const u8) !void {
+    var msgs: std.ArrayList(json.Value) = .empty;
+    for (s.messages.items) |m| try msgs.append(a, m);
+    try msgs.append(a, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = user_text }} }));
+    try msgs.append(a, try json.object(a, .{ .role = "assistant", .content = .{.{ .type = "text", .text = assistant_text }} }));
+    s.syncMessages(msgs.items);
+}
+
 test "session save, load, fork and rewind restore files" {
     const gpa = std.testing.allocator;
     var threaded: Io.Threaded = .init(gpa, .{});
@@ -324,10 +1491,7 @@ test "session save, load, fork and rewind restore files" {
     const agent_dir = try util.join(a, &.{ cwd, "agent" });
     const s = try Session.init(gpa, io, agent_dir, cwd, "deepseek-flash", "fix the bug");
     defer s.deinit();
-    var msgs = json.emptyArray(a);
-    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "fix it" }} }));
-    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .content = .{.{ .type = "text", .text = "done" }} }));
-    s.syncMessages(msgs.array.items);
+    try addTestTurn(a, s, "fix it", "done");
     const fpath = try util.join(a, &.{ cwd, "notes.txt" });
     try util.writeFile(io, fpath, "old");
     s.addChange(.{ .path = fpath, .before = "old", .after = "new" }, 1);
@@ -337,12 +1501,308 @@ test "session save, load, fork and rewind restore files" {
     defer loaded.deinit();
     try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
     try std.testing.expectEqual(@as(usize, 1), loaded.changes.items.len);
-    const fork = try loaded.fork();
-    defer fork.deinit();
-    try std.testing.expect(!std.mem.eql(u8, fork.id, loaded.id));
-    const res = loaded.rewind(0);
+    const forked = try loaded.fork();
+    defer forked.deinit();
+    try std.testing.expect(!std.mem.eql(u8, forked.id, loaded.id));
+    const res = loaded.rewind(a, 0);
+    try std.testing.expect(res.ok);
     try std.testing.expectEqual(@as(usize, 2), res.removed_messages);
     try std.testing.expectEqual(@as(usize, 1), res.restored);
     const restored = try tmp.dir.readFileAlloc(io, "notes.txt", a, .limited(1024));
     try std.testing.expectEqualStrings("old", restored);
+
+    // Fork kept its own independent history and now detects conflict against already-reverted file.
+    const fork_reloaded = try Session.load(gpa, io, agent_dir, forked.id);
+    defer fork_reloaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fork_reloaded.messages.items.len);
+    const fork_res = fork_reloaded.rewind(a, 0);
+    try std.testing.expect(!fork_res.ok);
+    try std.testing.expectEqual(@as(usize, 1), fork_res.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.content_mismatch, fork_res.conflicts[0].kind);
+    try std.testing.expectEqual(@as(usize, 2), fork_reloaded.messages.items.len);
+}
+
+test "rewind preflight detects manual edit, missing file, outside path, and corrupt snapshot" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ws = try util.join(a, &.{ root, "ws" });
+    try Io.Dir.cwd().createDirPath(io, ws);
+    const agent_dir = try util.join(a, &.{ root, "agent" });
+
+    // 1. Manual edit blocks rewind and leaves file + history intact.
+    const s1 = try Session.init(gpa, io, agent_dir, ws, "mock", "manual edit");
+    defer s1.deinit();
+    try addTestTurn(a, s1, "edit", "ok");
+    const f1 = try util.join(a, &.{ ws, "a.txt" });
+    s1.addChange(.{ .path = f1, .before = "v0", .after = "v1" }, 1);
+    try util.writeFile(io, f1, "v1-user-edit");
+    try s1.save();
+    const r1 = s1.rewind(a, 0);
+    try std.testing.expect(!r1.ok);
+    try std.testing.expectEqual(@as(usize, 1), r1.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.content_mismatch, r1.conflicts[0].kind);
+    try std.testing.expectEqual(@as(usize, 2), s1.messages.items.len);
+    try std.testing.expectEqualStrings("v1-user-edit", util.readFile(a, io, f1, 1024).?);
+
+    // 2. Missing file blocks rewind.
+    const s2 = try Session.init(gpa, io, agent_dir, ws, "mock", "missing file");
+    defer s2.deinit();
+    try addTestTurn(a, s2, "create", "ok");
+    const f2 = try util.join(a, &.{ ws, "gone.txt" });
+    s2.addChange(.{ .path = f2, .before = null, .after = "created" }, 1);
+    const r2 = s2.rewind(a, 0);
+    try std.testing.expect(!r2.ok);
+    try std.testing.expectEqual(@as(usize, 1), r2.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.missing_file, r2.conflicts[0].kind);
+    try std.testing.expectEqual(@as(usize, 2), s2.messages.items.len);
+
+    // 3. Path escaping workspace blocks rewind.
+    const s3 = try Session.init(gpa, io, agent_dir, ws, "mock", "escape");
+    defer s3.deinit();
+    try addTestTurn(a, s3, "escape", "ok");
+    const outside = try util.join(a, &.{ root, "escape.txt" });
+    try util.writeFile(io, outside, "secret");
+    s3.addChange(.{ .path = outside, .before = "old", .after = "secret" }, 1);
+    const r3 = s3.rewind(a, 0);
+    try std.testing.expect(!r3.ok);
+    try std.testing.expectEqual(@as(usize, 1), r3.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.outside_workspace, r3.conflicts[0].kind);
+    try std.testing.expectEqualStrings("secret", util.readFile(a, io, outside, 1024).?);
+
+    // 4. Corrupt base64 snapshot on disk loads safely and blocks rewind.
+    const s4_dir = try util.join(a, &.{ agent_dir, "sessions" });
+    try Io.Dir.cwd().createDirPath(io, s4_dir);
+    const corrupt_path = try util.join(a, &.{ s4_dir, "corrupt_snap.json" });
+    const f4 = try util.join(a, &.{ ws, "c.txt" });
+    try util.writeFile(io, f4, "abc");
+    const corrupt_json = try a.print(
+        "{{\"version\":1,\"id\":\"corrupt_snap\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"changes\":[{{\"path\":{f},\"has_before\":true,\"before\":\"!!!not-base64!!!\",\"after\":\"YWJj\",\"msg_index\":1}}]}}",
+        .{ std.json.fmt(ws, .{}), std.json.fmt(f4, .{}) },
+    );
+    try util.writeFile(io, corrupt_path, corrupt_json);
+    const loaded4 = try Session.load(gpa, io, agent_dir, "corrupt_snap");
+    defer loaded4.deinit();
+    const r4 = loaded4.rewind(a, 0);
+    try std.testing.expect(!r4.ok);
+    try std.testing.expectEqual(@as(usize, 1), r4.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.corrupt_snapshot, r4.conflicts[0].kind);
+    try std.testing.expectEqualStrings("abc", util.readFile(a, io, f4, 1024).?);
+}
+
+test "rewind handles consecutive edits, created file deletion, and binary bytes" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+
+    const s = try Session.init(gpa, io, agent_dir, cwd, "mock", "multi");
+    defer s.deinit();
+    try addTestTurn(a, s, "turn 1", "ok");
+
+    // Newly created file edited twice should delete cleanly on rewind(0).
+    const created = try util.join(a, &.{ cwd, "new.txt" });
+    s.addChange(.{ .path = created, .before = null, .after = "step1" }, 1);
+    s.addChange(.{ .path = created, .before = "step1", .after = "step2" }, 1);
+    try util.writeFile(io, created, "step2");
+
+    // Existing binary file edited twice should restore exact original binary bytes.
+    const bin_path = try util.join(a, &.{ cwd, "data.bin" });
+    const bin0 = [_]u8{ 0x00, 0xFF, 0x10, 0x80, 0xFE, 0x00, 'A' };
+    const bin1 = [_]u8{ 0x01, 0x02, 0x00, 0xFD };
+    const bin2 = [_]u8{ 0x99, 0x00, 0xAA, 0xBB, 0xCC };
+    s.addChange(.{ .path = bin_path, .before = &bin0, .after = &bin1 }, 1);
+    s.addChange(.{ .path = bin_path, .before = &bin1, .after = &bin2 }, 1);
+    try util.writeFile(io, bin_path, &bin2);
+
+    try s.save();
+    const loaded = try Session.load(gpa, io, agent_dir, s.id);
+    defer loaded.deinit();
+
+    const res = loaded.rewind(a, 0);
+    try std.testing.expect(res.ok);
+    try std.testing.expectEqual(@as(usize, 1), res.deleted);
+    try std.testing.expectEqual(@as(usize, 1), res.restored);
+    try std.testing.expectEqual(@as(usize, 2), res.removed_messages);
+    try std.testing.expect(!util.exists(io, created));
+    try std.testing.expectEqualSlices(u8, &bin0, util.readFile(a, io, bin_path, 1024).?);
+}
+
+test "rewind partial failure preserves history and resumes after restart" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+
+    const s = try Session.init(gpa, io, agent_dir, cwd, "mock", "partial");
+    const sid = try a.dupe(u8, s.id);
+    try addTestTurn(a, s, "edit two files", "done");
+
+    const f1 = try util.join(a, &.{ cwd, "first.txt" });
+    const f2 = try util.join(a, &.{ cwd, "second.txt" });
+    try util.writeFile(io, f1, "new1");
+    try util.writeFile(io, f2, "new2");
+    s.addChange(.{ .path = f1, .before = "old1", .after = "new1" }, 1);
+    s.addChange(.{ .path = f2, .before = "old2", .after = "new2" }, 1);
+    try s.save();
+
+    const FailOnSecond = struct {
+        writes: usize = 0,
+        fn write(ctx: ?*anyopaque, io_arg: Io, p: []const u8, data: []const u8) ApplyError!void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.writes += 1;
+            if (st.writes == 2) return error.AccessDenied;
+            return defaultWrite(io_arg, p, data);
+        }
+    };
+    var fail_ctx: FailOnSecond = .{};
+    const r1 = s.rewindWithHooks(a, 0, .{ .ctx = &fail_ctx, .write_fn = FailOnSecond.write });
+    try std.testing.expect(!r1.ok);
+    try std.testing.expect(r1.pending);
+    try std.testing.expectEqual(@as(usize, 1), r1.restored); // only succeeded file counted
+    try std.testing.expectEqual(@as(usize, 0), r1.removed_messages); // history not committed
+    try std.testing.expectEqual(@as(usize, 1), r1.failures.len);
+    try std.testing.expectEqualStrings("AccessDenied", r1.failures[0].reason);
+    try std.testing.expectEqual(@as(usize, 2), s.messages.items.len);
+    // Reverse order applies second.txt first, then fails on first.txt.
+    try std.testing.expectEqualStrings("old2", util.readFile(a, io, f2, 1024).?);
+    try std.testing.expectEqualStrings("new1", util.readFile(a, io, f1, 1024).?);
+
+    // Simulate process restart by freeing Session and reloading from disk.
+    s.deinit();
+    const restarted = try Session.load(gpa, io, agent_dir, sid);
+    defer restarted.deinit();
+    try std.testing.expect(restarted.pending_rewind != null);
+    try std.testing.expectEqual(@as(usize, 2), restarted.messages.items.len);
+
+    // Asking for a different target index while recovery is pending must be rejected.
+    const wrong_idx = restarted.rewind(a, 1);
+    try std.testing.expect(!wrong_idx.ok);
+    try std.testing.expectEqual(ConflictKind.pending_rewind, wrong_idx.conflicts[0].kind);
+
+    // Resuming rewind to the pending target completes remaining file and commits history.
+    const r2 = restarted.rewind(a, 0);
+    try std.testing.expect(r2.ok);
+    try std.testing.expect(!r2.pending);
+    try std.testing.expectEqual(@as(usize, 1), r2.restored);
+    try std.testing.expectEqual(@as(usize, 2), r2.removed_messages);
+    try std.testing.expect(restarted.pending_rewind == null);
+    try std.testing.expectEqualStrings("old1", util.readFile(a, io, f1, 1024).?);
+    try std.testing.expectEqualStrings("old2", util.readFile(a, io, f2, 1024).?);
+}
+
+test "legacy v1 session loads normally and unsupported future version opens read-only" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const sdir = try util.join(a, &.{ agent_dir, "sessions" });
+    try Io.Dir.cwd().createDirPath(io, sdir);
+
+    // Legacy v1 sample (no pending_rewind field).
+    const fpath = try util.join(a, &.{ cwd, "legacy.txt" });
+    try util.writeFile(io, fpath, "new");
+    const legacy_file = try util.join(a, &.{ sdir, "legacy_v1.json" });
+    const legacy_raw = try a.print(
+        "{{\"version\":1,\"id\":\"legacy_v1\",\"title\":\"legacy\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"changes\":[{{\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":1}}]}}",
+        .{ std.json.fmt(cwd, .{}), std.json.fmt(fpath, .{}) },
+    );
+    try util.writeFile(io, legacy_file, legacy_raw);
+    const legacy = try Session.load(gpa, io, agent_dir, "legacy_v1");
+    defer legacy.deinit();
+    try std.testing.expect(!legacy.read_only);
+    const lr = legacy.rewind(a, 0);
+    try std.testing.expect(lr.ok);
+    try std.testing.expectEqualStrings("old", util.readFile(a, io, fpath, 1024).?);
+
+    // Future version opens read-only and refuses to overwrite original file.
+    const future_file = try util.join(a, &.{ sdir, "future_v9.json" });
+    const future_raw = try a.print(
+        "{{\"version\":9,\"id\":\"future_v9\",\"title\":\"future\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"keep me\"}}]}}],\"changes\":[]}}",
+        .{std.json.fmt(cwd, .{})},
+    );
+    try util.writeFile(io, future_file, future_raw);
+    const future = try Session.load(gpa, io, agent_dir, "future_v9");
+    defer future.deinit();
+    try std.testing.expect(future.read_only);
+    try std.testing.expectEqual(@as(usize, 1), future.messages.items.len);
+    try std.testing.expectError(error.ReadOnlySession, future.save());
+    const fr = future.rewind(a, 0);
+    try std.testing.expect(!fr.ok);
+    try std.testing.expectEqual(ConflictKind.read_only_session, fr.conflicts[0].kind);
+    try std.testing.expectEqualStrings(future_raw, util.readFile(a, io, future_file, 4096).?);
+}
+
+test "unmapped legacy compaction boundary blocks rewind across boundary" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const sdir = try util.join(a, &.{ agent_dir, "sessions" });
+    try Io.Dir.cwd().createDirPath(io, sdir);
+
+    const f_old = try util.join(a, &.{ cwd, "before_compact.txt" });
+    try util.writeFile(io, f_old, "new_old");
+
+    // Legacy compacted session: messages[0] is a plain summary without compaction metadata,
+    // and change has msg_index=5 (> messages.len=1) with no msg_id.
+    const sf = try util.join(a, &.{ sdir, "legacy_compacted.json" });
+    const raw = try a.print(
+        "{{\"version\":1,\"id\":\"legacy_compacted\",\"title\":\"old\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"[Summary of earlier conversation — older messages were compacted to save context]\\nDid work.\"}}]}},{{\"id\":\"m10\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"next\"}}]}}],\"changes\":[{{\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3X29sZA==\",\"msg_index\":5}}]}}",
+        .{ std.json.fmt(cwd, .{}), std.json.fmt(f_old, .{}) },
+    );
+    try util.writeFile(io, sf, raw);
+
+    const loaded = try Session.load(gpa, io, agent_dir, "legacy_compacted");
+    defer loaded.deinit();
+    try std.testing.expect(loaded.changes.items[0].unmapped);
+
+    // Rewinding to index 0 crosses the unmapped summary boundary -> blocked!
+    const blocked = loaded.rewind(a, 0);
+    try std.testing.expect(!blocked.ok);
+    try std.testing.expectEqual(@as(usize, 1), blocked.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.unmapped_history, blocked.conflicts[0].kind);
+    try std.testing.expectEqualStrings("new_old", util.readFile(a, io, f_old, 1024).?);
+    try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
+
+    // Rewinding to index 1 does NOT cross the legacy summary at index 0 -> succeeds and keeps f_old!
+    const safe_partial = loaded.rewind(a, 1);
+    try std.testing.expect(safe_partial.ok);
+    try std.testing.expectEqual(@as(usize, 1), safe_partial.removed_messages);
+    try std.testing.expectEqualStrings("new_old", util.readFile(a, io, f_old, 1024).?);
 }

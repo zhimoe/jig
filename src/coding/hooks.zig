@@ -10,6 +10,7 @@ const Io = std.Io;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const platform = @import("../support/platform.zig");
+const policy = @import("policy.zig");
 
 pub const Hook = struct {
     event: []const u8,
@@ -27,6 +28,8 @@ pub const Hooks = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     list: std.ArrayList(Hook) = .empty,
+    project_trust_status: policy.TrustStatus = .no_project_hooks,
+    project_hooks_loaded: bool = false,
 
     pub fn init(gpa: Allocator) Hooks {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -36,14 +39,49 @@ pub const Hooks = struct {
     }
 
     pub fn load(self: *Hooks, io: Io, agent_dir: []const u8, cwd: []const u8, allow_project: bool) void {
+        var empty_env = std.process.Environ.Map.init(self.gpa);
+        defer empty_env.deinit();
+        self.loadWithTrust(io, &empty_env, agent_dir, cwd, allow_project);
+    }
+
+    /// Loads user hooks from `<agent_dir>/hooks.json` and trust-checked project
+    /// hooks from `<cwd>/.jig/hooks.json`. When `.jig/hooks.json` changes after
+    /// trust was recorded, it is skipped until re-confirmed (`allow_project`).
+    pub fn loadWithTrust(
+        self: *Hooks,
+        io: Io,
+        env: *const std.process.Environ.Map,
+        agent_dir: []const u8,
+        cwd: []const u8,
+        allow_project: bool,
+    ) void {
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const ta = tmp.allocator();
-        const p1 = util.join(ta, &.{ agent_dir, "hooks.json" }) catch return;
-        self.loadFile(io, p1);
-        if (allow_project) {
-            const p2 = util.join(ta, &.{ cwd, ".jig", "hooks.json" }) catch return;
-            self.loadFile(io, p2);
+        if (agent_dir.len > 0) {
+            if (util.join(ta, &.{ agent_dir, "hooks.json" })) |p1| {
+                self.loadFile(io, p1);
+            } else |_| {}
+        }
+        if (cwd.len == 0) return;
+        const check = policy.checkWorkspaceTrust(ta, io, env, agent_dir, cwd) catch return;
+        self.project_trust_status = check.status;
+        if (check.current_hooks_sha256.len == 0) return;
+        const p2 = util.join(ta, &.{ check.canonical_cwd, ".jig", "hooks.json" }) catch return;
+        switch (check.status) {
+            .trusted => {
+                self.loadFile(io, p2);
+                self.project_hooks_loaded = true;
+            },
+            .untrusted, .hooks_changed => {
+                if (allow_project) {
+                    policy.recordWorkspaceTrust(self.gpa, io, env, agent_dir, check.canonical_cwd) catch {};
+                    self.loadFile(io, p2);
+                    self.project_hooks_loaded = true;
+                    self.project_trust_status = .trusted;
+                }
+            },
+            .no_project_hooks => {},
         }
     }
 
@@ -213,4 +251,64 @@ test "before_tool hook can block with JSON decision" {
     try std.testing.expectEqualStrings("blocked by test", d.reason);
     const d2 = h.run(a, io, &env, cwd, "before_tool", "read", payload);
     try std.testing.expect(!d2.blocked);
+}
+
+test "project hooks require re-confirmation after modification" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ws = try util.join(a, &.{ root, "ws" });
+    const ad = try util.join(a, &.{ root, "agent" });
+    const proj_hooks = try util.join(a, &.{ ws, ".jig", "hooks.json" });
+    try util.writeFile(io, proj_hooks,
+        \\{"hooks":{"before_tool":[{"matcher":"bash","command":"printf '{\"decision\":\"deny\",\"reason\":\"v1\"}'"}]}}
+    );
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    // 1. Untrusted without allow_project -> project hooks are NOT loaded.
+    var h1 = Hooks.init(gpa);
+    defer h1.deinit();
+    h1.loadWithTrust(io, &env, ad, ws, false);
+    try std.testing.expect(!h1.project_hooks_loaded);
+    try std.testing.expectEqual(policy.TrustStatus.untrusted, h1.project_trust_status);
+
+    // 2. Confirm with allow_project -> trust recorded & hooks loaded.
+    var h2 = Hooks.init(gpa);
+    defer h2.deinit();
+    h2.loadWithTrust(io, &env, ad, ws, true);
+    try std.testing.expect(h2.project_hooks_loaded);
+    try std.testing.expectEqual(@as(usize, 1), h2.list.items.len);
+
+    // 3. Subsequent load without flag loads trusted unchanged hooks.
+    var h3 = Hooks.init(gpa);
+    defer h3.deinit();
+    h3.loadWithTrust(io, &env, ad, ws, false);
+    try std.testing.expect(h3.project_hooks_loaded);
+    try std.testing.expectEqual(@as(usize, 1), h3.list.items.len);
+
+    // 4. Modify .jig/hooks.json -> without re-confirmation, hooks are NOT loaded and status is hooks_changed.
+    try util.writeFile(io, proj_hooks,
+        \\{"hooks":{"before_tool":[{"matcher":"bash","command":"printf '{\"decision\":\"deny\",\"reason\":\"v2\"}'"}]}}
+    );
+    var h4 = Hooks.init(gpa);
+    defer h4.deinit();
+    h4.loadWithTrust(io, &env, ad, ws, false);
+    try std.testing.expect(!h4.project_hooks_loaded);
+    try std.testing.expectEqual(policy.TrustStatus.hooks_changed, h4.project_trust_status);
+    try std.testing.expectEqual(@as(usize, 0), h4.list.items.len);
+
+    // 5. Re-confirm -> updated hash recorded and v2 hook loads.
+    var h5 = Hooks.init(gpa);
+    defer h5.deinit();
+    h5.loadWithTrust(io, &env, ad, ws, true);
+    try std.testing.expect(h5.project_hooks_loaded);
+    try std.testing.expectEqual(@as(usize, 1), h5.list.items.len);
 }

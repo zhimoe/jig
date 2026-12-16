@@ -54,6 +54,7 @@ pub const sgr = struct {
     pub const banner_bg = "48;5;236m";
     pub const surface = "48;5;235m";
     pub const surface_sel = "48;5;237m";
+    pub const selection = "22;27;38;5;255;48;5;60m";
 
     pub const code = "38;5;117m";
     pub const code_pill = "38;5;117;48;5;236m";

@@ -19,6 +19,18 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
             const t = json.str(b, "type");
             if (eql(u8, t, "text")) {
                 try json.push(&content, try json.object(a, .{ .type = "text", .text = json.str(b, "text") }));
+            } else if (eql(u8, t, "image")) {
+                const mime = json.strOr(b, "media_type", "image/png");
+                const data = json.str(b, "data");
+                if (req.model.vision and data.len > 0) {
+                    try json.push(&content, try json.object(a, .{
+                        .type = "image",
+                        .source = .{ .type = "base64", .media_type = mime, .data = data },
+                    }));
+                } else {
+                    const note = try a.print("[image omitted: model {s} does not support image input ({s})]", .{ req.model.id, mime });
+                    try json.push(&content, try json.object(a, .{ .type = "text", .text = note }));
+                }
             } else if (eql(u8, t, "tool_use")) {
                 try json.push(&content, try json.object(a, .{ .type = "tool_use", .id = json.str(b, "id"), .name = json.str(b, "name"), .input = json.get(b, "input") orelse json.emptyObject() }));
             } else if (eql(u8, t, "tool_result")) {
@@ -88,6 +100,8 @@ const State = struct {
     res: provider.Response = .{},
     blocks: std.ArrayList(Block) = .empty,
     stop_reason: []const u8 = "",
+    message_stopped: bool = false,
+    emitted_delta: bool = false,
     failed: bool = false,
 
     fn deinit(self: *State) void {
@@ -152,12 +166,18 @@ const State = struct {
                     const s = json.str(b, "text");
                     try self.blocks.append(self.gpa, .{ .kind = "text", .text = .empty });
                     try self.blocks.items[self.blocks.items.len - 1].text.appendSlice(self.gpa, s);
-                    self.cb.text(s);
+                    if (s.len > 0) {
+                        self.emitted_delta = true;
+                        self.cb.text(s);
+                    }
                 } else if (eql(u8, t, "thinking")) {
                     const s = json.str(b, "thinking");
                     try self.blocks.append(self.gpa, .{ .kind = "thinking", .text = .empty });
                     try self.blocks.items[self.blocks.items.len - 1].text.appendSlice(self.gpa, s);
-                    self.cb.thinking(s);
+                    if (s.len > 0) {
+                        self.emitted_delta = true;
+                        self.cb.thinking(s);
+                    }
                 } else if (eql(u8, t, "tool_use")) {
                     var bb: Block = .{ .kind = "tool_use", .id = try self.a.dupe(u8, json.str(b, "id")), .name = try self.a.dupe(u8, json.str(b, "name")) };
                     try bb.args.appendSlice(self.gpa, try json.stringify(self.a, json.get(b, "input") orelse json.emptyObject()));
@@ -176,12 +196,14 @@ const State = struct {
                 const s = json.str(cb, "text");
                 if (s.len > 0) {
                     try b.text.appendSlice(self.gpa, s);
+                    self.emitted_delta = true;
                     self.cb.text(s);
                 }
             } else if (eql(u8, t, "thinking")) {
                 const s = json.str(cb, "thinking");
                 if (s.len > 0) {
                     try b.text.appendSlice(self.gpa, s);
+                    self.emitted_delta = true;
                     self.cb.thinking(s);
                 }
             } else if (eql(u8, t, "tool_use")) {
@@ -198,11 +220,17 @@ const State = struct {
             if (eql(u8, dt, "text_delta")) {
                 const s = json.str(d, "text");
                 try b.text.appendSlice(self.gpa, s);
-                self.cb.text(s);
+                if (s.len > 0) {
+                    self.emitted_delta = true;
+                    self.cb.text(s);
+                }
             } else if (eql(u8, dt, "thinking_delta")) {
                 const s = json.str(d, "thinking");
                 try b.text.appendSlice(self.gpa, s);
-                self.cb.thinking(s);
+                if (s.len > 0) {
+                    self.emitted_delta = true;
+                    self.cb.thinking(s);
+                }
             } else if (eql(u8, dt, "input_json_delta")) {
                 try b.args.appendSlice(self.gpa, json.str(d, "partial_json"));
             }
@@ -214,12 +242,30 @@ const State = struct {
             if (json.get(v, "usage")) |u| if (u == .object) self.usage(u);
             return;
         }
+        if (eql(u8, typ, "message_stop")) {
+            self.message_stopped = true;
+            return;
+        }
     }
 
-    fn finish(self: *State) void {
+    fn finish(self: *State, is_plain: bool) void {
         self.res.content = json.emptyArray(self.a);
+        self.res.emitted_delta = self.emitted_delta;
         if (self.failed) {
-            self.res.retryable = true;
+            self.res.termination = .stream_error;
+            self.res.retryable = !self.emitted_delta;
+            if (self.emitted_delta) {
+                self.res.err = self.a.print("stream interrupted after partial output (stream_error): {s}", .{self.res.err}) catch self.res.err;
+            }
+            return;
+        }
+        if (!is_plain and !self.message_stopped and self.stop_reason.len == 0) {
+            self.res.termination = .stream_error;
+            self.res.retryable = !self.emitted_delta;
+            self.res.err = if (self.emitted_delta)
+                "stream interrupted after partial output (stream_error): upstream closed stream before message_stop"
+            else
+                "upstream closed stream before message_stop";
             return;
         }
         for (self.blocks.items) |b| {
@@ -251,14 +297,42 @@ pub fn complete(http: *http_mod.Http, a: Allocator, req: provider.Request, cb: p
     };
     var st: State = .{ .gpa = std.heap.c_allocator, .a = a, .model = req.model, .cb = cb };
     defer st.deinit();
-    const stream = http.postSseCancel(a, url, &headers, body, .init(&st, State.onEvent), req.cancel);
+    const stream = http.postSseWithTimeouts(a, url, &headers, body, .init(&st, State.onEvent), req.cancel, req.timeouts);
     if (!stream.ok()) {
-        st.res.err = http_mod.Stream.errorMessage(a, stream) catch "request failed";
+        const base_err = http_mod.Stream.errorMessage(a, stream) catch "request failed";
         st.res.status = stream.status;
-        st.res.retryable = stream.retryable();
+        st.res.termination = stream.termination;
+        st.res.emitted_delta = st.emitted_delta;
+        if (st.emitted_delta and !stream.cancelled and stream.termination != .cancelled) {
+            st.res.retryable = false;
+            st.res.err = a.print("stream interrupted after partial output ({s}): {s}", .{ @tagName(stream.termination), base_err }) catch base_err;
+        } else {
+            st.res.retryable = stream.retryable();
+            st.res.err = base_err;
+        }
         st.res.content = json.emptyArray(a);
         return st.res;
     }
-    st.finish();
+    st.finish(stream.plain);
     return st.res;
+}
+
+test "anthropic serializes base64 image block when vision enabled and degrades when disabled" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs = json.emptyArray(a);
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{
+        .{ .type = "text", .text = "inspect" },
+        .{ .type = "image", .media_type = "image/png", .data = "iVBORw0KGgo=" },
+    } }));
+    const m_vis: config.Model = .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .base_url = "https://api.anthropic.com", .wire = .anthropic, .api_key = "k", .vision = true };
+    const b1 = try buildBody(a, .{ .model = m_vis, .system = "s", .messages = msgs.array.items });
+    try std.testing.expect(std.mem.find(u8, b1, "\"type\":\"image\"") != null);
+    try std.testing.expect(std.mem.find(u8, b1, "\"media_type\":\"image/png\"") != null);
+
+    const m_novis: config.Model = .{ .provider = "anthropic", .id = "text-only", .base_url = "https://api.anthropic.com", .wire = .anthropic, .api_key = "k", .vision = false };
+    const b2 = try buildBody(a, .{ .model = m_novis, .system = "s", .messages = msgs.array.items });
+    try std.testing.expect(std.mem.find(u8, b2, "\"type\":\"image\"") == null);
+    try std.testing.expect(std.mem.find(u8, b2, "image omitted") != null);
 }

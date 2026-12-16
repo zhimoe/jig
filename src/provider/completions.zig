@@ -25,11 +25,26 @@ fn effectiveEffort(effort: []const u8, provider_name: []const u8) []const u8 {
     return effort;
 }
 
+fn isUserTurnMessage(msg: json.Value) bool {
+    if (!eql(u8, json.str(msg, "role"), "user")) return false;
+    for (json.arr(msg, "content")) |b| {
+        if (eql(u8, json.str(b, "type"), "tool_result")) return false;
+    }
+    return true;
+}
+
 fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var msgs = json.emptyArray(a);
     try json.push(&msgs, try json.object(a, .{ .role = "system", .content = req.system }));
     const replay_reasoning = std.mem.find(u8, req.model.base_url, "deepseek") != null;
-    for (req.messages) |msg| {
+    // Only replay `reasoning_content` inside the active user turn (after the
+    // last non-tool-result user message) so multi-step tool loops keep their
+    // reasoning chain without re-uploading stale thinking from prior turns.
+    var active_turn_start: usize = 0;
+    for (req.messages, 0..) |m, idx| {
+        if (isUserTurnMessage(m)) active_turn_start = idx;
+    }
+    for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");
         if (eql(u8, role, "assistant")) {
@@ -60,14 +75,16 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                 try o.object.put(a, "content", .{ .string = text.items })
             else
                 try o.object.put(a, "content", .null);
-            if (replay_reasoning)
+            if (replay_reasoning and msg_idx >= active_turn_start)
                 try o.object.put(a, "reasoning_content", .{ .string = thinking.items });
             if (json.items(calls).len > 0)
                 try o.object.put(a, "tool_calls", calls);
             try json.push(&msgs, o);
         } else {
-            // User turn: tool results become role=tool messages, then any text.
+            // User turn: tool results become role=tool messages, then text + optional images.
             var text: std.ArrayList(u8) = .empty;
+            var parts = json.emptyArray(a);
+            var has_vision_image = false;
             for (blocks) |b| {
                 const t = json.str(b, "type");
                 if (eql(u8, t, "tool_result")) {
@@ -81,10 +98,32 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                 } else if (eql(u8, t, "text")) {
                     if (text.items.len > 0) try text.appendSlice(a, "\n\n");
                     try text.appendSlice(a, json.str(b, "text"));
+                } else if (eql(u8, t, "image")) {
+                    const mime = json.strOr(b, "media_type", "image/png");
+                    const data = json.str(b, "data");
+                    if (req.model.vision and data.len > 0) {
+                        has_vision_image = true;
+                        const data_url = try a.print("data:{s};base64,{s}", .{ mime, data });
+                        try json.push(&parts, try json.object(a, .{
+                            .type = "image_url",
+                            .image_url = .{ .url = data_url },
+                        }));
+                    } else {
+                        if (text.items.len > 0) try text.appendSlice(a, "\n\n");
+                        try text.print(a, "[image omitted: model {s} does not support image input ({s})]", .{ req.model.id, mime });
+                    }
                 }
             }
-            if (text.items.len > 0)
+            if (has_vision_image) {
+                var multi = json.emptyArray(a);
+                if (text.items.len > 0) {
+                    try json.push(&multi, try json.object(a, .{ .type = "text", .text = text.items }));
+                }
+                for (json.items(parts)) |p| try json.push(&multi, p);
+                try json.push(&msgs, try json.object(a, .{ .role = "user", .content = multi }));
+            } else if (text.items.len > 0) {
                 try json.push(&msgs, try json.object(a, .{ .role = "user", .content = text.items }));
+            }
         }
     }
     return msgs;
@@ -152,6 +191,7 @@ const State = struct {
     finish_reason: []const u8 = "",
     done: bool = false,
     failed: bool = false,
+    emitted_delta: bool = false,
     raw_fallback: bool = false,
 
     fn deinit(self: *State) void {
@@ -207,12 +247,14 @@ const State = struct {
                     if (s.len == 0) continue;
                     try self.reasoning.appendSlice(self.gpa, s);
                     self.rfield = field;
+                    self.emitted_delta = true;
                     self.cb.thinking(s);
                     break;
                 }
                 const s = json.str(d, "content");
                 if (s.len > 0) {
                     try self.text.appendSlice(self.gpa, s);
+                    self.emitted_delta = true;
                     self.cb.text(s);
                 }
                 for (json.arr(d, "tool_calls")) |tc| {
@@ -263,10 +305,25 @@ const State = struct {
         };
     }
 
-    fn finish(self: *State) void {
+    fn finish(self: *State, is_plain: bool) void {
+        self.res.emitted_delta = self.emitted_delta;
         if (self.failed) {
             self.res.content = json.emptyArray(self.a);
-            self.res.retryable = true;
+            self.res.termination = .stream_error;
+            self.res.retryable = !self.emitted_delta;
+            if (self.emitted_delta) {
+                self.res.err = self.a.print("stream interrupted after partial output (stream_error): {s}", .{self.res.err}) catch self.res.err;
+            }
+            return;
+        }
+        if (!is_plain and !self.done and self.finish_reason.len == 0) {
+            self.res.content = json.emptyArray(self.a);
+            self.res.termination = .stream_error;
+            self.res.retryable = !self.emitted_delta;
+            self.res.err = if (self.emitted_delta)
+                "stream interrupted after partial output (stream_error): upstream closed stream before completion"
+            else
+                "upstream closed stream before completion";
             return;
         }
         self.res.content = json.emptyArray(self.a);
@@ -323,15 +380,23 @@ pub fn complete(http: *http_mod.Http, a: Allocator, req: provider.Request, cb: p
     };
     var st: State = .{ .gpa = std.heap.c_allocator, .a = a, .model = req.model, .cb = cb };
     defer st.deinit();
-    const stream = http.postSseCancel(a, url, &headers, body, .init(&st, State.onEvent), req.cancel);
+    const stream = http.postSseWithTimeouts(a, url, &headers, body, .init(&st, State.onEvent), req.cancel, req.timeouts);
     if (!stream.ok()) {
-        st.res.err = http_mod.Stream.errorMessage(a, stream) catch "request failed";
+        const base_err = http_mod.Stream.errorMessage(a, stream) catch "request failed";
         st.res.status = stream.status;
-        st.res.retryable = stream.retryable();
+        st.res.termination = stream.termination;
+        st.res.emitted_delta = st.emitted_delta;
+        if (st.emitted_delta and !stream.cancelled and stream.termination != .cancelled) {
+            st.res.retryable = false;
+            st.res.err = a.print("stream interrupted after partial output ({s}): {s}", .{ @tagName(stream.termination), base_err }) catch base_err;
+        } else {
+            st.res.retryable = stream.retryable();
+            st.res.err = base_err;
+        }
         st.res.content = json.emptyArray(a);
         return st.res;
     }
-    st.finish();
+    st.finish(stream.plain);
     return st.res;
 }
 
@@ -370,4 +435,23 @@ test "build request carries thinking, tools, tool results" {
     try std.testing.expectEqual(@as(usize, 4), json.arr(v, "messages").len);
     try std.testing.expectEqualStrings("tool", json.str(json.arr(v, "messages")[3], "role"));
     try std.testing.expect(std.mem.find(u8, body, "reasoning_content") != null);
+}
+
+test "completions serializes image_url when vision enabled and degrades when disabled" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs = json.emptyArray(a);
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{
+        .{ .type = "text", .text = "describe this" },
+        .{ .type = "image", .media_type = "image/png", .data = "iVBORw0KGgo=" },
+    } }));
+    const m_vis: @import("config.zig").Model = .{ .provider = "openai", .id = "gpt-5", .base_url = "https://api.openai.com/v1", .api_key = "k", .vision = true };
+    const b1 = try buildBody(a, .{ .model = m_vis, .system = "s", .messages = msgs.array.items });
+    try std.testing.expect(std.mem.find(u8, b1, "data:image/png;base64,iVBORw0KGgo=") != null);
+
+    const m_novis: @import("config.zig").Model = .{ .provider = "deepseek", .id = "deepseek-flash", .base_url = "https://api.deepseek.com/v1", .api_key = "k", .vision = false };
+    const b2 = try buildBody(a, .{ .model = m_novis, .system = "s", .messages = msgs.array.items });
+    try std.testing.expect(std.mem.find(u8, b2, "image_url") == null);
+    try std.testing.expect(std.mem.find(u8, b2, "image omitted") != null);
 }

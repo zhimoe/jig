@@ -293,6 +293,83 @@ pub fn pushWrappedPlain(a: Allocator, out: *std.ArrayList([]const u8), text: []c
     }
 }
 
+/// Extracts selected terminal cells as plain text (`paint = false`), or
+/// highlights them (`paint = true`) while preserving surrounding SGR styling.
+/// `first` and `past` are 0-based inclusive/exclusive display columns.
+pub fn selectScreenCells(
+    a: Allocator,
+    line: []const u8,
+    first: usize,
+    past: usize,
+    paint: bool,
+    color: bool,
+    selection_sgr: []const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+
+    var sel_seq_buf: [64]u8 = undefined;
+    const sel_seq: []const u8 = if (color and selection_sgr.len > 0)
+        (std.mem.print(&sel_seq_buf, "\x1b[{s}", .{selection_sgr}) catch "\x1b[7m")
+    else
+        "\x1b[7m";
+
+    var styles: std.ArrayList(u8) = .empty;
+    defer styles.deinit(a);
+
+    var i: usize = 0;
+    var col: usize = 0;
+    var selected = false;
+
+    while (i < line.len) {
+        if (line[i] == 0x1b) {
+            const cl = csiLen(line, i);
+            const end = if (cl > 0) i + cl else i + 1;
+            if (paint and cl > 0) {
+                const seq = line[i..end];
+                try out.appendSlice(a, seq);
+                if (seq[seq.len - 1] == 'm') {
+                    if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
+                        styles.clearRetainingCapacity();
+                    } else if (styles.items.len + seq.len <= 256) {
+                        try styles.appendSlice(a, seq);
+                    }
+                    if (selected) try out.appendSlice(a, sel_seq);
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const end = @min(i + len, line.len);
+        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(line[i..end]) catch 0xfffd) else line[i];
+        const cw = cellWidth(cp);
+        if (cw > 0) {
+            const inside = col < past and col + cw > first;
+            if (paint and selected != inside) {
+                if (inside) {
+                    try out.appendSlice(a, sel_seq);
+                } else {
+                    try out.appendSlice(a, esc_reset);
+                    try out.appendSlice(a, styles.items);
+                }
+            }
+            selected = inside;
+        }
+        if (paint or selected) {
+            try out.appendSlice(a, line[i..end]);
+        }
+        col += cw;
+        i = end;
+    }
+
+    if (paint and selected) {
+        try out.appendSlice(a, esc_reset);
+    }
+    return out.toOwnedSlice(a);
+}
+
 test "visibleWidth ignores ANSI CSI sequences and handles wide chars" {
     try std.testing.expectEqual(@as(usize, 5), visibleWidth("\x1b[1;38;5;69mhello\x1b[0m"));
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("你好"));
@@ -305,4 +382,19 @@ test "truncateVisible respects max width and resets ANSI" {
     defer gpa.free(t);
     try std.testing.expectEqual(@as(usize, 3), visibleWidth(t));
     try std.testing.expect(std.mem.endsWith(u8, t, "\x1b[0m"));
+}
+
+test "selectScreenCells extracts plain text and paints highlight across ANSI and wide chars" {
+    const gpa = std.testing.allocator;
+    const line = "\x1b[38;5;69mhello 你好 world\x1b[0m";
+
+    const extracted = try selectScreenCells(gpa, line, 6, 10, false, true, "7m");
+    defer gpa.free(extracted);
+    try std.testing.expectEqualStrings("你好", extracted);
+
+    const painted = try selectScreenCells(gpa, line, 6, 10, true, true, "22;27;38;5;255;48;5;60m");
+    defer gpa.free(painted);
+    try std.testing.expectEqual(visibleWidth(line), visibleWidth(painted));
+    try std.testing.expect(std.mem.find(u8, painted, "\x1b[22;27;38;5;255;48;5;60m你好") != null);
+    try std.testing.expect(std.mem.find(u8, painted, "\x1b[0m\x1b[38;5;69m world") != null);
 }
