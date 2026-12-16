@@ -1,0 +1,31 @@
+name: Nightly fuzz
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Fuzz iterations per target"
+        required: false
+        default: "500000"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Nightly parser fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Replay seeds
+        run: zig build fuzz --summary all
+      - name: Long fuzz run
+        env:
+          ITERATIONS: ${{ inputs.iterations || '500000' }}
+        run: zig build fuzz -Doptimize=ReleaseSafe --fuzz="$ITERATIONS" --summary all

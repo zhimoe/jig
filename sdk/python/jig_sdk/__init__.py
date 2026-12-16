@@ -10,6 +10,7 @@ from .errors import (
     JigNotFoundError,
     JigProcessError,
 )
+from .ffi import FfiClient
 from .http_transport import AsyncHttpSession, HttpSession, HttpTransport
 from .rpc_transport import AsyncRpcSession, RpcSession
 from .types import (
@@ -43,6 +44,7 @@ __all__ = [
     "AsyncJigClient",
     "AsyncPermissionCallback",
     "AsyncRpcSession",
+    "FfiClient",
     "HttpSession",
     "HttpTransport",
     "ImageAttachment",

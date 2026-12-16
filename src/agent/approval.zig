@@ -154,3 +154,74 @@ test "approval gate arm, snapshot, resolve, and cancel" {
     try std.testing.expect(!gate.waitDecision(io, &cancel));
     try std.testing.expect(!gate.isWaiting(io));
 }
+
+test "approval gate handles concurrent waiter and resolver" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var gate: Gate = .{};
+
+    const Shared = struct {
+        gate: *Gate,
+        io: Io,
+        results: []bool,
+        fn waiter(self: @This()) void {
+            for (self.results, 0..) |*out, idx| {
+                const id: u64 = @intCast(idx + 1);
+                self.gate.arm(self.io, id, "write", "file.txt", "{\"path\":\"file.txt\"}");
+                out.* = self.gate.waitDecision(self.io, null);
+            }
+        }
+        fn resolver(self: @This()) void {
+            for (self.results, 0..) |_, idx| {
+                const id: u64 = @intCast(idx + 1);
+                while (true) {
+                    if (self.gate.snapshot(self.io)) |snap| {
+                        if (snap.id == id) {
+                            if (std.mem.eql(u8, snap.toolSlice(), "write") and
+                                std.mem.eql(u8, snap.inputSlice(), "{\"path\":\"file.txt\"}"))
+                            {
+                                _ = self.gate.resolve(self.io, id, idx % 2 == 0);
+                                break;
+                            }
+                        }
+                    }
+                    Io.sleep(self.io, Io.Duration.fromMilliseconds(1), .awake) catch {};
+                }
+            }
+        }
+    };
+    var results: [6]bool = @splat(false);
+    const shared: Shared = .{ .gate = &gate, .io = io, .results = &results };
+    const resolver_thread = try std.Thread.spawn(.{}, Shared.resolver, .{shared});
+    const waiter_thread = try std.Thread.spawn(.{}, Shared.waiter, .{shared});
+    waiter_thread.join();
+    resolver_thread.join();
+    for (results, 0..) |got, idx| try std.testing.expectEqual(idx % 2 == 0, got);
+    try std.testing.expect(!gate.isWaiting(io));
+
+    // Cancellation racing a resolver: the waiter must wake up and report deny.
+    var cancel: Cancel = .{};
+    const CancelShared = struct {
+        gate: *Gate,
+        io: Io,
+        cancel: *Cancel,
+        fn waiter(self: @This()) bool {
+            self.gate.arm(self.io, 99, "bash", "echo hi", "{}");
+            return self.gate.waitDecision(self.io, self.cancel);
+        }
+        fn canceller(self: @This()) void {
+            self.cancel.cancel();
+            _ = self.gate.denyPending(self.io);
+        }
+    };
+    const cancel_shared: CancelShared = .{ .gate = &gate, .io = io, .cancel = &cancel };
+    const cancel_thread = try std.Thread.spawn(.{}, CancelShared.canceller, .{cancel_shared});
+    const allowed = cancel_shared.waiter();
+    cancel_thread.join();
+    try std.testing.expect(!allowed);
+    try std.testing.expect(!gate.isWaiting(io));
+    try std.testing.expect(cancel.requested());
+    cancel.reset();
+}

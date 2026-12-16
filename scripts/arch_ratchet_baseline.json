@@ -1,0 +1,10 @@
+{
+  "description": "Maximum allowed workerMain/approval.Gate occurrences per frontend file; may only decrease.",
+  "metrics": {
+    "src/frontends/tui.zig": {
+      "approval_gate_fields": 1,
+      "worker_main_defs": 1
+    }
+  },
+  "version": 1
+}

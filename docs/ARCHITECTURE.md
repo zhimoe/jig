@@ -1,10 +1,35 @@
 # Architecture
 
-`jig` separates its codebase into strict, unidirectional layers (`support → provider / coding / tui → agent → frontends`) with one composition root (`src/frontends/cli.zig`) and one agent core shared by every interface.
+`jig` separates its codebase into strict, unidirectional layers (`support → protocol / provider / coding / tui → agent → frontends`) with one composition root (`src/frontends/cli.zig`) and one kernel shared by the local coding agent and the web/RPC kernel consumed by the Python SDK.
+
+## Dual-mode kernel boundary
+
+The same kernel runs in two modes:
+
+- **Local coding agent**: `src/main.zig` → `cli.zig` → TUI / headless / ACP / stdio RPC.
+- **Web agent kernel**: `jig serve` (HTTP + SSE) and `jig --mode rpc` expose a versioned
+  wire contract consumed by the zero-dependency Python SDK (`sdk/python/jig_sdk`).
+- **In-process embedding**: `src/lib.zig` exports the kernel as the C-ABI shared library
+  `libjig` (`include/jig.h`, built with `zig build lib`); `jig_sdk.FfiClient` wraps it via
+  ctypes, so the Python SDK offers HTTP/SSE, stdio RPC, and in-process FFI with no
+  third-party dependency.
+
+`src/kernel.zig` is the embeddable surface: support, protocol, providers, coding tools,
+agent runtime, and the in-process Zig SDK (`src/sdk.zig`). It never reaches `src/tui/`,
+`src/frontends/`, `src/root.zig`, or `src/main.zig`, so it can be compiled and tested
+standalone (`zig build test-core`, `build.zig` exposes the public `jig-core` module).
+Frontends stay thin: they own transport and rendering, while the agent loop, session
+hosting (`src/agent/host.zig`: worker thread, cancellation, approval gate, one-deep
+follow-up queue), and session/rewind semantics live in the kernel. `src/protocol/events.zig`
+owns the shared JSON event schema used by both the HTTP/SSE server and stdio RPC, so the
+Python SDK sees one contract regardless of transport.
 
 ```
 src/main.zig                entry point → cli.run(init)
-src/root.zig                layered library surface and test aggregation
+src/kernel.zig              embeddable kernel surface (no TUI/frontends)
+src/root.zig                full library surface + test aggregation
+src/lib.zig                 C ABI shared library (include/jig.h, zig build lib)
+src/fuzz.zig                parser fuzz targets (zig build fuzz)
 
 Support layer (src/support/) — leaf utilities, zero domain deps
   src/support/json.zig      std.json.Value helpers
@@ -12,6 +37,9 @@ Support layer (src/support/) — leaf utilities, zero domain deps
   src/support/cancel.zig    cooperative cancellation flag
   src/support/platform.zig  POSIX/Windows shell and process primitives
   src/support/redact.zig    secret token patterns + environment secret values
+
+Protocol layer (src/protocol/) — depends only on support/
+  src/protocol/events.zig   shared stream event schema + protocol version constants
 
 Provider layer (src/provider/) — depends only on support/
   src/provider/config.zig       agent dir, auth loading, presets, model resolution
@@ -39,6 +67,8 @@ Agent runtime layer (src/agent/) — depends on support/, provider/, coding/
   src/agent/session.zig     durable sessions, file-change snapshots, rewind, fork, list
   src/agent/observer.zig    JSONL event stream, single-JSON result, plain-text observer
   src/agent/approval.zig    shared thread-safe interactive approval gate (TUI/RPC/HTTP)
+  src/agent/host.zig        SessionHost: worker thread, cancel, approval gate, follow-up queue
+                            shared by server.zig / rpc.zig / acp.zig
 
 TUI toolkit layer (src/tui/) — depends only on support/
   src/tui/term.zig          terminal raw mode, size, key/mouse/paste decoder
@@ -54,8 +84,32 @@ Frontend shells (src/frontends/) — thin interfaces over agent/ and tui/
   src/frontends/rpc.zig         bidirectional JSONL RPC over stdio (queueing, approvals)
   src/frontends/acp.zig         Agent Client Protocol v1 server over stdio
   src/sdk.zig                   High-level in-process Zig SDK (`jig.sdk.Client`)
-  sdk/python/jig_sdk/           Zero-dependency Python SDK (HTTP/SSE + stdio RPC + images)
+  include/jig.h                 C ABI contract for libjig (`src/lib.zig`)
+  sdk/python/jig_sdk/           Zero-dependency Python SDK (HTTP/SSE, stdio RPC, libjig FFI, images)
 ```
+
+## Architecture guard
+
+`scripts/check_arch.py` (also `zig build arch` / `make check`) parses every `@import`
+under `src/` and enforces:
+
+- the layer dependency matrix above (support is a leaf; protocol only support;
+  provider/coding only support + themselves; tui only support; agent only
+  support/provider/coding/agent; kernel/sdk never reach frontends, tui, root, or main);
+- frontends only import each other through `cli.zig`, the single composition root;
+- transitive closures of `src/kernel.zig` and `src/sdk.zig` stay frontend/TUI-free;
+- no third-party Zig dependencies (`build.zig.zon` stays empty) and no non-local
+  imports beyond `std`/`builtin`/`build_options` (plus `jig` in `src/main.zig`);
+- `sdk/python/jig_sdk` imports only the Python standard library.
+
+`scripts/check_arch_ratchet.py` adds a debt ratchet for frontend orchestration:
+`workerMain` definitions and `approval_mod.Gate` fields in `src/frontends/` may not
+exceed `scripts/arch_ratchet_baseline.json` (currently only TUI's UI-owned loop);
+`--update` tightens the baseline when debt is paid down.
+
+CI also runs `scripts/check_deprecated.py`,
+`zig fmt --check`, a targeted mutation gate (`scripts/mutation_gate.py`), and seeded
+property tests beside the parser/session modules. See [CI](CI.md) for the full matrix.
 
 ## Canonical data model
 
@@ -82,13 +136,19 @@ Tool results for the model are wrapped in `<untrusted-data source="tool:NAME">` 
 - The **Agent arena** (`self.arena`) owns all canonical messages, response blocks, system prompt, and sub-agent IDs. Responses are completed directly into this arena so history never holds dangling slices.
 - The **step arena** (`step_arena` in `continueTurn`) owns per-step tool inputs/outputs and request JSON. Tool results stored in history are copied into the Agent arena (`taintWrap`/`dupe`) before the step ends.
 - Provider streaming state accumulates deltas in `std.heap.c_allocator`-backed lists and materializes final blocks into the caller's arena; chunk JSON is parsed into a 64 KB fixed buffer to avoid per-token heap growth.
-- `Session` and `LiveSession` own their own arenas; strings handed to an `Agent` outlive it (the host deinitializes the Agent before its arena).
-- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit. ReleaseFast E2E runs do not check allocator leaks.
+- `Session` owns two arenas: metadata/changes/journal in `arena`, and message history in
+  `messages_arena`. `syncMessages` clones into a fresh messages arena and frees the old one
+  (on OOM the previous snapshot stays intact), so long sessions no longer accumulate a
+  full-history copy per turn; tests assert repeated syncs do not grow capacity.
+- `SessionHost` owns the Agent and optional Session; `LiveSession`/RPC/ACP hold thin
+  references to them and deinitialize the host instead of duplicating worker/approval state.
+- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit. E2E runs a ReleaseSafe binary (`zig-out-safe/bin/jig`) and `tests/e2e.py` scans every child's stderr/PTY output for `memory address … leaked:` lines; the Python RPC transport raises if its subprocess reports a leak. Unit tests run with `std.testing.allocator`, include `checkAllAllocationFailures` sweeps for session parsing/saving and rewind planning/journal recovery, and assert bounded arena/ring capacity.
 
 ## Concurrency
 
 - **TUI**: main thread owns input/rendering; each turn runs on one worker thread. Observer callbacks update transcript blocks under `Io.Mutex`; approval requests are serviced by the main loop with a blocking worker wait loop. Cancellation uses `std.atomic.Value(bool)` and is checked by the HTTP stream loop between chunks.
-- **Server**: one accept thread; each connection is handled by a detached thread. Each live session has a `LiveSession` worker thread (one turn at a time), an `EventLog` ring (2048 SSE frames) with per-event sequence IDs and replay, and a `resync` frame when a client falls behind. SSE connections poll the log every 80 ms and send keepalives.
+- **SessionHost** (`src/agent/host.zig`): owns one turn worker per session, a cooperative `Cancel` token, the approval `Gate`, and an optional one-deep follow-up queue. `submit` returns `started`/`queued`/`busy`/`failed`; the completion callback runs on the worker after session sync/save with the frontend's correlation tag, and busy state is updated before the callback returns. Server, RPC, and ACP only map observer callbacks to protocol events and delegate lifecycle to the host.
+- **Server**: one accept thread; each connection is handled by a detached thread. Each live session has a `SessionHost` worker (one turn at a time), an `EventLog` ring (2048 SSE frames) with per-event sequence IDs and replay, and a `resync` frame when a client falls behind. SSE connections poll the log every 80 ms and send keepalives.
 - **RPC**: main thread parses stdin; the turn runs on a worker; follow-ups queue one deep and run in the same worker; `compact`, `new_session`, and `set_mode` reject busy sessions; events and responses are serialized under an output mutex.
 - **ACP**: main thread parses stdin and dispatches `session/cancel`, permission replies, and busy checks concurrently; each session runs its active turn on a worker thread via `Agent.runTurn` and shares `approval.Gate` for permission round-trips. See [stdio semantics](STDIO.md).
 

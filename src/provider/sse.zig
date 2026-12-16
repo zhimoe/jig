@@ -133,3 +133,69 @@ test Parser {
     try p.finish();
     try std.testing.expectEqualStrings("[a|1\n2][message|x][message|tail]", c.buf.items);
 }
+
+test "property SSE parser: arbitrary chunking yields identical events" {
+    const prop = @import("../support/proptest.zig");
+    const gpa = std.testing.allocator;
+    const Collector = struct {
+        out: std.ArrayList(u8) = .empty,
+        gpa: std.mem.Allocator,
+        fn on(self: *@This(), event: []const u8, data: []const u8) void {
+            self.out.print(self.gpa, "[{s}|{s}]", .{ event, data }) catch {};
+        }
+    };
+    const seeds = [_]u64{ 1, 2, 3, 0xabcdef };
+    for (seeds) |s0| {
+        var rng = prop.Rng.init(s0);
+        for (0..60) |_| {
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(gpa);
+            var expect: std.ArrayList(u8) = .empty;
+            defer expect.deinit(gpa);
+            const n_events = 1 + rng.below(5);
+            for (0..n_events) |_| {
+                var name_buf: [8]u8 = undefined;
+                const name_len = rng.below(name_buf.len + 1);
+                rng.fill(name_buf[0..name_len], "abcxyz");
+                const name = name_buf[0..name_len];
+                if (name_len > 0) try raw.print(gpa, "event: {s}\n", .{name});
+                var data_acc: std.ArrayList(u8) = .empty;
+                defer data_acc.deinit(gpa);
+                const n_data = 1 + rng.below(3);
+                for (0..n_data) |j| {
+                    var val_buf: [16]u8 = undefined;
+                    const val_len = rng.below(val_buf.len + 1);
+                    rng.fill(val_buf[0..val_len], "abc123 :;,.");
+                    if (j > 0) try data_acc.append(gpa, '\n');
+                    try data_acc.appendSlice(gpa, val_buf[0..val_len]);
+                    try raw.print(gpa, "data: {s}\n", .{val_buf[0..val_len]});
+                }
+                try raw.append(gpa, '\n');
+                const ev_name = if (name_len > 0) name else "message";
+                try expect.print(gpa, "[{s}|{s}]", .{ ev_name, data_acc.items });
+            }
+
+            var c1: Collector = .{ .gpa = gpa };
+            defer c1.out.deinit(gpa);
+            var p1 = Parser.init(gpa, Handler.init(&c1, Collector.on));
+            defer p1.deinit();
+            try p1.feed(raw.items);
+            try p1.finish();
+
+            var c2: Collector = .{ .gpa = gpa };
+            defer c2.out.deinit(gpa);
+            var p2 = Parser.init(gpa, Handler.init(&c2, Collector.on));
+            defer p2.deinit();
+            var pos: usize = 0;
+            while (pos < raw.items.len) {
+                const step = 1 + rng.below(9);
+                const end = @min(pos + step, raw.items.len);
+                try p2.feed(raw.items[pos..end]);
+                pos = end;
+            }
+            try p2.finish();
+            try std.testing.expectEqualStrings(expect.items, c1.out.items);
+            try std.testing.expectEqualStrings(expect.items, c2.out.items);
+        }
+    }
+}

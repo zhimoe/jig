@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  checks:
+    name: Format, deprecated APIs, architecture, kernel tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Formatting
+        run: zig fmt --check src/ build.zig
+      - name: Deprecated API scan
+        run: python3 scripts/check_deprecated.py src
+      - name: Architecture guard
+        run: python3 scripts/check_arch.py
+      - name: Architecture ratchet
+        run: python3 scripts/check_arch_ratchet.py
+      - name: Kernel-only tests (no frontends or TUI)
+        run: zig build test-core --summary all
+
+  unit:
+    name: Unit tests (${{ matrix.os }}, ${{ matrix.optimize }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        optimize: [Debug, ReleaseSafe]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Run unit tests
+        run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
+
+  e2e:
+    name: E2E + Python SDK (${{ matrix.os }}, ReleaseSafe leak checks)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build ReleaseSafe binary and C ABI library (leak reporting enabled)
+        run: |
+          zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
+          zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
+      - name: Run end-to-end suite (asserts stderr has no leaks)
+        run: python3 tests/e2e.py zig-out-safe/bin/jig
+      - name: C ABI header smoke test
+        run: |
+          cc -std=c11 -I zig-out-safe/include tests/c_abi_smoke.c \
+            -L zig-out-safe/lib -ljig -Wl,-rpath,"$PWD/zig-out-safe/lib" \
+            -o "$RUNNER_TEMP/jig-c-abi-smoke"
+          "$RUNNER_TEMP/jig-c-abi-smoke"
+      - name: Run Python SDK tests (HTTP/SSE, RPC, and libjig FFI)
+        env:
+          JIG_BIN: ${{ github.workspace }}/zig-out-safe/bin/jig
+        run: |
+          lib="zig-out-safe/lib/libjig.dylib"
+          if [ "$RUNNER_OS" = "Linux" ]; then lib="zig-out-safe/lib/libjig.so"; fi
+          JIG_LIB="$PWD/$lib" python3 -m unittest discover -s sdk/python/tests -v
+
+  tsan:
+    name: ThreadSanitizer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      TSAN_OPTIONS: halt_on_error=1:atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Run unit tests under ThreadSanitizer
+        run: zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all --test-timeout 300s
+
+  fuzz:
+    name: Parser fuzzing (short PR run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Replay seeds
+        run: zig build fuzz --summary all
+      - name: Fuzz parsers
+        run: zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000 --summary all
+
+  mutation:
+    name: Targeted mutation gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run mutation gate
+        run: python3 scripts/mutation_gate.py
+
+  cross:
+    name: Cross-target compile check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Check all release targets
+        run: ./scripts/cross.sh

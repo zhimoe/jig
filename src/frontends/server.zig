@@ -10,13 +10,13 @@ const net = std.Io.net;
 const http = std.http;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
+const events = @import("../protocol/events.zig");
 const config = @import("../provider/config.zig");
 const agent_mod = @import("../agent/agent.zig");
 const provider = @import("../provider/provider.zig");
 const policy_mod = @import("../coding/policy.zig");
 const session_mod = @import("../agent/session.zig");
-const approval_mod = @import("../agent/approval.zig");
-const Cancel = @import("../support/cancel.zig").Cancel;
+const host_mod = @import("../agent/host.zig");
 const version = @import("build_options").version;
 
 const web_ui = @embedFile("web/index.html");
@@ -125,14 +125,11 @@ const LiveSession = struct {
     arena: std.heap.ArenaAllocator,
     id: []const u8,
     cwd: []const u8,
+    host: *host_mod.SessionHost,
+    /// Convenience aliases owned by `host`; do not deinit separately.
     sess: *session_mod.Session,
     agent: *agent_mod.Agent,
-    cancel: Cancel = .{},
     log: EventLog,
-    mutex: Io.Mutex = .init,
-    running: bool = false,
-    worker: ?std.Thread = null,
-    perm: approval_mod.Gate = .{},
     created_ms: i64,
 
     fn observer(self: *LiveSession) agent_mod.Observer {
@@ -154,66 +151,49 @@ const LiveSession = struct {
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{ .type = "text", .text = s }) catch return);
+        _ = self.log.publish(a, events.text(a, s) catch return);
     }
     fn onThinking(ctx: ?*anyopaque, s: []const u8) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{ .type = "thinking", .text = s }) catch return);
+        _ = self.log.publish(a, events.thinking(a, s) catch return);
     }
     fn onToolStart(ctx: ?*anyopaque, id: []const u8, name: []const u8, input: json.Value) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{ .type = "tool_start", .toolCallId = id, .toolName = name, .input = input }) catch return);
+        _ = self.log.publish(a, events.toolStart(a, id, name, input) catch return);
     }
     fn onToolEnd(ctx: ?*anyopaque, id: []const u8, name: []const u8, content: []const u8, is_error: bool) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const shown = if (content.len > 40_000) (util.truncateMiddle(a, content, 40_000) catch content) else content;
-        _ = self.log.publish(a, json.object(a, .{ .type = "tool_end", .toolCallId = id, .toolName = name, .content = shown, .isError = is_error }) catch return);
+        _ = self.log.publish(a, events.toolEnd(a, id, name, content, is_error) catch return);
     }
     fn onTurnEnd(ctx: ?*anyopaque, res: *const provider.Response) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{
-            .type = "turn_end",
-            .stopReason = res.stop_reason,
-            .tokensIn = res.tokens_in,
-            .tokensOut = res.tokens_out,
-            .cacheRead = res.cache_read,
-            .costUsd = res.cost_usd,
-        }) catch return);
+        _ = self.log.publish(a, events.turnEnd(a, res.stop_reason, res.tokens_in, res.tokens_out, res.cache_read, res.cost_usd) catch return);
     }
     fn onAgentEnd(ctx: ?*anyopaque, res: *const agent_mod.TurnResult) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{
-            .type = "agent_end",
-            .stopReason = res.stop_reason,
-            .@"error" = if (res.err.len > 0) res.err else null,
-            .finalText = res.final_text,
-            .steps = res.steps,
-            .tokensIn = res.tokens_in,
-            .tokensOut = res.tokens_out,
-            .costUsd = res.cost_usd,
-        }) catch return);
+        _ = self.log.publish(a, events.agentEnd(a, res.stop_reason, res.err, res.final_text, res.steps, res.tokens_in, res.tokens_out, res.cost_usd) catch return);
     }
     fn onStatus(ctx: ?*anyopaque, s: []const u8) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        _ = self.log.publish(a, json.object(a, .{ .type = "status", .message = s }) catch return);
+        _ = self.log.publish(a, events.status(a, s) catch return);
     }
     fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
@@ -225,53 +205,17 @@ const LiveSession = struct {
         const pid = self.srv.perm_seq;
         self.srv.perm_seq += 1;
         self.srv.mutex.unlock(self.io);
-        self.perm.arm(self.io, pid, tool, "", args);
-        _ = self.log.publish(a, json.object(a, .{
-            .type = "permission",
-            .id = pid,
-            .tool = tool,
-            .input = input,
-        }) catch return false);
-        return self.perm.waitDecision(self.io, &self.cancel);
+        self.host.armPermission(pid, tool, "", args);
+        _ = self.log.publish(a, events.permission(a, pid, tool, input) catch {
+            self.host.denyPendingPermission();
+            return false;
+        });
+        return self.host.waitPermission();
     }
 
     fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         self.sess.addChangeWithId(ch, self.agent.messageCount(), self.agent.lastMessageId(), self.agent.lastChangeId());
-    }
-
-    const OwnedImage = struct {
-        media_type: []u8,
-        data: []u8,
-    };
-
-    const Job = struct { self: *LiveSession, text: []u8, images: []OwnedImage };
-
-    fn freeOwnedImages(gpa: Allocator, imgs: []OwnedImage) void {
-        for (imgs) |im| {
-            gpa.free(im.media_type);
-            gpa.free(im.data);
-        }
-        if (imgs.len > 0) gpa.free(imgs);
-    }
-
-    fn workerMain(job: *Job) void {
-        const self = job.self;
-        const gpa = self.gpa;
-        const text = job.text;
-        const owned_imgs = job.images;
-        defer freeOwnedImages(gpa, owned_imgs);
-        defer gpa.free(text);
-        defer gpa.destroy(job);
-        var img_buf: [provider.max_images_per_prompt]provider.ImageAttachment = undefined;
-        const img_n = @min(owned_imgs.len, img_buf.len);
-        for (0..img_n) |i| img_buf[i] = .{ .media_type = owned_imgs[i].media_type, .data = owned_imgs[i].data };
-        _ = self.agent.runTurnWithImages(text, img_buf[0..img_n]);
-        self.sess.syncMessages(self.agent.messages.items);
-        self.sess.save() catch {};
-        self.mutex.lockUncancelable(self.io);
-        self.running = false;
-        self.mutex.unlock(self.io);
     }
 
     fn startPrompt(self: *LiveSession, text: []const u8, images: []const provider.ImageAttachment) bool {
@@ -280,118 +224,23 @@ const LiveSession = struct {
             const t = util.firstLine(std.mem.trim(u8, text, " \t\r\n"), 72);
             if (t.len > 0) self.sess.title = sa.dupe(u8, t) catch self.sess.title;
         }
-        // Join a finished worker before starting another.
-        self.mutex.lockUncancelable(self.io);
-        if (self.running) {
-            self.mutex.unlock(self.io);
-            return false;
-        }
-        const old = self.worker;
-        self.worker = null;
-        self.mutex.unlock(self.io);
-        if (old) |t| t.join();
-        self.mutex.lockUncancelable(self.io);
-        if (self.running) {
-            self.mutex.unlock(self.io);
-            return false;
-        }
-        self.running = true;
-        self.cancel.reset();
-        self.mutex.unlock(self.io);
-        const job = self.gpa.create(Job) catch {
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return false;
-        };
-        const owned_text = self.gpa.dupe(u8, text) catch {
-            self.gpa.destroy(job);
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return false;
-        };
-        var owned_imgs: []OwnedImage = &.{};
-        if (images.len > 0) {
-            owned_imgs = self.gpa.alloc(OwnedImage, images.len) catch {
-                self.gpa.free(owned_text);
-                self.gpa.destroy(job);
-                self.mutex.lockUncancelable(self.io);
-                self.running = false;
-                self.mutex.unlock(self.io);
-                return false;
-            };
-            var built: usize = 0;
-            for (images) |im| {
-                const mt = self.gpa.dupe(u8, im.media_type) catch {
-                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
-                    self.gpa.free(owned_imgs);
-                    self.gpa.free(owned_text);
-                    self.gpa.destroy(job);
-                    self.mutex.lockUncancelable(self.io);
-                    self.running = false;
-                    self.mutex.unlock(self.io);
-                    return false;
-                };
-                const dt = self.gpa.dupe(u8, im.data) catch {
-                    self.gpa.free(mt);
-                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
-                    self.gpa.free(owned_imgs);
-                    self.gpa.free(owned_text);
-                    self.gpa.destroy(job);
-                    self.mutex.lockUncancelable(self.io);
-                    self.running = false;
-                    self.mutex.unlock(self.io);
-                    return false;
-                };
-                owned_imgs[built] = .{ .media_type = mt, .data = dt };
-                built += 1;
-            }
-        }
-        job.* = .{ .self = self, .text = owned_text, .images = owned_imgs };
-        const t = std.Thread.spawn(.{}, workerMain, .{job}) catch {
-            freeOwnedImages(self.gpa, job.images);
-            self.gpa.free(job.text);
-            self.gpa.destroy(job);
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return false;
-        };
-        self.mutex.lockUncancelable(self.io);
-        self.worker = t;
-        self.mutex.unlock(self.io);
-        return true;
+        return self.host.submit(.{ .text = text, .images = images }) == .started;
     }
 
     fn isRunning(self: *LiveSession) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.running;
+        return self.host.isRunning();
     }
 
     fn stopTurn(self: *LiveSession) void {
-        self.cancel.cancel();
-        self.perm.denyPending(self.io);
+        self.host.stopTurn();
     }
 
     fn answerPermission(self: *LiveSession, id: u64, allow: bool) bool {
-        return self.perm.resolve(self.io, id, allow);
-    }
-
-    fn joinWorker(self: *LiveSession) void {
-        self.stopTurn();
-        self.mutex.lockUncancelable(self.io);
-        const old = self.worker;
-        self.worker = null;
-        self.mutex.unlock(self.io);
-        if (old) |t| t.join();
+        return self.host.resolvePermission(id, allow);
     }
 
     fn deinit(self: *LiveSession) void {
-        self.joinWorker();
-        self.agent.deinit();
-        self.sess.deinit();
+        self.host.deinit();
         self.log.deinit();
         self.arena.deinit();
         const gpa = self.gpa;
@@ -486,21 +335,8 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     } else {
         sess = try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, model.id, "web session");
     }
-    errdefer sess.deinit();
     const id = try a.dupe(u8, sess.id);
-    self.* = .{
-        .gpa = gpa,
-        .io = io,
-        .srv = srv,
-        .arena = arena,
-        .id = id,
-        .cwd = cwd,
-        .sess = sess,
-        .agent = undefined,
-        .log = EventLog.init(gpa, io),
-        .created_ms = nowMs(io),
-    };
-    const agent = try agent_mod.Agent.init(.{
+    const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = io,
         .env = srv.env,
@@ -509,8 +345,26 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
         .agent_dir = srv.agent_dir,
         .settings = settings,
         .model = model,
-    }, &self.cancel);
-    self.agent = agent;
+        .session = sess,
+        .allow_queue = false,
+    }) catch |e| {
+        sess.deinit();
+        return e;
+    };
+    errdefer host.deinit();
+    self.* = .{
+        .gpa = gpa,
+        .io = io,
+        .srv = srv,
+        .arena = arena,
+        .id = id,
+        .cwd = cwd,
+        .host = host,
+        .sess = host.session.?,
+        .agent = host.agent,
+        .log = EventLog.init(gpa, io),
+        .created_ms = nowMs(io),
+    };
     if (opts.system_prompt.len > 0) {
         self.agent.system_prompt = try self.agent.arena.allocator().print("{s}\n\n{s}", .{ self.agent.system_prompt, opts.system_prompt });
     }
@@ -520,8 +374,8 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     self.agent.observer = self.observer();
     self.agent.on_change_ctx = self;
     self.agent.on_change = LiveSession.onChange;
-    if (sess.messages.items.len > 0) self.agent.importMessages(sess.messages.items);
-    for (sess.changes.items) |c| self.agent.recordTrackedChange(c.id, c.msg_id, c.path);
+    if (self.sess.messages.items.len > 0) self.agent.importMessages(self.sess.messages.items);
+    for (self.sess.changes.items) |c| self.agent.recordTrackedChange(c.id, c.msg_id, c.path);
     return self;
 }
 
@@ -1103,4 +957,81 @@ test "isWithinRoot prevents sibling prefix escapes" {
     try std.testing.expect(!isWithinRoot("/srv/ws-evil", "/srv/ws"));
     try std.testing.expect(!isWithinRoot("/srv/other", "/srv/ws"));
     try std.testing.expect(isWithinRoot("/anywhere", ""));
+}
+
+test "event log replays, bounds retained memory, and is thread-safe" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var log = EventLog.init(gpa, io);
+    defer log.deinit();
+    log.max_events = 4;
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..6) |i| {
+        const msg = try a.print("{d}", .{i});
+        const seq = log.publish(a, try events.text(a, msg));
+        try std.testing.expectEqual(@as(u64, @intCast(i + 1)), seq);
+    }
+    try std.testing.expectEqual(@as(usize, 4), log.events.items.len);
+    try std.testing.expectEqual(@as(u64, 6), log.lastSeq());
+
+    // Retained ring memory is bounded by max_events * frame size.
+    var retained: usize = 0;
+    for (log.events.items) |e| retained += e.payload.len;
+    try std.testing.expect(retained <= 4 * 256);
+    try std.testing.expect(log.events.capacity <= 8);
+
+    const batch = try log.readAfter(gpa, 3);
+    defer gpa.free(batch.data);
+    try std.testing.expectEqual(@as(u64, 6), batch.last_seq);
+    try std.testing.expect(std.mem.find(u8, batch.data, "id: 5\n") != null);
+    try std.testing.expect(std.mem.find(u8, batch.data, "id: 4\n") != null);
+    try std.testing.expect(std.mem.find(u8, batch.data, "id: 3\n") == null);
+
+    // A client behind the replay window gets a resync frame.
+    const stale = try log.readAfter(gpa, 1);
+    defer gpa.free(stale.data);
+    try std.testing.expect(std.mem.find(u8, stale.data, "event: resync") != null);
+    try std.testing.expectEqual(@as(u64, 6), stale.last_seq);
+
+    const Shared = struct {
+        log: *EventLog,
+        io: Io,
+        published: *std.atomic.Value(u64),
+        fn publisher(self: @This(), base: u32) void {
+            for (0..80) |j| {
+                var tmp: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer tmp.deinit();
+                const ta = tmp.allocator();
+                const msg = ta.print("p{d}-{d}", .{ base, j }) catch continue;
+                _ = self.log.publish(ta, events.text(ta, msg) catch continue);
+                _ = self.published.fetchAdd(1, .monotonic);
+            }
+        }
+        fn reader(self: @This()) void {
+            var last: u64 = 0;
+            for (0..80) |_| {
+                const b = self.log.readAfter(std.testing.allocator, last) catch continue;
+                defer std.testing.allocator.free(b.data);
+                if (b.last_seq > last) last = b.last_seq;
+            }
+        }
+    };
+    var published: std.atomic.Value(u64) = .init(0);
+    const shared: Shared = .{ .log = &log, .io = io, .published = &published };
+    const threads = [_]std.Thread{
+        try std.Thread.spawn(.{}, Shared.publisher, .{ shared, 0 }),
+        try std.Thread.spawn(.{}, Shared.publisher, .{ shared, 1 }),
+        try std.Thread.spawn(.{}, Shared.reader, .{shared}),
+        try std.Thread.spawn(.{}, Shared.reader, .{shared}),
+    };
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(u64, 160), published.load(.monotonic));
+    try std.testing.expect(log.events.items.len <= log.max_events);
+    try std.testing.expectEqual(@as(u64, 166), log.lastSeq());
 }

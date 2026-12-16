@@ -60,8 +60,53 @@ def base_args(agent_dir: Path, base_url: str, model: str = "mock-model") -> list
             "--no-mcp", "--no-skills"]
 
 
+_LEAK_TEXT_RE = re.compile(r"memory address 0x[0-9a-fA-F]+ leaked:|memory leaked")
+_LEAK_BYTES_RE = re.compile(rb"memory address 0x[0-9a-fA-F]+ leaked:|memory leaked")
+
+
+def assert_no_leaks(output, context=""):
+    """Fail if a Safety build (Debug/ReleaseSafe) reported allocator leaks on stderr.
+
+    Leaks do not change jig's exit status, so every captured stderr/PTY buffer is
+    scanned explicitly; ReleaseFast builds simply never emit these lines.
+    """
+    if not output:
+        return
+    if isinstance(output, bytes):
+        hit = _LEAK_BYTES_RE.search(output)
+        if hit:
+            snippet = output[max(0, hit.start() - 120): hit.end() + 500].decode("utf-8", "replace")
+            raise AssertionError(f"memory leak detected ({context}): {snippet}")
+    else:
+        hit = _LEAK_TEXT_RE.search(output)
+        if hit:
+            snippet = output[max(0, hit.start() - 120): hit.end() + 500]
+            raise AssertionError(f"memory leak detected ({context}): {snippet}")
+
+
 def run(cmd, cwd, env, timeout=30, input=None):
-    return subprocess.run(cmd, cwd=cwd, env=env, input=input, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, cwd=cwd, env=env, input=input, capture_output=True, text=True, timeout=timeout)
+    assert_no_leaks(r.stderr, f"{Path(cmd[0]).name} {' '.join(cmd[1:3])} rc={r.returncode}")
+    return r
+
+
+def stop_process(p, context=""):
+    """Stop a long-lived jig process and assert it did not report leaks."""
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                pass
+    try:
+        _, err = p.communicate(timeout=5)
+    except Exception:
+        err = ""
+    assert_no_leaks(err or "", context)
 
 
 def test_cli_basics(tmp: Path, base: str, env: dict):
@@ -141,6 +186,7 @@ def test_auth(tmp: Path, base: str, env: dict):
     if p.poll() is None:
         p.kill(); raise AssertionError("interactive auth login did not exit: " + repr(buf[-300:]))
     assert p.returncode == 0, buf[-400:]
+    assert_no_leaks(buf, "auth login over PTY")
     assert b"sk-interactive-secret-987654321" not in buf, "API key was echoed in terminal output"
     d = json.loads((ad / "auth.json").read_text())
     assert d["deepseek"]["key"] == "sk-interactive-secret-987654321", d
@@ -238,11 +284,17 @@ def stdio_client(cmd, cwd, env):
     with subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as process:
         lines = queue.Queue()
+        stderr_chunks: list[str] = []
 
         def collect():
             for line in process.stdout:
                 lines.put(line)
             lines.put(None)
+
+        def collect_stderr():
+            assert process.stderr is not None
+            for line in process.stderr:
+                stderr_chunks.append(line)
 
         def send(message):
             print(json.dumps(message), file=process.stdin, flush=True)
@@ -263,7 +315,9 @@ def stdio_client(cmd, cwd, env):
             raise AssertionError(f"protocol timeout after {len(received)} messages")
 
         reader = threading.Thread(target=collect, daemon=True)
+        err_reader = threading.Thread(target=collect_stderr, daemon=True)
         reader.start()
+        err_reader.start()
         try:
             yield send, read_until
             assert process.wait(timeout=5) == 0
@@ -272,6 +326,8 @@ def stdio_client(cmd, cwd, env):
                 process.kill()
                 process.wait()
             reader.join(timeout=2)
+            err_reader.join(timeout=2)
+            assert_no_leaks("".join(stderr_chunks), "stdio protocol")
 
 
 def test_rpc(tmp: Path, base: str, env: dict):
@@ -521,9 +577,7 @@ def test_server(tmp: Path, base: str, env: dict):
         assert any(e.get("finalText") == "SAW_CONTEXT" for _, e in ctx_events), ctx_events
         print("PASS http/sse server")
     finally:
-        p.terminate()
-        try: p.wait(timeout=3)
-        except Exception: p.kill()
+        stop_process(p, "jig serve")
 
 
 def test_tui(tmp: Path, base: str, env: dict):
@@ -565,7 +619,9 @@ def test_tui(tmp: Path, base: str, env: dict):
         drain(0.1)
     if p.poll() is None:
         p.kill()
+        p.wait()
         raise AssertionError("tui did not exit on Ctrl+D")
+    assert_no_leaks(buf, "tui over PTY")
     print("PASS tui over PTY")
 
 
@@ -680,9 +736,7 @@ def test_session_rewind(tmp: Path, base: str, env: dict):
         assert len(json.loads(urllib.request.urlopen(f"{url}/api/sessions/{sid}", timeout=5).read())["messages"]) == 0
         print("PASS session rewind through HTTP API")
     finally:
-        p.terminate()
-        try: p.wait(timeout=3)
-        except Exception: p.kill()
+        stop_process(p, "jig serve")
 
 
 def test_sandbox_helper(tmp: Path, base: str, env: dict):
@@ -752,7 +806,8 @@ def test_tui_approval(tmp: Path, base: str, env: dict):
     while time.time() < end and p.poll() is None:
         drain(0.1)
     if p.poll() is None:
-        p.kill(); raise AssertionError("tui approval did not exit")
+        p.kill(); p.wait(); raise AssertionError("tui approval did not exit")
+    assert_no_leaks(buf, "tui approval over PTY")
     print("PASS tui approval popup")
 
 
@@ -811,7 +866,8 @@ def test_tui_program_status(tmp: Path, base: str, env: dict):
     while time.time() < end and p.poll() is None:
         drain(0.1)
     if p.poll() is None:
-        p.kill(); raise AssertionError("tui program status did not exit")
+        p.kill(); p.wait(); raise AssertionError("tui program status did not exit")
+    assert_no_leaks(buf, "tui program status over PTY")
     print("PASS tui OSC 7501 program status")
 
 
@@ -949,9 +1005,7 @@ def test_compaction_and_rewind(tmp: Path, base: str, env: dict):
         assert not (w / "c1.txt").exists() and not (w / "c2.txt").exists() and not (w / "c3.txt").exists()
         print("PASS double compaction, fork, and rewind")
     finally:
-        p.terminate()
-        try: p.wait(timeout=3)
-        except Exception: p.kill()
+        stop_process(p, "jig serve")
 
 
 def test_streaming_faults(tmp: Path, base: str, env: dict):
@@ -1282,6 +1336,65 @@ def test_python_sdk(tmp: Path, base: str, env: dict):
     print("PASS python SDK (initialize, prompt, permissions, images, new_session, shutdown)")
 
 
+def test_c_abi(tmp: Path, base: str, env: dict):
+    lib_name = "libjig.dylib" if sys.platform == "darwin" else ("jig.dll" if sys.platform == "win32" else "libjig.so")
+    candidates = []
+    if os.environ.get("JIG_LIB"):
+        candidates.append(Path(os.environ["JIG_LIB"]))
+    candidates.extend([
+        BIN.parent.parent / "lib" / lib_name,
+        ROOT / "zig-out" / "lib" / lib_name,
+        ROOT / "zig-out-safe" / "lib" / lib_name,
+    ])
+    lib_path = next((p for p in candidates if p.is_file()), None)
+    if lib_path is None:
+        print("SKIP c abi (build libjig with `zig build lib`)")
+        return
+    sdk_dir = str(ROOT / "sdk" / "python")
+    if sdk_dir not in sys.path:
+        sys.path.insert(0, sdk_dir)
+    from jig_sdk import FfiClient, TextDelta, ToolEnd, ToolStart  # type: ignore
+
+    w = tmp / "work_abi"; w.mkdir()
+    ad = tmp / "agent_abi"; ad.mkdir()
+    options = {
+        "cwd": str(w),
+        "agent_dir": str(ad),
+        "provider": "deepseek",
+        "model": "mock-model",
+        "base_url": base,
+        "api_key": "test-key",
+        "mode": "ask",
+        "effort": "high",
+        "persist_session": True,
+        "mcp": False,
+        "skills": False,
+        "context_files": False,
+    }
+    with FfiClient(options, library_path=str(lib_path)) as client:
+        status = client.status()
+        assert status["model"]["provider"] == "deepseek" and status["model"]["id"] == "mock-model", status
+        assert status["mode"] == "ask" and status["session_id"], status
+        events = []
+        res = client.run("say hi", on_event=events.append)
+        assert res.final_text == "MOCK_OK" and res.stop_reason == "end_turn", res
+        assert any(isinstance(e, TextDelta) for e in events), events
+
+        seen = []
+        res = client.run("tool_task", on_permission=lambda req: (seen.append(req.tool), True)[1])
+        assert seen == ["write"], seen
+        assert (w / "hello.txt").read_text() == "hello from mock\n"
+        assert any(isinstance(e, ToolStart) and e.tool_name == "write" for e in res.events), res.events
+        assert any(isinstance(e, ToolEnd) and not e.is_error for e in res.events), res.events
+        assert "ok" in client.rewind(0, dry_run=True)
+
+        (w / "hello.txt").unlink()
+        res = client.run("tool_task", on_permission=lambda req: False)
+        assert not (w / "hello.txt").exists(), "permission denial did not prevent write"
+        assert client.set_mode("auto") and client.status()["mode"] == "auto"
+    print("PASS c abi libjig (status, prompt, events, approval, rewind)")
+
+
 def test_bench_optimizations(tmp: Path, base: str, env: dict):
     w = tmp / "work_opt"; w.mkdir()
     ad = tmp / "agent_opt"; ad.mkdir()
@@ -1348,6 +1461,7 @@ CASES = {case.__name__.removeprefix("test_"): case for case in (
     test_http_mcp,
     test_multimodal_images,
     test_python_sdk,
+    test_c_abi,
     test_bench_optimizations,
     test_goal_verifier,
     test_session_rewind,

@@ -1,4 +1,8 @@
-.PHONY: build release test e2e fmt check cross bench clean
+.PHONY: build release test test-core lib e2e e2e-sdk c-abi-smoke fmt check arch arch-ratchet mutation cross fuzz tsan bench clean
+
+E2E_BIN ?= zig-out-safe/bin/jig
+FUZZ_ITERS ?= 10000
+CC ?= cc
 
 build:
 	zig build
@@ -9,21 +13,56 @@ release:
 test:
 	zig build test
 
-e2e: release
-	python3 tests/e2e.py
+test-core:
+	zig build test-core
+
+lib:
+	zig build lib
+
+# e2e runs a Safety build so allocator leak reports are emitted and asserted
+# by tests/e2e.py. It installs into zig-out-safe/ to leave zig-out/bin/jig
+# (ReleaseFast, used for benchmarks) untouched.
+e2e:
+	zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
+	zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
+	python3 tests/e2e.py $(E2E_BIN)
+
+e2e-sdk: e2e
+	JIG_BIN=$(CURDIR)/$(E2E_BIN) python3 -m unittest discover -s sdk/python/tests -v
+
+c-abi-smoke:
+	$(CC) -std=c11 -I zig-out-safe/include tests/c_abi_smoke.c -L zig-out-safe/lib -ljig -Wl,-rpath,$(CURDIR)/zig-out-safe/lib -o /tmp/jig-c-abi-smoke
+	/tmp/jig-c-abi-smoke
 
 fmt:
 	zig fmt src/
 
 check:
-	zig fmt --check src/
+	zig fmt --check src/ build.zig
 	python3 scripts/check_deprecated.py src
+	python3 scripts/check_arch.py
+	python3 scripts/check_arch_ratchet.py
+
+arch:
+	python3 scripts/check_arch.py
+
+arch-ratchet:
+	python3 scripts/check_arch_ratchet.py
+
+mutation:
+	python3 scripts/mutation_gate.py
 
 cross:
 	./scripts/cross.sh
+
+fuzz:
+	zig build fuzz -Doptimize=ReleaseSafe --fuzz=$(FUZZ_ITERS)
+
+tsan:
+	zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all
 
 bench:
 	./scripts/bench.sh
 
 clean:
-	rm -rf zig-out .zig-cache
+	rm -rf zig-out zig-out-safe .zig-cache
