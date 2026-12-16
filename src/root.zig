@@ -20,6 +20,7 @@ pub const observer = @import("observer.zig");
 pub const session = @import("session.zig");
 pub const term = @import("term.zig");
 pub const theme = @import("theme.zig");
+pub const markdown = @import("markdown.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const redact = @import("redact.zig");
 pub const audit = @import("audit.zig");
@@ -46,6 +47,8 @@ test {
     _ = @import("session.zig");
     _ = @import("term.zig");
     _ = @import("theme.zig");
+    _ = @import("markdown.zig");
+    _ = @import("tui.zig");
     _ = @import("sandbox.zig");
     _ = @import("redact.zig");
     _ = @import("audit.zig");

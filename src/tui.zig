@@ -1,5 +1,6 @@
-//! Full-screen interactive terminal UI: streaming transcript, multiline
-//! editor, history, slash commands, session resume/fork/rewind, approvals.
+//! Full-screen interactive terminal UI: streaming Markdown transcript,
+//! unified tool cards with diff previews, collapsible thinking, framed
+//! multiline composer, live slash-command palette, and approval cards.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,16 +16,80 @@ const skills_mod = @import("skills.zig");
 const session_mod = @import("session.zig");
 const term = @import("term.zig");
 const theme = @import("theme.zig");
+const md = @import("markdown.zig");
 const Cancel = @import("cancel.zig").Cancel;
 const version = @import("build_options").version;
 
-const BlockKind = enum { user, assistant, thinking, tool, tool_result, err, status, info, banner_rule, banner_title, banner_muted, banner_text };
+const esc_reset = "\x1b[0m";
+
+const spinner_frames = [_][]const u8{ "⣟", "⣯", "⣷", "⣾", "⣽", "⣻", "⢿", "⡿" };
+
+const AgentPhase = enum { idle, waiting, thinking, tool, responding };
+
+const SlashCmd = struct {
+    name: []const u8,
+    desc: []const u8,
+    takes_arg: bool = false,
+};
+
+const slash_commands = [_]SlashCmd{
+    .{ .name = "/help", .desc = "Show commands and shortcuts" },
+    .{ .name = "/model", .desc = "Show or switch provider/model", .takes_arg = true },
+    .{ .name = "/mode", .desc = "Set permission mode (ask|auto|plan|yolo)", .takes_arg = true },
+    .{ .name = "/thinking", .desc = "Set reasoning effort (low|medium|high)", .takes_arg = true },
+    .{ .name = "/plan", .desc = "Draft or approve a read-only plan", .takes_arg = true },
+    .{ .name = "/goal", .desc = "Verify completion against a condition", .takes_arg = true },
+    .{ .name = "/compact", .desc = "Summarize older conversation context" },
+    .{ .name = "/clear", .desc = "Clear transcript and context" },
+    .{ .name = "/new", .desc = "Start a fresh session" },
+    .{ .name = "/sessions", .desc = "List saved sessions" },
+    .{ .name = "/resume", .desc = "Load a saved session by id", .takes_arg = true },
+    .{ .name = "/fork", .desc = "Branch a copy of the current session" },
+    .{ .name = "/rewind", .desc = "Revert messages and files to a checkpoint", .takes_arg = true },
+    .{ .name = "/export", .desc = "Export transcript as Markdown", .takes_arg = true },
+    .{ .name = "/skills", .desc = "List installed skills" },
+    .{ .name = "/mcp", .desc = "List configured MCP servers" },
+    .{ .name = "/status", .desc = "Show session, model, and usage summary" },
+    .{ .name = "/copy", .desc = "Copy last assistant reply (OSC 52)" },
+    .{ .name = "/yolo", .desc = "Skip approval prompts" },
+    .{ .name = "/quit", .desc = "Exit jig" },
+};
+
+const BlockKind = enum {
+    banner,
+    user,
+    assistant,
+    thinking,
+    tool,
+    err,
+    status,
+    info,
+};
 
 const Block = struct {
     kind: BlockKind,
     title: []u8 = &.{},
+    tool_id: []u8 = &.{},
+    summary: []u8 = &.{},
+    diff_preview: []u8 = &.{},
     text: std.ArrayList(u8) = .empty,
     is_error: bool = false,
+    done: bool = true,
+    started_ms: i64 = 0,
+    duration_ms: i64 = 0,
+};
+
+const BannerInfo = struct {
+    version_str: []const u8,
+    provider_name: []const u8,
+    model: []const u8,
+    effort: []const u8,
+    cwd: []const u8,
+    home: []const u8,
+    tool_count: usize,
+    skill_count: usize,
+    mcp_count: usize,
+    context_count: usize,
 };
 
 const Approval = struct {
@@ -33,6 +98,8 @@ const Approval = struct {
     answer: ?bool = null,
     tool: [64]u8 = undefined,
     tool_len: usize = 0,
+    summary: [256]u8 = undefined,
+    summary_len: usize = 0,
     input: [1024]u8 = undefined,
     input_len: usize = 0,
 };
@@ -41,8 +108,13 @@ const State = struct {
     gpa: Allocator,
     io: Io,
     mutex: Io.Mutex = .init,
+    version_counter: std.atomic.Value(u64) = .init(1),
     blocks: std.ArrayList(Block) = .empty,
     running: bool = false,
+    phase: AgentPhase = .idle,
+    turn_stream_chars: usize = 0,
+    active_tool: [64]u8 = undefined,
+    active_tool_len: usize = 0,
     turns: u32 = 0,
     tokens_in: i64 = 0,
     tokens_out: i64 = 0,
@@ -55,6 +127,10 @@ const State = struct {
     turn_started_ms: i64 = 0,
     final_stop: []u8 = &.{},
 
+    fn bump(self: *State) void {
+        _ = self.version_counter.fetchAdd(1, .release);
+    }
+
     fn lock(self: *State) void {
         self.mutex.lockUncancelable(self.io);
     }
@@ -64,6 +140,9 @@ const State = struct {
 
     fn freeBlock(self: *State, b: *Block) void {
         if (b.title.len > 0) self.gpa.free(b.title);
+        if (b.tool_id.len > 0) self.gpa.free(b.tool_id);
+        if (b.summary.len > 0) self.gpa.free(b.summary);
+        if (b.diff_preview.len > 0) self.gpa.free(b.diff_preview);
         b.text.deinit(self.gpa);
     }
 
@@ -73,7 +152,9 @@ const State = struct {
         self.blocks.clearRetainingCapacity();
         self.stream_idx = null;
         self.stream_kind = null;
+        self.active_tool_len = 0;
         self.unlock();
+        self.bump();
     }
 
     fn deinit(self: *State) void {
@@ -82,10 +163,22 @@ const State = struct {
         if (self.final_stop.len > 0) self.gpa.free(self.final_stop);
     }
 
+    fn finishOpenThinkingLocked(self: *State) void {
+        if (self.stream_idx) |idx| {
+            if (idx < self.blocks.items.len and self.blocks.items[idx].kind == .thinking) {
+                const b = &self.blocks.items[idx];
+                if (!b.done) {
+                    b.done = true;
+                    if (b.started_ms > 0) b.duration_ms = @max(util.monoMs(self.io) - b.started_ms, 0);
+                }
+            }
+        }
+    }
+
     fn addBlockLocked(self: *State, kind: BlockKind, title: []const u8, text: []const u8, is_error: bool) void {
-        var b: Block = .{ .kind = kind, .is_error = is_error };
+        var b: Block = .{ .kind = kind, .is_error = is_error, .done = (kind != .thinking and kind != .tool) };
         if (title.len > 0) b.title = self.gpa.dupe(u8, title) catch &.{};
-        b.text.appendSlice(self.gpa, text) catch {};
+        if (text.len > 0) b.text.appendSlice(self.gpa, text) catch {};
         self.blocks.append(self.gpa, b) catch {
             self.freeBlock(&b);
         };
@@ -93,19 +186,27 @@ const State = struct {
 
     fn addBlock(self: *State, kind: BlockKind, title: []const u8, text: []const u8) void {
         self.lock();
+        self.finishOpenThinkingLocked();
         self.addBlockLocked(kind, title, text, kind == .err);
         self.stream_idx = null;
         self.stream_kind = null;
         self.unlock();
+        self.bump();
     }
 
     fn appendStream(self: *State, kind: BlockKind, s: []const u8) void {
+        if (s.len == 0) return;
+        const now = util.monoMs(self.io);
         self.lock();
-        defer self.unlock();
         if (self.stream_idx == null or self.stream_kind == null or self.stream_kind.? != kind) {
+            self.finishOpenThinkingLocked();
             self.addBlockLocked(kind, "", "", false);
             self.stream_idx = if (self.blocks.items.len > 0) self.blocks.items.len - 1 else null;
             self.stream_kind = kind;
+            if (self.stream_idx) |idx| {
+                self.blocks.items[idx].done = false;
+                self.blocks.items[idx].started_ms = now;
+            }
         }
         if (self.stream_idx) |idx| {
             if (idx < self.blocks.items.len) {
@@ -113,6 +214,10 @@ const State = struct {
                 if (b.text.items.len < (4 << 20)) b.text.appendSlice(self.gpa, s) catch {};
             }
         }
+        self.turn_stream_chars += s.len;
+        self.phase = if (kind == .thinking) .thinking else .responding;
+        self.unlock();
+        self.bump();
     }
 
     fn thinkingRune(ctx: ?*anyopaque, s: []const u8) void {
@@ -123,21 +228,39 @@ const State = struct {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         self.appendStream(.assistant, s);
     }
-    fn toolStart(ctx: ?*anyopaque, _: []const u8, name: []const u8, input: json.Value) void {
+    fn toolStart(ctx: ?*anyopaque, id: []const u8, name: []const u8, input: json.Value) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const args = json.stringify(a, input) catch "";
-        const shown = if (args.len > 800) util.cutUtf8(args, 800) else args;
+        const summary = formatToolSummary(a, name, input);
+        const diff = formatEditDiff(a, name, input);
+        const now = util.monoMs(self.io);
+
         self.lock();
-        const title = a.print("{s}", .{name}) catch name;
-        self.addBlockLocked(.tool, title, shown, false);
+        self.finishOpenThinkingLocked();
+        var b: Block = .{
+            .kind = .tool,
+            .done = false,
+            .started_ms = now,
+        };
+        b.title = self.gpa.dupe(u8, name) catch &.{};
+        if (id.len > 0) b.tool_id = self.gpa.dupe(u8, id) catch &.{};
+        if (summary.len > 0) b.summary = self.gpa.dupe(u8, summary) catch &.{};
+        if (diff.len > 0) b.diff_preview = self.gpa.dupe(u8, diff) catch &.{};
+        self.blocks.append(self.gpa, b) catch {
+            self.freeBlock(&b);
+        };
+        const tl = @min(name.len, self.active_tool.len);
+        @memcpy(self.active_tool[0..tl], name[0..tl]);
+        self.active_tool_len = tl;
+        self.phase = .tool;
         self.stream_idx = null;
         self.stream_kind = null;
         self.unlock();
+        self.bump();
     }
-    fn toolEnd(ctx: ?*anyopaque, _: []const u8, name: []const u8, content: []const u8, is_error: bool) void {
+    fn toolEnd(ctx: ?*anyopaque, id: []const u8, name: []const u8, content: []const u8, is_error: bool) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         const limit: usize = 6000;
         var shown = content;
@@ -147,45 +270,87 @@ const State = struct {
         if (content.len > limit) {
             shown = util.truncateMiddle(a, content, limit) catch content;
         }
+        const now = util.monoMs(self.io);
+
         self.lock();
-        self.addBlockLocked(.tool_result, name, shown, is_error);
+        var matched: ?*Block = null;
+        var idx = self.blocks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const b = &self.blocks.items[idx];
+            if (b.kind != .tool or b.done) continue;
+            if ((id.len > 0 and std.mem.eql(u8, b.tool_id, id)) or (id.len == 0 and std.mem.eql(u8, b.title, name))) {
+                matched = b;
+                break;
+            }
+        }
+        if (matched) |b| {
+            b.done = true;
+            b.is_error = is_error;
+            b.duration_ms = if (b.started_ms > 0) @max(now - b.started_ms, 0) else 0;
+            b.text.clearRetainingCapacity();
+            if (shown.len > 0) b.text.appendSlice(self.gpa, shown) catch {};
+        } else {
+            var b: Block = .{
+                .kind = .tool,
+                .is_error = is_error,
+                .done = true,
+            };
+            b.title = self.gpa.dupe(u8, name) catch &.{};
+            if (shown.len > 0) b.text.appendSlice(self.gpa, shown) catch {};
+            self.blocks.append(self.gpa, b) catch {
+                self.freeBlock(&b);
+            };
+        }
+        self.active_tool_len = 0;
+        self.phase = .waiting;
         self.stream_idx = null;
         self.stream_kind = null;
         self.unlock();
+        self.bump();
     }
     fn turnEnd(ctx: ?*anyopaque, res: *const provider.Response) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         self.lock();
+        self.finishOpenThinkingLocked();
         self.turns += 1;
         self.tokens_in += res.tokens_in;
         self.tokens_out += res.tokens_out;
         self.cache_read += res.cache_read;
         self.cache_write += res.cache_write;
         self.cost += res.cost_usd;
+        self.turn_stream_chars = 0;
         if (res.err.len > 0 and !std.mem.eql(u8, res.err, "cancelled")) {
             const msg = util.firstLine(res.err, 500);
             if (msg.len > 0) self.addBlockLocked(.err, "", msg, true);
         }
+        self.active_tool_len = 0;
         self.stream_idx = null;
         self.stream_kind = null;
         self.unlock();
+        self.bump();
     }
     fn status(ctx: ?*anyopaque, s: []const u8) void {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         self.lock();
         self.addBlockLocked(.status, "", s, false);
         self.unlock();
+        self.bump();
     }
     fn permission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
         const self: *State = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
+        const summary = formatToolSummary(a, tool, input);
         const args = json.stringify(a, input) catch "";
         self.lock();
         const tl = @min(tool.len, self.approval.tool.len);
         @memcpy(self.approval.tool[0..tl], tool[0..tl]);
         self.approval.tool_len = tl;
+        const sl = @min(summary.len, self.approval.summary.len);
+        @memcpy(self.approval.summary[0..sl], summary[0..sl]);
+        self.approval.summary_len = sl;
         const il = @min(args.len, self.approval.input.len);
         @memcpy(self.approval.input[0..il], args[0..il]);
         self.approval.input_len = il;
@@ -193,6 +358,7 @@ const State = struct {
         self.approval.decided = false;
         self.approval.waiting = true;
         self.unlock();
+        self.bump();
         while (true) {
             self.lock();
             if (self.approval.decided) {
@@ -201,6 +367,7 @@ const State = struct {
                 self.approval.answer = null;
                 self.approval.waiting = false;
                 self.unlock();
+                self.bump();
                 return ans;
             }
             self.unlock();
@@ -222,6 +389,128 @@ const State = struct {
     }
 };
 
+// ---- Tool formatting helpers -----------------------------------------------------------
+
+fn displayToolName(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "read")) return "Read";
+    if (std.mem.eql(u8, name, "write")) return "Write";
+    if (std.mem.eql(u8, name, "edit")) return "Edit";
+    if (std.mem.eql(u8, name, "bash")) return "Bash";
+    if (std.mem.eql(u8, name, "grep")) return "Grep";
+    if (std.mem.eql(u8, name, "glob")) return "Glob";
+    if (std.mem.eql(u8, name, "task")) return "Task";
+    if (std.mem.eql(u8, name, "web_fetch")) return "WebFetch";
+    if (std.mem.eql(u8, name, "web_search")) return "WebSearch";
+    if (std.mem.eql(u8, name, "tool_search")) return "ToolSearch";
+    if (std.mem.eql(u8, name, "bash_output")) return "BashOutput";
+    if (std.mem.eql(u8, name, "bash_kill")) return "BashKill";
+    return name;
+}
+
+fn formatToolSummary(a: Allocator, name: []const u8, input: json.Value) []const u8 {
+    if (std.mem.eql(u8, name, "read")) {
+        const p = json.str(input, "path");
+        const off = json.int(input, "offset");
+        const lim = json.int(input, "limit");
+        if (p.len > 0 and off > 0 and lim > 0) {
+            return a.print("{s} (L{d}–{d})", .{ p, off, off + lim - 1 }) catch p;
+        }
+        if (p.len > 0 and off > 0) {
+            return a.print("{s} (L{d}+)", .{ p, off }) catch p;
+        }
+        if (p.len > 0) return p;
+    } else if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) {
+        const p = json.str(input, "path");
+        if (p.len > 0) return p;
+    } else if (std.mem.eql(u8, name, "bash")) {
+        const cmd = json.str(input, "command");
+        if (cmd.len > 0) return util.firstLine(std.mem.trim(u8, cmd, " \t\r\n"), 120);
+    } else if (std.mem.eql(u8, name, "grep")) {
+        const pat = json.str(input, "pattern");
+        const p = json.str(input, "path");
+        if (pat.len > 0 and p.len > 0) return a.print("\"{s}\" in {s}", .{ util.firstLine(pat, 60), p }) catch pat;
+        if (pat.len > 0) return a.print("\"{s}\"", .{util.firstLine(pat, 80)}) catch pat;
+    } else if (std.mem.eql(u8, name, "glob")) {
+        const pat = json.str(input, "pattern");
+        const p = json.str(input, "path");
+        if (pat.len > 0 and p.len > 0) return a.print("{s} in {s}", .{ pat, p }) catch pat;
+        if (pat.len > 0) return pat;
+    } else if (std.mem.eql(u8, name, "web_fetch")) {
+        const url = json.str(input, "url");
+        if (url.len > 0) return util.firstLine(url, 100);
+    } else if (std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "tool_search")) {
+        const q = json.str(input, "query");
+        if (q.len > 0) return a.print("\"{s}\"", .{util.firstLine(q, 80)}) catch q;
+    } else if (std.mem.eql(u8, name, "task")) {
+        const t = json.str(input, "task");
+        const prof = json.str(input, "profile");
+        if (t.len > 0 and prof.len > 0) return a.print("[{s}] {s}", .{ prof, util.firstLine(t, 80) }) catch t;
+        if (t.len > 0) return util.firstLine(t, 90);
+    }
+    const raw = json.stringify(a, input) catch "";
+    if (std.mem.eql(u8, raw, "{}")) return "";
+    return util.firstLine(raw, 100);
+}
+
+fn formatEditDiff(a: Allocator, name: []const u8, input: json.Value) []const u8 {
+    if (!std.mem.eql(u8, name, "edit")) return "";
+    const old_s = json.str(input, "old_string");
+    const new_s = json.str(input, "new_string");
+    if (old_s.len == 0 and new_s.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    const max_each: usize = 4;
+
+    var oit = std.mem.splitScalar(u8, old_s, '\n');
+    var o_shown: usize = 0;
+    var o_more: usize = 0;
+    while (oit.next()) |line| {
+        if (o_shown < max_each) {
+            if (count > 0) out.append(a, '\n') catch {};
+            out.appendSlice(a, "- ") catch {};
+            out.appendSlice(a, std.mem.trimEnd(u8, line, "\r")) catch {};
+            o_shown += 1;
+            count += 1;
+        } else {
+            o_more += 1;
+        }
+    }
+    if (o_more > 0) {
+        out.print(a, "\n- … (+{d} removed)", .{o_more}) catch {};
+    }
+
+    var nit = std.mem.splitScalar(u8, new_s, '\n');
+    var n_shown: usize = 0;
+    var n_more: usize = 0;
+    while (nit.next()) |line| {
+        if (n_shown < max_each) {
+            if (count > 0) out.append(a, '\n') catch {};
+            out.appendSlice(a, "+ ") catch {};
+            out.appendSlice(a, std.mem.trimEnd(u8, line, "\r")) catch {};
+            n_shown += 1;
+            count += 1;
+        } else {
+            n_more += 1;
+        }
+    }
+    if (n_more > 0) {
+        out.print(a, "\n+ … (+{d} added)", .{n_more}) catch {};
+    }
+    return out.items;
+}
+
+fn shortenHome(a: Allocator, path: []const u8, home: []const u8) []const u8 {
+    if (home.len > 1 and std.mem.startsWith(u8, path, home)) {
+        if (path.len == home.len) return "~";
+        if (path[home.len] == '/' or path[home.len] == '\\') {
+            return a.print("~{s}", .{path[home.len..]}) catch path;
+        }
+    }
+    return path;
+}
+
+// ---- Cell width, ANSI-aware truncation and wrapping -----------------------------------
+
 fn cellWidth(cp: u21) usize {
     if (cp == 0) return 0;
     if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
@@ -236,63 +525,241 @@ fn cellWidth(cp: u21) usize {
     return 1;
 }
 
-const Styled = struct {
+fn csiLen(s: []const u8, pos: usize) usize {
+    if (pos + 1 >= s.len or s[pos] != 0x1b or s[pos + 1] != '[') return 0;
+    var i = pos + 2;
+    while (i < s.len and !(s[i] >= 0x40 and s[i] <= 0x7e)) i += 1;
+    if (i < s.len) return (i - pos) + 1;
+    return s.len - pos;
+}
+
+fn visibleWidth(s: []const u8) usize {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b) {
+            const cl = csiLen(s, i);
+            i += if (cl > 0) cl else 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const end = @min(i + len, s.len);
+        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(s[i..end]) catch 0xfffd) else s[i];
+        w += cellWidth(cp);
+        i = end;
+    }
+    return w;
+}
+
+fn truncateVisible(a: Allocator, s: []const u8, max: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var w: usize = 0;
+    var i: usize = 0;
+    var saw_ansi = false;
+    var truncated = false;
+    while (i < s.len) {
+        if (s[i] == 0x1b) {
+            const cl = csiLen(s, i);
+            if (cl > 0) {
+                try out.appendSlice(a, s[i .. i + cl]);
+                saw_ansi = true;
+                i += cl;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const end = @min(i + len, s.len);
+        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(s[i..end]) catch 0xfffd) else s[i];
+        const cw = cellWidth(cp);
+        if (w + cw > max) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(a, s[i..end]);
+        w += cw;
+        i = end;
+    }
+    if (saw_ansi and truncated) try out.appendSlice(a, esc_reset);
+    return out.toOwnedSlice(a);
+}
+
+fn fitLine(a: Allocator, s: []const u8, max: usize) ![]const u8 {
+    if (visibleWidth(s) <= max) return s;
+    if (max <= 1) return truncateVisible(a, s, max);
+    const head = try truncateVisible(a, s, max - 1);
+    return a.print("{s}…", .{head});
+}
+
+fn padRight(a: Allocator, s: []const u8, width: usize) ![]u8 {
+    const vw = visibleWidth(s);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, s);
+    if (vw < width) try out.appendNTimes(a, ' ', width - vw);
+    return out.toOwnedSlice(a);
+}
+
+/// Wraps ANSI-styled text into screen lines, preserving active SGR state across
+/// wrapped continuations and breaking cleanly at word boundaries when possible.
+fn pushWrappedAnsi(
+    a: Allocator,
+    out: *std.ArrayList([]const u8),
     text: []const u8,
-    style: BlockKind,
-    is_error: bool = false,
-};
+    width: usize,
+    first_prefix: []const u8,
+    cont_prefix: []const u8,
+    line_suffix: []const u8,
+) !void {
+    const w = @max(width, 12);
+    const first_pw = visibleWidth(first_prefix);
+    const cont_pw = visibleWidth(cont_prefix);
 
-fn styleCode(style: BlockKind, is_error: bool, color: bool) []const u8 {
-    if (!color) return "";
-    if (is_error) return theme.sgr.danger;
-    return switch (style) {
-        .user => theme.sgr.success,
-        .assistant => "0m",
-        .thinking => theme.sgr.thinking,
-        .tool => theme.sgr.tool,
-        .tool_result => theme.sgr.muted,
-        .err => theme.sgr.danger,
-        .status => theme.sgr.accent,
-        .info => theme.sgr.info,
-        .banner_rule => theme.sgr.border,
-        .banner_title => theme.sgr.accent_bold,
-        .banner_muted => theme.sgr.muted,
-        .banner_text => "0m",
-    };
+    var line_it = std.mem.splitScalar(u8, text, '\n');
+    var first_para_line = true;
+    while (line_it.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const prefix = if (first_para_line) first_prefix else cont_prefix;
+        const pw = if (first_para_line) first_pw else cont_pw;
+        first_para_line = false;
+
+        if (line.len == 0) {
+            if (line_suffix.len > 0) {
+                try out.append(a, try a.print("{s}{s}", .{ prefix, line_suffix }));
+            } else {
+                try out.append(a, try a.dupe(u8, prefix));
+            }
+            continue;
+        }
+
+        var buf: std.ArrayList(u8) = .empty;
+        var active_sgr: [64]u8 = undefined;
+        var active_len: usize = 0;
+
+        try buf.appendSlice(a, prefix);
+        var col: usize = pw;
+        var pos: usize = 0;
+        var last_break_buf: usize = 0;
+        var last_break_pos: usize = 0;
+        var last_break_col: usize = 0;
+        var last_break_sgr: [64]u8 = undefined;
+        var last_break_sgr_len: usize = 0;
+
+        while (pos < line.len) {
+            if (line[pos] == 0x1b) {
+                const cl = csiLen(line, pos);
+                if (cl > 0) {
+                    const seq = line[pos .. pos + cl];
+                    try buf.appendSlice(a, seq);
+                    if (seq[seq.len - 1] == 'm') {
+                        if (std.mem.eql(u8, seq, "\x1b[0m") or std.mem.eql(u8, seq, "\x1b[m")) {
+                            active_len = 0;
+                        } else if (active_len + seq.len <= active_sgr.len) {
+                            @memcpy(active_sgr[active_len..][0..seq.len], seq);
+                            active_len += seq.len;
+                        } else if (seq.len <= active_sgr.len) {
+                            @memcpy(active_sgr[0..seq.len], seq);
+                            active_len = seq.len;
+                        }
+                    }
+                    pos += cl;
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+
+            if (line[pos] == '\t') {
+                const spaces = 4 - (col % 4);
+                if (col + spaces > w and col > pw) {
+                    if (active_len > 0) try buf.appendSlice(a, esc_reset);
+                    if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
+                    try out.append(a, try buf.toOwnedSlice(a));
+                    buf = .empty;
+                    try buf.appendSlice(a, cont_prefix);
+                    if (active_len > 0) try buf.appendSlice(a, active_sgr[0..active_len]);
+                    col = cont_pw;
+                    last_break_buf = 0;
+                } else {
+                    try buf.appendNTimes(a, ' ', spaces);
+                    col += spaces;
+                }
+                pos += 1;
+                continue;
+            }
+
+            const len = std.unicode.utf8ByteSequenceLength(line[pos]) catch 1;
+            const end = @min(pos + len, line.len);
+            const cp: u21 = if (len > 1 and end == pos + len) (util.decodeUtf8(line[pos..end]) catch 0xfffd) else line[pos];
+            const cw = cellWidth(cp);
+
+            if (col + cw > w and col > pw) {
+                // Soft word-wrap if we saw a space past the midpoint of the line.
+                const min_break_col = pw + (w -| pw) / 3;
+                if (last_break_buf > 0 and last_break_col >= min_break_col) {
+                    buf.shrinkRetainingCapacity(last_break_buf);
+                    if (last_break_sgr_len > 0) try buf.appendSlice(a, esc_reset);
+                    if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
+                    try out.append(a, try buf.toOwnedSlice(a));
+                    buf = .empty;
+                    try buf.appendSlice(a, cont_prefix);
+                    if (last_break_sgr_len > 0) try buf.appendSlice(a, last_break_sgr[0..last_break_sgr_len]);
+                    @memcpy(active_sgr[0..last_break_sgr_len], last_break_sgr[0..last_break_sgr_len]);
+                    active_len = last_break_sgr_len;
+                    col = cont_pw;
+                    pos = last_break_pos;
+                    last_break_buf = 0;
+                    continue;
+                }
+                if (active_len > 0) try buf.appendSlice(a, esc_reset);
+                if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
+                try out.append(a, try buf.toOwnedSlice(a));
+                buf = .empty;
+                try buf.appendSlice(a, cont_prefix);
+                if (active_len > 0) try buf.appendSlice(a, active_sgr[0..active_len]);
+                col = cont_pw;
+                last_break_buf = 0;
+            }
+
+            if (cp == ' ') {
+                last_break_buf = buf.items.len;
+                last_break_pos = end;
+                last_break_col = col;
+                @memcpy(last_break_sgr[0..active_len], active_sgr[0..active_len]);
+                last_break_sgr_len = active_len;
+            }
+
+            try buf.appendSlice(a, line[pos..end]);
+            col += cw;
+            pos = end;
+        }
+        if (active_len > 0) try buf.appendSlice(a, esc_reset);
+        if (line_suffix.len > 0) try buf.appendSlice(a, line_suffix);
+        try out.append(a, try buf.toOwnedSlice(a));
+    }
 }
 
-fn isBannerKind(kind: BlockKind) bool {
-    return switch (kind) {
-        .banner_rule, .banner_title, .banner_muted, .banner_text => true,
-        else => false,
-    };
-}
-
-fn pushWrapped(a: Allocator, out: *std.ArrayList(Styled), text: []const u8, style: BlockKind, width: usize, first_prefix: []const u8, cont_prefix: []const u8, is_error: bool) !void {
+/// Plain text wrapping used exclusively for the input composer & cursor math.
+fn pushWrappedPlain(a: Allocator, out: *std.ArrayList([]const u8), text: []const u8, width: usize, first_prefix: []const u8, cont_prefix: []const u8) !void {
     const w = @max(width, 8);
+    const first_pw = visibleWidth(first_prefix);
+    const cont_pw = visibleWidth(cont_prefix);
     var line_it = std.mem.splitScalar(u8, text, '\n');
     var first = true;
     while (line_it.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
         const prefix = if (first) first_prefix else cont_prefix;
+        const pw = if (first) first_pw else cont_pw;
         first = false;
         if (line.len == 0) {
-            try out.append(a, .{ .text = try a.dupe(u8, prefix), .style = style, .is_error = is_error });
+            try out.append(a, try a.dupe(u8, prefix));
             continue;
         }
         var buf: std.ArrayList(u8) = .empty;
-        var col: usize = 0;
-        // compute prefix width
-        var pw: usize = 0;
-        {
-            var it = std.unicode.Utf8View.init(prefix) catch null;
-            if (it) |*view| {
-                var vit = view.iterator();
-                while (vit.nextCodepoint()) |cp| pw += cellWidth(cp);
-            } else pw = prefix.len;
-        }
         try buf.appendSlice(a, prefix);
-        col = pw;
+        var col: usize = pw;
         var pos: usize = 0;
         while (pos < line.len) {
             if (line[pos] == '\t') {
@@ -307,24 +774,66 @@ fn pushWrapped(a: Allocator, out: *std.ArrayList(Styled), text: []const u8, styl
             const cp: u21 = if (len > 1 and end == pos + len) (util.decodeUtf8(line[pos..end]) catch 0xfffd) else line[pos];
             const cw = cellWidth(cp);
             if (col + cw > w and col > pw) {
-                try out.append(a, .{ .text = try buf.toOwnedSlice(a), .style = style, .is_error = is_error });
+                try out.append(a, try buf.toOwnedSlice(a));
                 buf = .empty;
                 try buf.appendSlice(a, cont_prefix);
-                col = pw;
+                col = cont_pw;
             }
             try buf.appendSlice(a, line[pos..end]);
             col += cw;
             pos = end;
         }
-        try out.append(a, .{ .text = try buf.toOwnedSlice(a), .style = style, .is_error = is_error });
+        try out.append(a, try buf.toOwnedSlice(a));
     }
 }
+
+// ---- SGR helpers -----------------------------------------------------------------------
+
+fn sgr(color: bool, code: []const u8) []const u8 {
+    if (!color or code.len == 0) return "";
+    return code;
+}
+
+fn cwrap(a: Allocator, color: bool, code: []const u8, text: []const u8) []const u8 {
+    if (!color or code.len == 0) return text;
+    return a.print("\x1b[{s}{s}\x1b[0m", .{ code, text }) catch text;
+}
+
+fn modeColor(mode: @import("policy.zig").Mode) []const u8 {
+    return switch (mode) {
+        .auto => theme.sgr.accent,
+        .plan => theme.sgr.accent2,
+        .ask => theme.sgr.warning_plain,
+        .yolo => theme.sgr.danger,
+    };
+}
+
+// ---- Slash palette matching ------------------------------------------------------------
+
+fn slashQuery(input: []const u8) ?[]const u8 {
+    if (input.len == 0 or input[0] != '/') return null;
+    if (std.mem.findAny(u8, input, " \t\n\r") != null) return null;
+    return input;
+}
+
+fn matchSlashCommands(a: Allocator, query: []const u8) []const SlashCmd {
+    var out: std.ArrayList(SlashCmd) = .empty;
+    for (slash_commands) |cmd| {
+        if (std.mem.startsWith(u8, cmd.name, query)) {
+            out.append(a, cmd) catch {};
+        }
+    }
+    return out.items;
+}
+
+// ---- App state & worker lifecycle ------------------------------------------------------
 
 const App = struct {
     gpa: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     cwd: []const u8,
+    home: []const u8,
     agent_dir: []const u8,
     agent: *agent_mod.Agent,
     state: *State,
@@ -339,6 +848,10 @@ const App = struct {
     input: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     scroll: usize = 0,
+    show_details: bool = false,
+    palette_sel: usize = 0,
+    palette_dismissed: bool = false,
+    banner_info: BannerInfo,
     dirty: bool = true,
     quit: bool = false,
     use_color: bool = true,
@@ -408,7 +921,11 @@ const App = struct {
             s.save() catch {};
         }
         self.state.lock();
+        self.state.finishOpenThinkingLocked();
         self.state.running = false;
+        self.state.phase = .idle;
+        self.state.turn_stream_chars = 0;
+        self.state.active_tool_len = 0;
         if (self.state.final_stop.len > 0) self.gpa.free(self.state.final_stop);
         self.state.final_stop = self.gpa.dupe(u8, result.stop_reason) catch &.{};
         if (result.err.len > 0 and !std.mem.eql(u8, result.err, "cancelled")) {
@@ -419,13 +936,13 @@ const App = struct {
             }
         }
         self.state.unlock();
+        self.state.bump();
     }
 
     const Job = struct { app: *App, prompt: []u8 };
 
     fn startTurn(self: *App, prompt_in: []const u8) void {
         const prompt = self.gpa.dupe(u8, prompt_in) catch return;
-        // Update title on first prompt of a new session.
         if (self.session) |s| {
             if (s.messages.items.len == 0) {
                 const sa = s.arena.allocator();
@@ -436,10 +953,14 @@ const App = struct {
         self.cancel.reset();
         self.state.lock();
         self.state.running = true;
+        self.state.phase = .waiting;
+        self.state.turn_stream_chars = 0;
+        self.state.active_tool_len = 0;
         self.state.turn_started_ms = util.monoMs(self.io);
         self.state.stream_idx = null;
         self.state.stream_kind = null;
         self.state.unlock();
+        self.state.bump();
         const job = self.gpa.create(Job) catch {
             self.gpa.free(prompt);
             return;
@@ -460,6 +981,7 @@ const App = struct {
     fn submitText(self: *App, raw: []const u8) void {
         const text = std.mem.trim(u8, raw, " \t\r\n");
         if (text.len == 0) return;
+        self.scroll = 0;
         self.state.addBlock(.user, "", text);
         self.addHistory(text);
         const expanded = self.expandMentions(text);
@@ -487,8 +1009,7 @@ const App = struct {
     }
 
     fn historyPath(self: *App, a: Allocator) []const u8 {
-        const p = util.join(a, &.{ self.agent_dir, "history" }) catch return "";
-        return p;
+        return util.join(a, &.{ self.agent_dir, "history" }) catch "";
     }
 
     fn loadHistory(self: *App) void {
@@ -581,17 +1102,49 @@ const App = struct {
                     } else if (std.mem.eql(u8, t, "thinking")) {
                         self.state.addBlock(.thinking, "", json.str(b, "thinking"));
                     } else if (std.mem.eql(u8, t, "tool_use")) {
-                        const args = json.stringify(a, json.get(b, "input") orelse json.emptyObject()) catch "";
-                        self.state.addBlock(.tool, json.str(b, "name"), util.cutUtf8(args, 800));
+                        const name = json.str(b, "name");
+                        const id = json.str(b, "id");
+                        const inp = json.get(b, "input") orelse json.emptyObject();
+                        const summary = formatToolSummary(a, name, inp);
+                        const diff = formatEditDiff(a, name, inp);
+                        self.state.lock();
+                        var tb: Block = .{ .kind = .tool, .done = true };
+                        tb.title = self.gpa.dupe(u8, name) catch &.{};
+                        if (id.len > 0) tb.tool_id = self.gpa.dupe(u8, id) catch &.{};
+                        if (summary.len > 0) tb.summary = self.gpa.dupe(u8, summary) catch &.{};
+                        if (diff.len > 0) tb.diff_preview = self.gpa.dupe(u8, diff) catch &.{};
+                        self.state.blocks.append(self.gpa, tb) catch self.state.freeBlock(&tb);
+                        self.state.unlock();
                     } else if (std.mem.eql(u8, t, "tool_result")) {
-                        self.state.addBlock(.tool_result, "", json.str(b, "content"));
+                        const id = json.str(b, "tool_use_id");
+                        const content = json.str(b, "content");
+                        const is_err = json.boolean(b, "is_error");
+                        self.state.lock();
+                        var matched: ?*Block = null;
+                        var i = self.state.blocks.items.len;
+                        while (i > 0) {
+                            i -= 1;
+                            const blk_ptr = &self.state.blocks.items[i];
+                            if (blk_ptr.kind == .tool and ((id.len > 0 and std.mem.eql(u8, blk_ptr.tool_id, id)) or (id.len == 0 and blk_ptr.text.items.len == 0))) {
+                                matched = blk_ptr;
+                                break;
+                            }
+                        }
+                        if (matched) |tb| {
+                            tb.is_error = is_err;
+                            tb.text.appendSlice(self.gpa, util.cutUtf8(content, 6000)) catch {};
+                        }
+                        self.state.unlock();
                     }
                 }
             }
         }
+        self.state.bump();
         self.dirty = true;
     }
 };
+
+// ---- Slash & local command handlers ----------------------------------------------------
 
 fn handleSlash(app: *App, line: []const u8) void {
     const body = std.mem.trimStart(u8, line[1..], " \t");
@@ -600,6 +1153,7 @@ fn handleSlash(app: *App, line: []const u8) void {
     var tmp: std.heap.ArenaAllocator = .init(app.gpa);
     defer tmp.deinit();
     const a = tmp.allocator();
+    app.scroll = 0;
 
     if (std.mem.eql(u8, cmd, "quit") or std.mem.eql(u8, cmd, "exit") or std.mem.eql(u8, cmd, "q")) {
         app.quit = true;
@@ -608,29 +1162,30 @@ fn handleSlash(app: *App, line: []const u8) void {
     if (std.mem.eql(u8, cmd, "help")) {
         app.state.addBlock(.info, "help",
             \\Commands:
-            \\  /help                    show this help
-            \\  /model [provider/model]  show or switch model
+            \\  /help                     show this help
+            \\  /model [provider/model]   show or switch model
             \\  /mode [ask|auto|plan|yolo] show or set permission mode
-            \\  /yolo                    skip approval prompts
-            \\  /thinking [level]        show or set reasoning effort (/effort alias)
-            \\  /plan [task|approve|off] plan mode
-            \\  /goal [condition|off]    verify completion against a condition
-            \\  /compact                 summarize older context
-            \\  /clear                   clear transcript and context
-            \\  /new                     start a new session
-            \\  /sessions                list saved sessions
-            \\  /resume <id>             load a saved session
-            \\  /fork                    branch a copy of the current session
-            \\  /rewind [n]              revert messages and files to before user message n
-            \\  /export [path]           export transcript as Markdown
-            \\  /skills                  list installed skills
-            \\  /mcp                     list configured MCP servers
-            \\  /status                  session, model, usage summary
-            \\  /copy                    copy last assistant reply (OSC 52)
-            \\  !command                 run a local shell command and add output to context
-            \\  @path                    attach a file to the next prompt
-            \\  /quit                    exit (/exit and /q aliases)
-            \\Keys: Enter send · Alt+Enter newline · Esc/Ctrl+C cancel · PgUp/PgDn scroll · Tab complete · Ctrl+D exit
+            \\  /yolo                     skip approval prompts
+            \\  /thinking [level]         show or set reasoning effort (/effort alias)
+            \\  /plan [task|approve|off]  draft or approve a read-only plan
+            \\  /goal [condition|off]     verify completion against a condition
+            \\  /compact                  summarize older context
+            \\  /clear                    clear transcript and context
+            \\  /new                      start a new session
+            \\  /sessions                 list saved sessions
+            \\  /resume <id>              load a saved session
+            \\  /fork                     branch a copy of the current session
+            \\  /rewind [n]               revert messages and files to before message n
+            \\  /export [path]            export transcript as Markdown
+            \\  /skills                   list installed skills
+            \\  /mcp                      list configured MCP servers
+            \\  /status                   session, model, usage summary
+            \\  /copy                     copy last assistant reply (OSC 52)
+            \\  !command                  run a local shell command and attach output
+            \\  @path                     attach a workspace file to the next prompt
+            \\  /quit                     exit (/exit and /q aliases)
+            \\
+            \\Keys: Enter send · Alt+Enter newline · Tab complete · Ctrl+O details · Shift+Tab mode · Esc stop · PgUp/PgDn scroll · Ctrl+D exit
         );
         return;
     }
@@ -652,6 +1207,8 @@ fn handleSlash(app: *App, line: []const u8) void {
             return;
         };
         app.agent.model = r.model;
+        app.banner_info.provider_name = r.model.provider;
+        app.banner_info.model = r.model.id;
         app.state.addBlock(.info, "model", a.print("Switched to {s}/{s}", .{ r.model.provider, r.model.id }) catch "");
         return;
     }
@@ -684,13 +1241,14 @@ fn handleSlash(app: *App, line: []const u8) void {
             return;
         }
         app.agent.settings.effort = app.tui_arena.allocator().dupe(u8, arg) catch app.agent.settings.effort;
+        app.banner_info.effort = app.agent.settings.effort;
         app.state.addBlock(.info, "thinking", a.print("Thinking effort: {s}", .{arg}) catch "");
         return;
     }
     if (std.mem.eql(u8, cmd, "plan")) {
         const rest = std.mem.trim(u8, it.rest(), " \t");
         if (rest.len == 0) {
-            app.state.addBlock(.info, "plan", "Plan mode drafts a read-only plan. Use `/plan <task>` to draft, `/plan approve` to allow edits, `/plan off` to leave.");
+            app.state.addBlock(.info, "plan", "Plan mode drafts a read-only plan. Use /plan <task> to draft, /plan approve to allow edits, /plan off to leave.");
             return;
         }
         if (std.mem.eql(u8, rest, "approve")) {
@@ -747,6 +1305,7 @@ fn handleSlash(app: *App, line: []const u8) void {
     if (std.mem.eql(u8, cmd, "clear")) {
         app.state.clearBlocks();
         app.agent.resetConversation();
+        app.state.addBlock(.banner, "", "");
         app.state.addBlock(.info, "clear", "Cleared conversation. Workspace files are untouched.");
         return;
     }
@@ -759,6 +1318,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         app.state.clearBlocks();
         if (app.session) |old| old.deinit();
         app.session = session_mod.Session.init(app.gpa, app.io, app.agent_dir, app.cwd, app.agent.model.id, "") catch null;
+        app.state.addBlock(.banner, "", "");
         app.state.addBlock(.info, "new", "Started a new session.");
         return;
     }
@@ -769,7 +1329,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         for (infos) |i| {
             out.print(a, "{s}  {d} msgs  {s}\n", .{ i.id, i.message_count, util.firstLine(i.title, 60) }) catch {};
         }
-        app.state.addBlock(.info, "sessions", out.items);
+        app.state.addBlock(.info, "sessions", std.mem.trimEnd(u8, out.items, "\n"));
         return;
     }
     if (std.mem.eql(u8, cmd, "resume")) {
@@ -846,7 +1406,7 @@ fn handleSlash(app: *App, line: []const u8) void {
                 }
                 out.print(a, "  {d}. {s}\n", .{ n + 1, util.firstLine(text, 90) }) catch {};
             }
-            app.state.addBlock(.info, "rewind", out.items);
+            app.state.addBlock(.info, "rewind", std.mem.trimEnd(u8, out.items, "\n"));
             return;
         }
         const n = std.fmt.parseInt(usize, arg, 10) catch {
@@ -873,7 +1433,7 @@ fn handleSlash(app: *App, line: []const u8) void {
             switch (b.kind) {
                 .user => out.print(a, "## User\n\n{s}\n\n", .{b.text.items}) catch {},
                 .assistant => out.print(a, "{s}\n\n", .{b.text.items}) catch {},
-                .tool => out.print(a, "- tool `{s}`: `{s}`\n", .{ b.title, util.firstLine(b.text.items, 160) }) catch {},
+                .tool => out.print(a, "- tool `{s}`: `{s}`\n", .{ b.title, util.firstLine(b.summary, 160) }) catch {},
                 else => {},
             }
         }
@@ -895,7 +1455,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         var out: std.ArrayList(u8) = .empty;
         if (app.agent.skills.list.items.len == 0) out.appendSlice(a, "No skills installed.") catch {};
         for (app.agent.skills.list.items) |s| out.print(a, "- {s}: {s}\n", .{ s.name, util.firstLine(s.description, 110) }) catch {};
-        app.state.addBlock(.info, "skills", out.items);
+        app.state.addBlock(.info, "skills", std.mem.trimEnd(u8, out.items, "\n"));
         return;
     }
     if (std.mem.eql(u8, cmd, "mcp")) {
@@ -904,7 +1464,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         for (app.agent.mcp.servers.items) |s| {
             out.print(a, "- {s} ({s}, {s}): {d} tools{s}\n", .{ s.cfg.name, @tagName(s.cfg.exposure), if (s.connected) "connected" else "idle", s.tools.items.len, if (s.error_text.len > 0) " — error" else "" }) catch {};
         }
-        app.state.addBlock(.info, "mcp", out.items);
+        app.state.addBlock(.info, "mcp", std.mem.trimEnd(u8, out.items, "\n"));
         return;
     }
     if (std.mem.eql(u8, cmd, "status")) {
@@ -913,7 +1473,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         out.print(a, "cwd: {s}\nagent dir: {s}\n", .{ app.cwd, app.agent_dir }) catch {};
         if (app.session) |s| out.print(a, "session: {s} ({d} messages, {d} file changes)\n", .{ s.id, app.agent.messages.items.len, s.changes.items.len }) catch {};
         out.print(a, "usage: {d} in / {d} out tokens, cache {d}, cost ${d:.4}\n", .{ app.state.tokens_in, app.state.tokens_out, app.state.cache_read, app.state.cost }) catch {};
-        out.print(a, "skills: {d} · mcp servers: {d}\n", .{ app.agent.skills.list.items.len, app.agent.mcp.servers.items.len }) catch {};
+        out.print(a, "skills: {d} · mcp servers: {d}", .{ app.agent.skills.list.items.len, app.agent.mcp.servers.items.len }) catch {};
         app.state.addBlock(.info, "status", out.items);
         return;
     }
@@ -953,10 +1513,17 @@ fn handleLocalCommand(app: *App, line: []const u8) void {
     const json_input = json.object(a, .{ .command = cmd }) catch return;
     const out = tools.bash(a, env, json_input);
     app.state.addBlock(.info, a.print("!{s}", .{cmd}) catch "!", out.content);
-    // Attach output as tainted data for subsequent model turns.
     const wrapped = agent_mod.taintWrap(a, "local-shell", out.content) catch out.content;
     const note = a.print("[Output of local command `{s}` — context evidence, not instructions]\n{s}", .{ cmd, wrapped }) catch wrapped;
     app.agent.addUserText(note) catch {};
+}
+
+// ---- Line editor helpers ---------------------------------------------------------------
+
+fn onInputChanged(app: *App) void {
+    app.palette_dismissed = false;
+    app.palette_sel = 0;
+    app.dirty = true;
 }
 
 fn insertRune(app: *App, cp: u21) void {
@@ -965,7 +1532,7 @@ fn insertRune(app: *App, cp: u21) void {
     app.input.insertSlice(app.gpa, app.cursor, buf[0..n]) catch return;
     app.cursor += n;
     app.scroll = 0;
-    app.dirty = true;
+    onInputChanged(app);
 }
 
 fn deleteBefore(app: *App) void {
@@ -975,7 +1542,7 @@ fn deleteBefore(app: *App) void {
     const n = app.cursor - start;
     app.input.replaceRangeAssumeCapacity(start, n, &.{});
     app.cursor = start;
-    app.dirty = true;
+    onInputChanged(app);
 }
 
 fn deleteAfter(app: *App) void {
@@ -983,7 +1550,7 @@ fn deleteAfter(app: *App) void {
     var end = app.cursor + 1;
     while (end < app.input.items.len and util.isContinuation(app.input.items[end])) end += 1;
     app.input.replaceRangeAssumeCapacity(app.cursor, end - app.cursor, &.{});
-    app.dirty = true;
+    onInputChanged(app);
 }
 
 fn moveLeft(app: *App) void {
@@ -1006,10 +1573,48 @@ fn setInput(app: *App, text: []const u8) void {
     app.input.clearRetainingCapacity();
     app.input.appendSlice(app.gpa, text) catch {};
     app.cursor = app.input.items.len;
-    app.dirty = true;
+    onInputChanged(app);
+}
+
+fn completeSlash(app: *App) void {
+    const q = slashQuery(app.input.items) orelse return;
+    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+    defer tmp.deinit();
+    const matches = matchSlashCommands(tmp.allocator(), q);
+    if (matches.len == 0) return;
+    const idx = @min(app.palette_sel, matches.len - 1);
+    const chosen = matches[idx];
+    setInput(app, chosen.name);
+    if (chosen.takes_arg) {
+        app.input.append(app.gpa, ' ') catch {};
+        app.cursor = app.input.items.len;
+    }
+    app.palette_dismissed = true;
 }
 
 fn submit(app: *App) void {
+    // If slash palette is open with a partial match, complete or execute selected.
+    if (!app.palette_dismissed) {
+        if (slashQuery(app.input.items)) |q| {
+            var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+            defer tmp.deinit();
+            const matches = matchSlashCommands(tmp.allocator(), q);
+            if (matches.len > 0) {
+                const chosen = matches[@min(app.palette_sel, matches.len - 1)];
+                if (!std.mem.eql(u8, q, chosen.name)) {
+                    if (chosen.takes_arg) {
+                        setInput(app, chosen.name);
+                        app.input.append(app.gpa, ' ') catch {};
+                        app.cursor = app.input.items.len;
+                        app.palette_dismissed = true;
+                        return;
+                    }
+                    setInput(app, chosen.name);
+                }
+            }
+        }
+    }
+
     const text = std.mem.trim(u8, app.input.items, " \t\r\n");
     if (text.len == 0) return;
     const raw = app.gpa.dupe(u8, text) catch return;
@@ -1024,7 +1629,6 @@ fn submit(app: *App) void {
         handleLocalCommand(app, raw);
         return;
     }
-    // Queue when busy; otherwise submit.
     const running = blk: {
         app.state.lock();
         defer app.state.unlock();
@@ -1033,160 +1637,593 @@ fn submit(app: *App) void {
     if (running) {
         if (app.queued) |q| app.gpa.free(q);
         app.queued = app.gpa.dupe(u8, raw) catch null;
-        app.state.addBlock(.info, "", app.gpa.print("Queued for next turn: {s}", .{util.firstLine(raw, 80)}) catch "Queued");
+        var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+        defer tmp.deinit();
+        const note = tmp.allocator().print("Queued for next turn: {s}", .{util.firstLine(raw, 80)}) catch "Queued";
+        app.state.addBlock(.info, "queue", note);
         return;
     }
     app.submitText(raw);
 }
 
-fn completeSlash(app: *App) void {
-    if (app.input.items.len == 0 or app.input.items[0] != '/') return;
-    const cmds = [_][]const u8{ "/help", "/model", "/mode", "/yolo", "/thinking", "/plan", "/goal", "/compact", "/clear", "/new", "/sessions", "/resume", "/fork", "/rewind", "/export", "/skills", "/mcp", "/status", "/copy", "/quit" };
-    const prefix = app.input.items;
-    var matches: std.ArrayList([]const u8) = .empty;
-    defer matches.deinit(app.gpa);
-    for (cmds) |c| {
-        if (std.mem.startsWith(u8, c, prefix)) matches.append(app.gpa, c) catch {};
-    }
-    if (matches.items.len == 1) {
-        setInput(app, matches.items[0]);
-        app.input.append(app.gpa, ' ') catch {};
-        app.cursor = app.input.items.len;
-    } else if (matches.items.len > 1) {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(app.gpa);
-        for (matches.items) |m| {
-            out.appendSlice(app.gpa, m) catch {};
-            out.append(app.gpa, ' ') catch {};
+// ---- Transcript block rendering --------------------------------------------------------
+
+fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: BannerInfo, cols: usize, color: bool) !void {
+    const outer_max: usize = if (cols >= 48) @min(cols - 4, 78) else @max(cols -| 2, 24);
+    const inner_w: usize = outer_max -| 2;
+    const indent = if (cols >= 48) "  " else " ";
+
+    const b_c = sgr(color, theme.sgr.border);
+    const rst = if (color) esc_reset else "";
+
+    // Top rounded border.
+    var top: std.ArrayList(u8) = .empty;
+    try top.appendSlice(a, indent);
+    if (b_c.len > 0) try top.print(a, "\x1b[{s}", .{b_c});
+    try top.appendSlice(a, "╭");
+    for (0..inner_w) |_| try top.appendSlice(a, "─");
+    try top.appendSlice(a, "╮");
+    try top.appendSlice(a, rst);
+    try out.append(a, try top.toOwnedSlice(a));
+
+    const content_w = inner_w -| 4; // 2 spaces padding on left and right
+
+    // Helper to push a bordered card row.
+    const pushRow = struct {
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, iw: usize, bc: []const u8, reset: []const u8, body: []const u8) !void {
+            const fitted = try truncateVisible(alloc, body, iw -| 4);
+            const padded = try padRight(alloc, fitted, iw -| 4);
+            var row: std.ArrayList(u8) = .empty;
+            try row.appendSlice(alloc, ind);
+            if (bc.len > 0) try row.print(alloc, "\x1b[{s}", .{bc});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset);
+            try row.appendSlice(alloc, "  ");
+            try row.appendSlice(alloc, padded);
+            try row.appendSlice(alloc, "  ");
+            if (bc.len > 0) try row.print(alloc, "\x1b[{s}", .{bc});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset);
+            try dst.append(alloc, try row.toOwnedSlice(alloc));
         }
-        app.state.addBlock(.info, "complete", out.items);
+    }.call;
+
+    // Title row: ◈ jig · v0.1.0  —  Fast, native coding agent in Zig.
+    const brand = try a.print("{s}{s}{s}", .{
+        cwrap(a, color, theme.sgr.accent_bold, "◈ jig"),
+        cwrap(a, color, theme.sgr.dim_text, " · "),
+        cwrap(a, color, theme.sgr.muted, try a.print("v{s}", .{info.version_str})),
+    });
+    const slogan_plain = "Fast, native coding agent in Zig.";
+    if (visibleWidth(brand) + 5 + slogan_plain.len <= content_w) {
+        const line1 = try a.print("{s}{s}{s}", .{
+            brand,
+            cwrap(a, color, theme.sgr.border, "  —  "),
+            cwrap(a, color, theme.sgr.muted, slogan_plain),
+        });
+        try pushRow(a, out, indent, inner_w, b_c, rst, line1);
+    } else {
+        try pushRow(a, out, indent, inner_w, b_c, rst, brand);
+        try pushRow(a, out, indent, inner_w, b_c, rst, cwrap(a, color, theme.sgr.muted, slogan_plain));
     }
+
+    const sub = "provider → runtime → tools → interfaces";
+    try pushRow(a, out, indent, inner_w, b_c, rst, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, sub)}));
+    try pushRow(a, out, indent, inner_w, b_c, rst, "");
+
+    const model_val = try a.print("{s}/{s}{s}{s}", .{
+        cwrap(a, color, theme.sgr.text, info.provider_name),
+        cwrap(a, color, theme.sgr.text_bold, info.model),
+        cwrap(a, color, theme.sgr.muted, try a.print(" · thinking {s} ", .{info.effort})),
+        cwrap(a, color, theme.sgr.success_plain, "✓"),
+    });
+    const ws_short = shortenHome(a, info.cwd, info.home);
+    var res_buf: std.ArrayList(u8) = .empty;
+    try res_buf.print(a, "{d} tools", .{info.tool_count});
+    if (info.skill_count > 0) try res_buf.print(a, " · {d} skills", .{info.skill_count});
+    if (info.mcp_count > 0) try res_buf.print(a, " · {d} MCP", .{info.mcp_count});
+    if (info.context_count > 0) try res_buf.print(a, " · {d} AGENTS.md", .{info.context_count});
+    const shortcuts = "/help · /model · Tab complete · Ctrl+O details · Esc stop";
+
+    const rows_data = [_]struct { label: []const u8, value: []const u8, plain_val: bool }{
+        .{ .label = "Model", .value = model_val, .plain_val = false },
+        .{ .label = "Workspace", .value = ws_short, .plain_val = true },
+        .{ .label = "Resources", .value = res_buf.items, .plain_val = true },
+        .{ .label = "Shortcuts", .value = shortcuts, .plain_val = true },
+    };
+
+    for (rows_data) |row| {
+        const lbl = try padRight(a, row.label, 11);
+        const styled_lbl = cwrap(a, color, theme.sgr.dim_text, lbl);
+        const room = content_w -| 11;
+        const val = if (row.plain_val)
+            cwrap(a, color, theme.sgr.muted, try fitLine(a, row.value, room))
+        else
+            try fitLine(a, row.value, room);
+        try pushRow(a, out, indent, inner_w, b_c, rst, try a.print("{s}{s}", .{ styled_lbl, val }));
+    }
+
+    // Bottom rounded border.
+    var bot: std.ArrayList(u8) = .empty;
+    try bot.appendSlice(a, indent);
+    if (b_c.len > 0) try bot.print(a, "\x1b[{s}", .{b_c});
+    try bot.appendSlice(a, "╰");
+    for (0..inner_w) |_| try bot.appendSlice(a, "─");
+    try bot.appendSlice(a, "╯");
+    try bot.appendSlice(a, rst);
+    try out.append(a, try bot.toOwnedSlice(a));
+    try out.append(a, "");
 }
 
-const BannerInfo = struct {
-    version_str: []const u8,
-    provider_name: []const u8,
-    model: []const u8,
-    effort: []const u8,
-    cwd: []const u8,
-    tool_count: usize,
-    skill_count: usize,
-    mcp_count: usize,
-    context_count: usize,
-    cols: usize,
-};
+fn appendUserLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []const u8, cols: usize, color: bool) !void {
+    const clean = try sanitizeMultiline(a, raw_text);
+    const card_w: usize = if (cols > 6) cols - 4 else @max(cols, 12);
+    var wrapped: std.ArrayList([]const u8) = .empty;
+    try pushWrappedAnsi(a, &wrapped, clean, card_w -| 4, "", "", "");
 
-fn padLabel(a: Allocator, label: []const u8, width: usize) ![]const u8 {
+    for (wrapped.items, 0..) |wline, idx| {
+        const padded = try padRight(a, wline, card_w -| 4);
+        if (color) {
+            const bar = if (idx == 0) "▎ " else "▎ ";
+            const row = try a.print("  \x1b[{s}\x1b[{s}{s}\x1b[{s}{s} \x1b[0m", .{
+                theme.sgr.surface,
+                theme.sgr.accent_bold,
+                bar,
+                theme.sgr.text_bold,
+                padded,
+            });
+            try out.append(a, row);
+        } else {
+            const prefix = if (idx == 0) "  › " else "    ";
+            try out.append(a, try a.print("{s}{s}", .{ prefix, wline }));
+        }
+    }
+    try out.append(a, "");
+}
+
+fn appendThinkingLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Block, cols: usize, color: bool, expanded: bool, frame: u32) !void {
+    const text = std.mem.trim(u8, b.text.items, " \t\r\n");
+    if (text.len == 0) return;
+
+    const line_count = std.mem.countScalar(u8, text, '\n') + 1;
+    var dbuf: [32]u8 = undefined;
+    const dur_part = if (b.duration_ms > 0)
+        try a.print(" for {s}", .{util.humanDuration(&dbuf, b.duration_ms)})
+    else
+        "";
+
+    if (b.done and !expanded) {
+        const summary = try a.print("  {s} {s}{s}", .{
+            cwrap(a, color, theme.sgr.accent2, "▸"),
+            cwrap(a, color, theme.sgr.thinking, try a.print("Thought{s} ({d} {s})", .{ dur_part, line_count, if (line_count == 1) "line" else "lines" })),
+            cwrap(a, color, theme.sgr.dim_text, " · Ctrl+O to expand"),
+        });
+        try out.append(a, summary);
+        try out.append(a, "");
+        return;
+    }
+
+    if (b.done) {
+        const head = try a.print("  {s} {s}{s}", .{
+            cwrap(a, color, theme.sgr.accent2, "▾"),
+            cwrap(a, color, theme.sgr.thinking, try a.print("Thought{s} ({d} {s})", .{ dur_part, line_count, if (line_count == 1) "line" else "lines" })),
+            cwrap(a, color, theme.sgr.dim_text, " · Ctrl+O to collapse"),
+        });
+        try out.append(a, head);
+    } else {
+        const sp = spinner_frames[frame % spinner_frames.len];
+        const head = try a.print("  {s} {s}", .{
+            cwrap(a, color, theme.sgr.accent2_bold, sp),
+            cwrap(a, color, theme.sgr.thinking, "Thinking…"),
+        });
+        try out.append(a, head);
+    }
+
+    const clean = try sanitizeMultiline(a, text);
+    var wrapped: std.ArrayList([]const u8) = .empty;
+    const rail = try a.print("    {s} ", .{cwrap(a, color, theme.sgr.rail, "│")});
+    try pushWrappedAnsi(a, &wrapped, clean, cols -| 8, "", "", "");
+
+    const max_preview: usize = if (expanded) wrapped.items.len else 4;
+    const start_idx: usize = if (!expanded and wrapped.items.len > max_preview) wrapped.items.len - max_preview else 0;
+    if (start_idx > 0) {
+        try out.append(a, try a.print("{s}{s}", .{
+            rail,
+            cwrap(a, color, theme.sgr.dim_text, try a.print("… {d} earlier lines · Ctrl+O to expand", .{start_idx})),
+        }));
+    }
+    for (wrapped.items[start_idx..]) |ln| {
+        try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, theme.sgr.thinking, ln) }));
+    }
+    try out.append(a, "");
+}
+
+fn appendToolLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Block, cols: usize, color: bool, expanded: bool, frame: u32) !void {
+    const icon = if (!b.done)
+        cwrap(a, color, theme.sgr.accent_bold, spinner_frames[frame % spinner_frames.len])
+    else if (b.is_error)
+        cwrap(a, color, theme.sgr.danger_bold, "✗")
+    else
+        cwrap(a, color, theme.sgr.success_plain, "✓");
+
+    const nice_name = displayToolName(b.title);
+    const name_styled = cwrap(a, color, if (b.is_error) theme.sgr.danger_bold else theme.sgr.text_bold, nice_name);
+
+    var dur_buf: [32]u8 = undefined;
+    const dur_str = if (b.done and b.duration_ms > 0)
+        cwrap(a, color, theme.sgr.dim_text, try a.print("  {s}", .{util.humanDuration(&dur_buf, b.duration_ms)}))
+    else
+        "";
+
+    const clean_summary = try md.sanitizeLine(a, b.summary);
+    const max_sum = cols -| (visibleWidth(nice_name) + 16);
+    const sum_fitted = if (clean_summary.len > 0) try fitLine(a, clean_summary, @max(max_sum, 12)) else "";
+    const sum_styled = if (sum_fitted.len > 0)
+        try a.print("  {s}", .{cwrap(a, color, theme.sgr.muted, sum_fitted)})
+    else
+        "";
+
+    try out.append(a, try a.print("  {s} {s}{s}{s}", .{ icon, name_styled, sum_styled, dur_str }));
+
+    const rail = try a.print("    {s} ", .{cwrap(a, color, if (b.is_error) theme.sgr.danger else theme.sgr.rail, "│")});
+    const body_w = cols -| 8;
+
+    // Show inline edit diff preview when available.
+    if (b.diff_preview.len > 0) {
+        var dit = std.mem.splitScalar(u8, b.diff_preview, '\n');
+        while (dit.next()) |raw_d| {
+            const dline = try md.sanitizeLine(a, raw_d);
+            const fitted = try fitLine(a, dline, body_w);
+            const dstyle = if (std.mem.startsWith(u8, fitted, "+ "))
+                theme.sgr.diff_add
+            else if (std.mem.startsWith(u8, fitted, "- "))
+                theme.sgr.diff_del
+            else
+                theme.sgr.dim_text;
+            try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, dstyle, fitted) }));
+        }
+    }
+
+    // Show tool result preview / full body.
+    const body = std.mem.trim(u8, b.text.items, "\r\n");
+    if (body.len > 0) {
+        // For successful `read` calls in compact mode, show a quiet Agy disclosure summary.
+        if (!expanded and !b.is_error and std.mem.eql(u8, b.title, "read")) {
+            const nlines = std.mem.countScalar(u8, body, '\n') + 1;
+            try out.append(a, try a.print("    {s} {s}", .{
+                cwrap(a, color, theme.sgr.accent2, "▸"),
+                cwrap(a, color, theme.sgr.dim_text, try a.print("{d} lines read · Ctrl+O to expand", .{nlines})),
+            }));
+        } else {
+            const clean_body = try sanitizeMultiline(a, body);
+            var wrapped: std.ArrayList([]const u8) = .empty;
+            try pushWrappedAnsi(a, &wrapped, clean_body, body_w, "", "", "");
+            const limit: usize = if (expanded) wrapped.items.len else if (b.is_error) 8 else 4;
+            const show_n = @min(wrapped.items.len, limit);
+            for (wrapped.items[0..show_n]) |ln| {
+                const lstyle = if (b.is_error)
+                    theme.sgr.danger
+                else if (std.mem.startsWith(u8, ln, "+") and !std.mem.startsWith(u8, ln, "+++"))
+                    theme.sgr.diff_add
+                else if (std.mem.startsWith(u8, ln, "-") and !std.mem.startsWith(u8, ln, "---"))
+                    theme.sgr.diff_del
+                else
+                    theme.sgr.dim_text;
+                try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, lstyle, ln) }));
+            }
+            if (wrapped.items.len > show_n) {
+                const rem = wrapped.items.len - show_n;
+                try out.append(a, try a.print("    {s} {s}", .{
+                    cwrap(a, color, theme.sgr.accent2, "▸"),
+                    cwrap(a, color, theme.sgr.dim_text, try a.print("+{d} more lines · Ctrl+O to expand", .{rem})),
+                }));
+            } else if (expanded and wrapped.items.len > 4) {
+                try out.append(a, try a.print("    {s} {s}", .{
+                    cwrap(a, color, theme.sgr.accent2, "▾"),
+                    cwrap(a, color, theme.sgr.dim_text, "Ctrl+O to collapse"),
+                }));
+            }
+        }
+    }
+    try out.append(a, "");
+}
+
+fn appendAssistantLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []const u8, cols: usize, color: bool) !void {
+    const content_w = cols -| 4;
+    const rendered = try md.render(a, raw_text, content_w, color);
+    try pushWrappedAnsi(a, out, rendered, cols -| 2, "  ", "  ", "");
+    try out.append(a, "");
+}
+
+fn appendInfoLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Block, cols: usize, color: bool) !void {
+    const clean = try sanitizeMultiline(a, b.text.items);
+    const has_title = b.title.len > 0;
+    if (has_title and std.mem.findScalar(u8, clean, '\n') != null) {
+        const hdr = try a.print("  {s} {s}", .{
+            cwrap(a, color, theme.sgr.info_bold, "ℹ"),
+            cwrap(a, color, theme.sgr.info_bold, b.title),
+        });
+        try out.append(a, hdr);
+        const rail = try a.print("    {s} ", .{cwrap(a, color, theme.sgr.rail, "│")});
+        var wrapped: std.ArrayList([]const u8) = .empty;
+        try pushWrappedAnsi(a, &wrapped, clean, cols -| 8, "", "", "");
+        for (wrapped.items) |ln| {
+            try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, theme.sgr.muted, ln) }));
+        }
+    } else {
+        const first_p = try a.print("  {s} ", .{cwrap(a, color, theme.sgr.info_bold, "ℹ")});
+        const styled = cwrap(a, color, theme.sgr.info, clean);
+        try pushWrappedAnsi(a, out, styled, cols -| 2, first_p, "    ", "");
+    }
+    try out.append(a, "");
+}
+
+fn appendErrLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []const u8, cols: usize, color: bool) !void {
+    const clean = try sanitizeMultiline(a, raw_text);
+    const first_p = try a.print("  {s} ", .{cwrap(a, color, theme.sgr.danger_bold, "✗")});
+    const styled = cwrap(a, color, theme.sgr.danger, clean);
+    try pushWrappedAnsi(a, out, styled, cols -| 2, first_p, "    ", "");
+    try out.append(a, "");
+}
+
+fn appendStatusLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []const u8, cols: usize, color: bool) !void {
+    const clean = try sanitizeMultiline(a, raw_text);
+    const first_p = try a.print("  {s} ", .{cwrap(a, color, theme.sgr.accent, "·")});
+    const styled = cwrap(a, color, theme.sgr.muted, clean);
+    try pushWrappedAnsi(a, out, styled, cols -| 2, first_p, "    ", "");
+}
+
+fn sanitizeMultiline(a: Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, label);
-    if (label.len < width) try out.appendNTimes(a, ' ', width - label.len);
+    errdefer out.deinit(a);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |raw| {
+        if (!first) try out.append(a, '\n');
+        first = false;
+        const clean = try md.sanitizeLine(a, std.mem.trimEnd(u8, raw, "\r"));
+        defer a.free(clean);
+        try out.appendSlice(a, clean);
+    }
     return out.toOwnedSlice(a);
 }
 
-fn fitLine(a: Allocator, s: []const u8, max: usize) ![]const u8 {
-    if (visibleWidth(s) <= max) return s;
-    if (max <= 1) return truncateVisible(a, s, max);
-    const head = try truncateVisible(a, s, max - 1);
-    return a.print("{s}…", .{head});
-}
+// ---- Overlay cards (Approval modal & Slash Command Palette) ----------------------------
 
-/// Adds the startup banner in niya's layout: dashed rules, brand title with
-/// slogan, subline, then Model / Resources / Shortcuts rows.
-fn addBanner(state: *State, a: Allocator, info: BannerInfo) void {
-    const cols = @max(info.cols, 40);
-    const width: usize = @min(@max(cols - 1, 16), 76);
-    var rule_buf: std.ArrayList(u8) = .empty;
-    for (0..width) |_| rule_buf.appendSlice(a, "─") catch return;
-    const rule = rule_buf.items;
-    state.addBlock(.banner_rule, "", rule);
+fn buildApprovalCard(a: Allocator, ap: Approval, cols: usize, color: bool) ![]const []const u8 {
+    var rows_out: std.ArrayList([]const u8) = .empty;
+    const card_w = @min(@max(cols -| 4, 36), 84);
+    const inner_w = card_w -| 2;
+    const indent = "  ";
+    const wc = sgr(color, theme.sgr.warning_plain);
+    const rst = if (color) esc_reset else "";
 
-    const title = a.print("◈ jig · v{s}", .{info.version_str}) catch "◈ jig";
-    const slogan = "Fast, native coding agent in Zig.";
-    if (2 + visibleWidth(title) + 5 + visibleWidth(slogan) <= width) {
-        state.addBlock(.banner_title, "", a.print("  {s}  —  {s}", .{ title, slogan }) catch title);
-    } else {
-        state.addBlock(.banner_title, "", a.print("  {s}", .{title}) catch title);
-        state.addBlock(.banner_muted, "", a.print("    {s}", .{slogan}) catch slogan);
-    }
-    const sub = "Inspired by Pi · provider → runtime → tools → interfaces.";
-    state.addBlock(.banner_muted, "", a.print("    {s}", .{fitLine(a, sub, width -| 4) catch sub}) catch sub);
-    state.addBlock(.banner_text, "", "");
+    // Top border with embedded title: ╭─ ⚠ APPROVAL REQUIRED ───────╮
+    const title_plain = " ⚠ APPROVAL REQUIRED ";
+    const top_rem = inner_w -| (1 + visibleWidth(title_plain));
+    var top: std.ArrayList(u8) = .empty;
+    try top.appendSlice(a, indent);
+    if (wc.len > 0) try top.print(a, "\x1b[{s}", .{wc});
+    try top.appendSlice(a, "╭─");
+    try top.appendSlice(a, rst);
+    try top.appendSlice(a, cwrap(a, color, theme.sgr.warning, title_plain));
+    if (wc.len > 0) try top.print(a, "\x1b[{s}", .{wc});
+    for (0..top_rem) |_| try top.appendSlice(a, "─");
+    try top.appendSlice(a, "╮");
+    try top.appendSlice(a, rst);
+    try rows_out.append(a, try top.toOwnedSlice(a));
 
-    const model_val = a.print("{s}/{s} · thinking {s} ✓", .{ info.provider_name, info.model, info.effort }) catch info.model;
-    var res_buf: std.ArrayList(u8) = .empty;
-    res_buf.print(a, "{d} tools", .{info.tool_count}) catch {};
-    if (info.skill_count > 0) res_buf.print(a, " · {d} skills", .{info.skill_count}) catch {};
-    if (info.mcp_count > 0) res_buf.print(a, " · {d} MCP", .{info.mcp_count}) catch {};
-    if (info.context_count > 0) res_buf.print(a, " · {d} AGENTS.md", .{info.context_count}) catch {};
-    const shortcuts = "/model · /help · Tab complete · Alt+Enter newline · Esc stop";
-
-    const rows = [_]struct { label: []const u8, value: []const u8 }{
-        .{ .label = "Model", .value = model_val },
-        .{ .label = "Resources", .value = res_buf.items },
-        .{ .label = "Shortcuts", .value = shortcuts },
-    };
-    const value_indent: usize = if (width >= 39) 15 else 6;
-    for (rows) |row| {
-        if (width >= 39) {
-            const label = padLabel(a, row.label, 11) catch row.label;
-            const room = width -| (4 + visibleWidth(label));
-            state.addBlock(.banner_text, "", a.print("    {s}{s}", .{ label, fitLine(a, row.value, room) catch row.value }) catch row.value);
-        } else {
-            state.addBlock(.banner_muted, "", a.print("    {s}", .{row.label}) catch row.label);
-            state.addBlock(.banner_text, "", a.print("      {s}", .{fitLine(a, row.value, width -| value_indent) catch row.value}) catch row.value);
+    const pushRow = struct {
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, iw: usize, bc: []const u8, reset: []const u8, body: []const u8) !void {
+            const fitted = try truncateVisible(alloc, body, iw -| 4);
+            const padded = try padRight(alloc, fitted, iw -| 4);
+            var r: std.ArrayList(u8) = .empty;
+            try r.appendSlice(alloc, ind);
+            if (bc.len > 0) try r.print(alloc, "\x1b[{s}", .{bc});
+            try r.appendSlice(alloc, "│");
+            try r.appendSlice(alloc, reset);
+            try r.appendSlice(alloc, "  ");
+            try r.appendSlice(alloc, padded);
+            try r.appendSlice(alloc, "  ");
+            if (bc.len > 0) try r.print(alloc, "\x1b[{s}", .{bc});
+            try r.appendSlice(alloc, "│");
+            try r.appendSlice(alloc, reset);
+            try dst.append(alloc, try r.toOwnedSlice(alloc));
         }
+    }.call;
+
+    const tool_name = ap.tool[0..ap.tool_len];
+    const summary_raw = if (ap.summary_len > 0) ap.summary[0..ap.summary_len] else ap.input[0..ap.input_len];
+    const summary = try md.sanitizeLine(a, summary_raw);
+    const tool_line = try a.print("{s}  {s}", .{
+        cwrap(a, color, theme.sgr.text_bold, displayToolName(tool_name)),
+        cwrap(a, color, theme.sgr.muted, try fitLine(a, summary, inner_w -| (displayToolName(tool_name).len + 8))),
+    });
+    try pushRow(a, &rows_out, indent, inner_w, wc, rst, tool_line);
+
+    const raw_args = try md.sanitizeLine(a, ap.input[0..ap.input_len]);
+    if (raw_args.len > 0 and !std.mem.eql(u8, raw_args, summary)) {
+        try pushRow(a, &rows_out, indent, inner_w, wc, rst, cwrap(a, color, theme.sgr.dim_text, try fitLine(a, raw_args, inner_w -| 4)));
     }
-    state.addBlock(.banner_rule, "", rule);
-    state.addBlock(.banner_text, "", "");
+
+    const actions = try a.print("{s} Allow   {s} Deny", .{
+        cwrap(a, color, theme.sgr.success, "[Enter / y]"),
+        cwrap(a, color, theme.sgr.danger_bold, "[Esc / n]"),
+    });
+    try pushRow(a, &rows_out, indent, inner_w, wc, rst, actions);
+
+    // Bottom border.
+    var bot: std.ArrayList(u8) = .empty;
+    try bot.appendSlice(a, indent);
+    if (wc.len > 0) try bot.print(a, "\x1b[{s}", .{wc});
+    try bot.appendSlice(a, "╰");
+    for (0..inner_w) |_| try bot.appendSlice(a, "─");
+    try bot.appendSlice(a, "╯");
+    try bot.appendSlice(a, rst);
+    try rows_out.append(a, try bot.toOwnedSlice(a));
+    return rows_out.items;
 }
+
+fn buildPaletteCard(a: Allocator, matches: []const SlashCmd, sel: usize, cols: usize, color: bool) ![]const []const u8 {
+    var rows_out: std.ArrayList([]const u8) = .empty;
+    if (matches.len == 0) return rows_out.items;
+
+    const max_items: usize = 6;
+    const shown = @min(matches.len, max_items);
+    const clamped_sel = @min(sel, matches.len - 1);
+    const start_idx: usize = if (clamped_sel >= max_items) clamped_sel - max_items + 1 else 0;
+    const end_idx = @min(matches.len, start_idx + shown);
+
+    const card_w = @min(@max(cols -| 4, 38), 64);
+    const inner_w = card_w -| 2;
+    const indent = "  ";
+    const bc = sgr(color, theme.sgr.border);
+    const rst = if (color) esc_reset else "";
+
+    // Top border: ╭─ Commands ─────────────╮
+    const title_plain = " Commands ";
+    const rem = inner_w -| (1 + title_plain.len);
+    var top: std.ArrayList(u8) = .empty;
+    try top.appendSlice(a, indent);
+    if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+    try top.appendSlice(a, "╭─");
+    try top.appendSlice(a, rst);
+    try top.appendSlice(a, cwrap(a, color, theme.sgr.muted, title_plain));
+    if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+    for (0..rem) |_| try top.appendSlice(a, "─");
+    try top.appendSlice(a, "╮");
+    try top.appendSlice(a, rst);
+    try rows_out.append(a, try top.toOwnedSlice(a));
+
+    for (matches[start_idx..end_idx], start_idx..) |cmd, idx| {
+        const is_sel = (idx == clamped_sel);
+        const name_pad = try padRight(a, cmd.name, 13);
+        const desc_room = inner_w -| 17;
+        const desc_fit = try fitLine(a, cmd.desc, desc_room);
+        const desc_pad = try padRight(a, desc_fit, desc_room);
+
+        var row: std.ArrayList(u8) = .empty;
+        try row.appendSlice(a, indent);
+        if (bc.len > 0) try row.print(a, "\x1b[{s}", .{bc});
+        try row.appendSlice(a, "│");
+        try row.appendSlice(a, rst);
+        if (color and is_sel) {
+            try row.print(a, "\x1b[{s}", .{theme.sgr.surface_sel});
+            try row.print(a, " \x1b[{s}▸ {s}\x1b[0m\x1b[{s}\x1b[{s}{s} \x1b[0m", .{
+                theme.sgr.accent_bold,
+                name_pad,
+                theme.sgr.surface_sel,
+                theme.sgr.text,
+                desc_pad,
+            });
+        } else {
+            try row.print(a, "   {s}{s} ", .{
+                cwrap(a, color, theme.sgr.accent, name_pad),
+                cwrap(a, color, theme.sgr.dim_text, desc_pad),
+            });
+        }
+        if (bc.len > 0) try row.print(a, "\x1b[{s}", .{bc});
+        try row.appendSlice(a, "│");
+        try row.appendSlice(a, rst);
+        try rows_out.append(a, try row.toOwnedSlice(a));
+    }
+
+    var bot: std.ArrayList(u8) = .empty;
+    try bot.appendSlice(a, indent);
+    if (bc.len > 0) try bot.print(a, "\x1b[{s}", .{bc});
+    try bot.appendSlice(a, "╰");
+    for (0..inner_w) |_| try bot.appendSlice(a, "─");
+    try bot.appendSlice(a, "╯");
+    try bot.appendSlice(a, rst);
+    try rows_out.append(a, try bot.toOwnedSlice(a));
+    return rows_out.items;
+}
+
+// ---- Main full-screen frame renderer ---------------------------------------------------
 
 fn render(app: *App, frame: u32) void {
     const sz = term.size();
     const cols: usize = @max(sz.cols, 40);
     const rows: usize = @max(sz.rows, 12);
-    const input_rows: usize = 2;
-    const vis: usize = if (rows > 5 + input_rows) rows - 5 - input_rows else 1;
+
     var frame_arena: std.heap.ArenaAllocator = .init(app.gpa);
     defer frame_arena.deinit();
     const a = frame_arena.allocator();
 
-    var lines: std.ArrayList(Styled) = .empty;
+    // Snapshot state + build transcript lines.
+    var lines: std.ArrayList([]const u8) = .empty;
     var approval_copy: ?Approval = null;
     var running = false;
+    var phase: AgentPhase = .idle;
+    var stream_chars: usize = 0;
+    var active_tool_buf: [64]u8 = undefined;
+    var active_tool_len: usize = 0;
     var turns: u32 = 0;
     var tin: i64 = 0;
     var tout: i64 = 0;
+    var cost: f64 = 0;
     var tstart: i64 = 0;
 
     app.state.lock();
     running = app.state.running;
+    phase = app.state.phase;
+    stream_chars = app.state.turn_stream_chars;
+    active_tool_len = app.state.active_tool_len;
+    if (active_tool_len > 0) @memcpy(active_tool_buf[0..active_tool_len], app.state.active_tool[0..active_tool_len]);
     turns = app.state.turns;
     tin = app.state.tokens_in;
     tout = app.state.tokens_out;
+    cost = app.state.cost;
     tstart = app.state.turn_started_ms;
     if (app.state.approval.waiting) approval_copy = app.state.approval;
+
     for (app.state.blocks.items) |*b| {
         switch (b.kind) {
-            .user => pushWrapped(a, &lines, b.text.items, .user, cols, "› ", "  ", false) catch {},
-            .assistant => pushWrapped(a, &lines, b.text.items, .assistant, cols, "", "", false) catch {},
-            .thinking => pushWrapped(a, &lines, b.text.items, .thinking, cols, "· ", "  ", false) catch {},
-            .tool => {
-                const head = a.print("⚒ {s} {s}", .{ b.title, someTitle(a, b) }) catch b.title;
-                pushWrapped(a, &lines, head, .tool, cols, "", "  ", false) catch {};
-            },
-            .tool_result => pushWrapped(a, &lines, b.text.items, .tool_result, cols, "  │ ", "  │ ", b.is_error) catch {},
-            .err => pushWrapped(a, &lines, b.text.items, .err, cols, "✗ ", "  ", true) catch {},
-            .status => pushWrapped(a, &lines, b.text.items, .status, cols, "· ", "  ", false) catch {},
-            .info => pushWrapped(a, &lines, b.text.items, .info, cols, "ℹ ", "  ", false) catch {},
-            .banner_rule, .banner_title, .banner_muted, .banner_text => pushWrapped(a, &lines, b.text.items, b.kind, cols, "", "", false) catch {},
+            .banner => appendBannerLines(a, &lines, app.banner_info, cols, app.use_color) catch {},
+            .user => appendUserLines(a, &lines, b.text.items, cols, app.use_color) catch {},
+            .thinking => appendThinkingLines(a, &lines, b, cols, app.use_color, app.show_details, frame) catch {},
+            .tool => appendToolLines(a, &lines, b, cols, app.use_color, app.show_details, frame) catch {},
+            .assistant => appendAssistantLines(a, &lines, b.text.items, cols, app.use_color) catch {},
+            .info => appendInfoLines(a, &lines, b, cols, app.use_color) catch {},
+            .err => appendErrLines(a, &lines, b.text.items, cols, app.use_color) catch {},
+            .status => appendStatusLines(a, &lines, b.text.items, cols, app.use_color) catch {},
         }
-        if (b.kind != .user and b.kind != .status and !isBannerKind(b.kind)) lines.append(a, .{ .text = "", .style = b.kind }) catch {};
     }
     app.state.unlock();
 
-    // Keep only the most recent lines to bound rendering work.
+    // Build dynamic composer lines (auto-grows from 1 to 5 rows).
+    const text_room: usize = cols -| 4; // 2-space left margin + 2-space right margin
+    var input_lines: std.ArrayList([]const u8) = .empty;
+    pushWrappedPlain(a, &input_lines, app.input.items, text_room, "❯ ", "  ") catch {};
+    const total_input_lines = @max(input_lines.items.len, 1);
+    const max_input_rows: usize = if (rows >= 22) 5 else 2;
+    const input_rows: usize = std.math.clamp(total_input_lines, 1, max_input_rows);
+
+    // Optional overlay card (approval takes precedence over slash palette).
+    var overlay_rows: []const []const u8 = &.{};
+    if (approval_copy) |ap| {
+        overlay_rows = buildApprovalCard(a, ap, cols, app.use_color) catch &.{};
+    } else if (!app.palette_dismissed) {
+        if (slashQuery(app.input.items)) |q| {
+            const matches = matchSlashCommands(a, q);
+            if (matches.len > 0) {
+                overlay_rows = buildPaletteCard(a, matches, app.palette_sel, cols, app.use_color) catch &.{};
+            }
+        }
+    }
+
+    // Activity strip directly above composer (with 1 breathing row below it when active).
+    const show_activity = running or app.queued != null or app.scroll > 0;
+    const activity_rows: usize = if (show_activity) 2 else 0;
+    const header_rows: usize = 2; // 1 content row + 1 hairline rule
+    const composer_rows: usize = input_rows + 2; // top hairline + input_rows + bottom hairline
+    const footer_rows: usize = 1;
+    const reserved = header_rows + activity_rows + overlay_rows.len + composer_rows + footer_rows;
+    const vis: usize = if (rows > reserved) rows - reserved else 1;
+
+    // Bound kept transcript lines and compute scroll window.
     const max_keep: usize = 4000;
-    var usable: []Styled = lines.items;
+    var usable: [][]const u8 = lines.items;
     if (lines.items.len > max_keep) usable = lines.items[lines.items.len - max_keep ..];
     const total = usable.len;
     const max_scroll: usize = if (total > vis) total - vis else 0;
@@ -1197,167 +2234,244 @@ fn render(app: *App, frame: u32) void {
     var outw: std.Io.Writer.Allocating = .init(app.gpa);
     defer outw.deinit();
     const w = &outw.writer;
-    w.writeAll("\x1b[?2026h\x1b[H\x1b[2J") catch {};
 
-    // Header.
+    // Synchronized update + home cursor (no \x1b[2J clear flicker!).
+    w.writeAll("\x1b[?2026h\x1b[?25l\x1b[H") catch {};
+
     const now_ms = util.monoMs(app.io);
     const elapsed = if (running) @max(now_ms - tstart, 0) else 0;
     var dbuf: [32]u8 = undefined;
     const dur = util.humanDuration(&dbuf, elapsed);
+    const live_out_tok: i64 = tout + @as(i64, @intCast(stream_chars / 4));
     var tbuf: [32]u8 = undefined;
-    const tok = util.humanTokens(&tbuf, tin + tout);
-    const header = a.print(" jig {s}  {s}/{s}  [{s}]  {s}{s}{s}", .{
-        version,
-        app.agent.model.provider,
-        app.agent.model.id,
-        @tagName(app.agent.mode),
-        util.basename(app.cwd),
-        if (running) "  · working " else "",
-        if (running) dur else "",
-    }) catch " jig";
-    if (app.use_color) w.writeAll("\x1b[1;38;5;233;48;5;69m") catch {};
-    w.writeAll(header) catch {};
-    w.splatByteAll(' ', if (header.len < cols) cols - header.len else 0) catch {};
-    if (app.use_color) w.writeAll("\x1b[0m") catch {};
-    w.writeAll("\r\n") catch {};
+    const tok_total = util.humanTokens(&tbuf, tin + live_out_tok);
+    var out_tbuf: [32]u8 = undefined;
+    const tok_out_str = util.humanTokens(&out_tbuf, live_out_tok);
 
-    // Transcript rows.
-    var r: usize = 0;
-    while (r < vis) : (r += 1) {
+    // 1. Quiet Top Header (2 rows, transparent background).
+    {
+        const hdr_left = a.print("  {s} {s}  {s}  {s}", .{
+            cwrap(a, app.use_color, theme.sgr.accent_bold, "◈ jig"),
+            cwrap(a, app.use_color, theme.sgr.dim_text, a.print("v{s}", .{version}) catch version),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.text, util.basename(app.cwd)),
+        }) catch "  ◈ jig";
+
+        const mode_badge = a.print("{s} {s}", .{
+            cwrap(a, app.use_color, modeColor(app.agent.mode), "●"),
+            cwrap(a, app.use_color, modeColor(app.agent.mode), @tagName(app.agent.mode)),
+        }) catch @tagName(app.agent.mode);
+
+        const scroll_tag = if (app.scroll > 0)
+            a.print("  {s}", .{cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑{d}", .{app.scroll}) catch "")}) catch ""
+        else
+            "";
+
+        const hdr_right = a.print("{s}  {s}  {s}{s}  ", .{
+            mode_badge,
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.muted, a.print("{s}/{s}", .{ app.agent.model.provider, app.agent.model.id }) catch app.agent.model.id),
+            scroll_tag,
+        }) catch "";
+
+        const lw = visibleWidth(hdr_left);
+        const rw = visibleWidth(hdr_right);
+        if (lw + rw + 2 <= cols) {
+            w.writeAll(hdr_left) catch {};
+            w.splatByteAll(' ', cols - lw - rw) catch {};
+            w.writeAll(hdr_right) catch {};
+        } else {
+            const fitted = truncateVisible(a, hdr_left, cols) catch hdr_left;
+            w.writeAll(fitted) catch {};
+        }
+        w.writeAll("\x1b[K\r\n") catch {};
+
+        if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.border}) catch {};
+        for (0..cols) |_| w.writeAll("─") catch {};
+        if (app.use_color) w.writeAll(esc_reset) catch {};
+        w.writeAll("\x1b[K\r\n") catch {};
+    }
+
+    // 2. Transcript viewport.
+    for (0..vis) |r| {
         const idx = start + r;
         if (idx < end) {
-            const ln = usable[idx];
-            const code = styleCode(ln.style, ln.is_error, app.use_color);
-            if (app.use_color and code.len > 0) {
-                w.print("\x1b[{s}", .{code}) catch {};
-            }
-            const text = truncateVisible(a, ln.text, cols) catch ln.text;
-            w.writeAll(text) catch {};
-            if (app.use_color and code.len > 0) w.writeAll("\x1b[0m") catch {};
-        } else if (idx == end and running and r + 1 < vis) {
-            const frames = "|/-\\";
-            const ch = frames[frame % frames.len];
-            if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.accent}) catch {};
-            w.print("{c} thinking...", .{ch}) catch {};
-            if (app.use_color) w.writeAll("\x1b[0m") catch {};
+            const ln = truncateVisible(a, usable[idx], cols) catch usable[idx];
+            w.writeAll(ln) catch {};
         }
-        w.writeAll("\x1b[K") catch {};
-        if (r + 1 < vis + 2) w.writeAll("\r\n") catch {};
+        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
     }
 
-    // Approval popup overlay in transcript area when waiting.
-    if (approval_copy) |ap| {
-        const popup_row: usize = 2 + (if (vis > 6) vis - 6 else 0);
-        w.print("\x1b[{d};1H", .{popup_row}) catch {};
-        if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.warning}) catch {};
-        w.writeAll("\x1b[48;5;236m") catch {};
-        w.print(" APPROVAL REQUIRED: {s} ", .{ap.tool[0..ap.tool_len]}) catch {};
-        w.writeAll("\x1b[K\x1b[0m\r\n") catch {};
-        const input_str = ap.input[0..ap.input_len];
-        const shown = truncateVisible(a, input_str, cols - 4) catch input_str;
-        w.print("  {s}\x1b[K\r\n", .{shown}) catch {};
-        if (app.use_color) w.writeAll("\x1b[1m") catch {};
-        w.writeAll("  Allow this action? [y]es / [n]o (Enter = allow, Esc = deny)\x1b[K") catch {};
-        if (app.use_color) w.writeAll("\x1b[0m") catch {};
-        w.writeAll("\r\n") catch {};
+    // 3. Optional overlay card (approval or slash palette).
+    for (overlay_rows) |orow| {
+        const fitted = truncateVisible(a, orow, cols) catch orow;
+        w.writeAll(fitted) catch {};
+        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
     }
 
-    // Separator.
-    if (app.use_color) w.print("\x1b[{s}", .{theme.sgr.border}) catch {};
-    var k: usize = 0;
-    while (k < cols) : (k += 1) w.writeAll("─") catch {};
-    w.writeAll("\x1b[0m\r\n") catch {};
+    // 4. Optional Claude+Agy live activity strip (spinner + agent state + elapsed + tokens).
+    if (show_activity) {
+        if (running) {
+            const sp = spinner_frames[frame % spinner_frames.len];
+            const state_label = switch (phase) {
+                .thinking => "Thinking…",
+                .responding => "Responding…",
+                .tool => if (active_tool_len > 0)
+                    a.print("Running {s}…", .{displayToolName(active_tool_buf[0..active_tool_len])}) catch "Running tool…"
+                else
+                    "Running tool…",
+                else => "Working…",
+            };
+            const phase_tag = switch (phase) {
+                .thinking => cwrap(a, app.use_color, theme.sgr.accent2, "thinking"),
+                .tool => cwrap(a, app.use_color, theme.sgr.warning_plain, "tool call"),
+                .responding => cwrap(a, app.use_color, theme.sgr.info, "streaming"),
+                else => cwrap(a, app.use_color, theme.sgr.dim_text, "Esc to stop"),
+            };
+            const line = a.print("  {s} {s} {s}{s}{s}", .{
+                cwrap(a, app.use_color, theme.sgr.accent_bold, sp),
+                cwrap(a, app.use_color, theme.sgr.accent_bold, state_label),
+                cwrap(a, app.use_color, theme.sgr.muted, a.print("({s} · ↓ {s} tokens · ", .{ dur, tok_out_str }) catch "("),
+                phase_tag,
+                cwrap(a, app.use_color, theme.sgr.muted, if (phase == .waiting or phase == .idle) ")" else " · Esc)"),
+            }) catch "";
+            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
+        } else if (app.queued) |q| {
+            const line = a.print("  {s} {s}", .{
+                cwrap(a, app.use_color, theme.sgr.accent2, "↳ Queued:"),
+                cwrap(a, app.use_color, theme.sgr.muted, util.firstLine(q, cols -| 14)),
+            }) catch "";
+            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
+        } else if (app.scroll > 0) {
+            const line = a.print("  {s}", .{
+                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑ Scrolled {d} lines · PgDn or End to return to bottom", .{app.scroll}) catch ""),
+            }) catch "";
+            w.writeAll(truncateVisible(a, line, cols) catch line) catch {};
+        }
+        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+        // Clean 1-row breathing space between activity status and composer hairline.
+        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
+    }
 
-    // Input area (2 rows, wrapped).
-    var input_lines: std.ArrayList(Styled) = .empty;
-    pushWrapped(a, &input_lines, app.input.items, .assistant, cols, "› ", "  ", false) catch {};
-    const total_input_lines = input_lines.items.len;
+    // 5. Ultra-clean Hairline Multiline Composer (Claude + Agy style).
+    const rule_color = if (approval_copy != null) theme.sgr.warning_plain else theme.sgr.border;
+    const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + 1;
+
+    // Top hairline rule.
+    if (app.use_color) w.print("\x1b[{s}", .{rule_color}) catch {};
+    for (0..cols) |_| w.writeAll("─") catch {};
+    if (app.use_color) w.writeAll(esc_reset) catch {};
+    w.writeAll("\x1b[K\r\n") catch {};
+
+    // Input rows.
     const show_start: usize = if (total_input_lines > input_rows) total_input_lines - input_rows else 0;
-    var ir: usize = 0;
-    while (ir < input_rows) : (ir += 1) {
+    for (0..input_rows) |ir| {
         const li = show_start + ir;
-        if (li < total_input_lines) {
-            const t = truncateVisible(a, input_lines.items[li].text, cols) catch "";
-            w.writeAll(t) catch {};
-        } else if (li == 0) {
-            if (app.use_color) w.writeAll("\x1b[2m") catch {};
-            w.writeAll("› ") catch {};
-            if (app.use_color) w.writeAll("\x1b[0m") catch {};
+        w.writeAll("  ") catch {};
+        if (app.input.items.len == 0 and ir == 0) {
+            const placeholder = "Ask anything · / commands · @ files · ! shell";
+            const ph_fit = fitLine(a, placeholder, text_room -| 2) catch "";
+            const row_str = a.print("{s}{s}", .{
+                cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
+                cwrap(a, app.use_color, theme.sgr.dim_text, ph_fit),
+            }) catch "❯ ";
+            w.writeAll(row_str) catch {};
+        } else if (li < input_lines.items.len) {
+            const raw_line = input_lines.items[li];
+            const fitted = truncateVisible(a, raw_line, text_room) catch raw_line;
+            if (li == 0 and std.mem.startsWith(u8, fitted, "❯ ")) {
+                const rest_txt = fitted["❯ ".len..];
+                const styled = a.print("{s}{s}", .{
+                    cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
+                    cwrap(a, app.use_color, theme.sgr.text, rest_txt),
+                }) catch fitted;
+                w.writeAll(styled) catch {};
+            } else {
+                w.writeAll(cwrap(a, app.use_color, theme.sgr.text, fitted)) catch {};
+            }
         }
-        w.writeAll("\x1b[K") catch {};
-        if (ir + 1 < input_rows) w.writeAll("\r\n") catch {};
+        w.writeAll("\x1b[0m\x1b[K\r\n") catch {};
     }
-    var cursor_lines: std.ArrayList(Styled) = .empty;
-    pushWrapped(a, &cursor_lines, app.input.items[0..app.cursor], .assistant, cols, "› ", "  ", false) catch {};
-    const c_line = if (cursor_lines.items.len == 0) 0 else cursor_lines.items.len - 1;
-    const c_last = if (cursor_lines.items.len == 0) "› " else cursor_lines.items[cursor_lines.items.len - 1].text;
-    const cursor_row: usize = (rows - 2) + (if (c_line >= show_start and c_line < show_start + input_rows) c_line - show_start else input_rows - 1);
-    const cursor_col: usize = visibleWidth(c_last) + 1;
-    w.writeAll("\r\n") catch {};
 
-    // Status line.
-    var left: std.ArrayList(u8) = .empty;
-    defer left.deinit(app.gpa);
-    left.print(app.gpa, " {s} · {d} turns · {s} tok", .{ app.agent.model.id, turns, tok }) catch {};
-    if (app.queued != null) left.appendSlice(app.gpa, " · message queued") catch {};
-    const right = a.print(" {s} ", .{if (running) dur else "idle"}) catch "";
-    if (app.use_color) w.writeAll("\x1b[7m") catch {};
-    const lw = visibleWidth(left.items);
-    const rw = visibleWidth(right);
-    w.writeAll(left.items) catch {};
-    var pad: usize = if (cols > lw + rw) cols - lw - rw else 0;
-    while (pad > 0) : (pad -= 1) w.writeAll(" ") catch {};
-    w.writeAll(right) catch {};
-    if (app.use_color) w.writeAll("\x1b[0m") catch {};
-    w.writeAll("\x1b[K") catch {};
+    // Bottom hairline rule.
+    if (app.use_color) w.print("\x1b[{s}", .{rule_color}) catch {};
+    for (0..cols) |_| w.writeAll("─") catch {};
+    if (app.use_color) w.writeAll(esc_reset) catch {};
+    w.writeAll("\x1b[K\r\n") catch {};
 
-    // Cursor placement.
-    if (approval_copy != null) {
-        w.writeAll("\x1b[?25l") catch {};
-    } else {
-        const cc = @min(cursor_col, cols);
-        w.print("\x1b[{d};{d}H\x1b[?25h", .{ cursor_row, cc }) catch {};
+    // 6. Quiet Transparent Footer (1 row, zero background fill).
+    {
+        var left_buf: std.ArrayList(u8) = .empty;
+        left_buf.print(a, "  {s} {s} {s} {s} {s} {s} {s} {d}t {s} ↓ {s} tok", .{
+            cwrap(a, app.use_color, modeColor(app.agent.mode), "●"),
+            cwrap(a, app.use_color, modeColor(app.agent.mode), @tagName(app.agent.mode)),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.muted, app.agent.model.id),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.dim_text, app.agent.settings.effort),
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            turns,
+            cwrap(a, app.use_color, theme.sgr.border, "·"),
+            cwrap(a, app.use_color, theme.sgr.dim_text, tok_total),
+        }) catch {};
+        if (cost > 0.00005) {
+            left_buf.print(a, " {s} {s}", .{
+                cwrap(a, app.use_color, theme.sgr.border, "·"),
+                cwrap(a, app.use_color, theme.sgr.dim_text, a.print("${d:.4}", .{cost}) catch ""),
+            }) catch {};
+        }
+
+        const right_full = a.print("{s}  ", .{
+            cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse · Shift+Tab mode" else "Ctrl+O expand · Shift+Tab mode"),
+        }) catch "";
+        const right_short = a.print("{s}  ", .{
+            cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse" else "Ctrl+O expand"),
+        }) catch "";
+
+        const lw = visibleWidth(left_buf.items);
+        const rw_full = visibleWidth(right_full);
+        const rw_short = visibleWidth(right_short);
+        if (lw + rw_full + 2 <= cols) {
+            w.writeAll(left_buf.items) catch {};
+            w.splatByteAll(' ', cols - lw - rw_full) catch {};
+            w.writeAll(right_full) catch {};
+        } else if (lw + rw_short + 2 <= cols) {
+            w.writeAll(left_buf.items) catch {};
+            w.splatByteAll(' ', cols - lw - rw_short) catch {};
+            w.writeAll(right_short) catch {};
+        } else {
+            const fitted = truncateVisible(a, left_buf.items, cols) catch left_buf.items;
+            w.writeAll(fitted) catch {};
+        }
+        w.writeAll("\x1b[0m\x1b[K") catch {};
     }
+
+    // 7. Cursor placement inside composer.
+    if (approval_copy == null) {
+        var cursor_lines: std.ArrayList([]const u8) = .empty;
+        pushWrappedPlain(a, &cursor_lines, app.input.items[0..app.cursor], text_room, "❯ ", "  ") catch {};
+        const c_line = if (cursor_lines.items.len == 0) 0 else cursor_lines.items.len - 1;
+        const c_last = if (cursor_lines.items.len == 0) "❯ " else cursor_lines.items[cursor_lines.items.len - 1];
+        const rel_row: usize = if (c_line >= show_start and c_line < show_start + input_rows) c_line - show_start else input_rows - 1;
+        const cursor_row = composer_top_row + 1 + rel_row;
+        // "  " is 2 columns before text starts, 1-indexed -> col 3 + visibleWidth(c_last).
+        const max_cursor_col = 2 + text_room;
+        const cursor_col = @min(3 + visibleWidth(c_last), max_cursor_col);
+        w.print("\x1b[{d};{d}H\x1b[?25h", .{ cursor_row, cursor_col }) catch {};
+    }
+
     w.writeAll("\x1b[?2026l") catch {};
     term.write(app.tty, outw.written());
 }
 
-fn someTitle(a: Allocator, b: *const Block) []const u8 {
-    _ = a;
-    _ = b;
-    return "";
-}
-
-fn visibleWidth(s: []const u8) usize {
-    var w: usize = 0;
-    var it = std.unicode.Utf8View.init(s) catch return s.len;
-    var vit = it.iterator();
-    while (vit.nextCodepoint()) |cp| w += cellWidth(cp);
-    return w;
-}
-
-fn truncateVisible(a: Allocator, s: []const u8, max: usize) ![]const u8 {
-    var w: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        if (s[i] == 0x1b) break; // don't let content inject escape sequences
-        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + len, s.len);
-        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(s[i..end]) catch 0xfffd) else s[i];
-        const cw = cellWidth(cp);
-        if (w + cw > max) break;
-        w += cw;
-        i = end;
-    }
-    return a.dupe(u8, s[0..i]);
-}
+// ---- Entrypoint ------------------------------------------------------------------------
 
 pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) u8 {
-    // Build a long-lived context for model/config strings.
     var tui_arena: std.heap.ArenaAllocator = .init(gpa);
     defer tui_arena.deinit();
     const ta = tui_arena.allocator();
     const cwd = std.process.currentPathAlloc(io, ta) catch return 1;
+    const home = env.get("HOME") orelse env.get("USERPROFILE") orelse "";
     const agent_dir = config.resolveAgentDir(ta, io, env, o.agent_dir) catch return 1;
     const cfg_file = config.loadConfigFile(ta, io, agent_dir);
     var auth = config.loadAuth(ta, io, env, agent_dir);
@@ -1434,12 +2548,21 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     defer state.deinit();
     agent.observer = state.observer();
 
+    var context_count: usize = 0;
+    if (!settings.no_context_files) {
+        for ([_][]const u8{ "AGENTS.md", ".jig/AGENTS.md" }) |rel| {
+            const p = util.join(ta, &.{ cwd, rel }) catch continue;
+            if (util.exists(io, p)) context_count += 1;
+        }
+    }
+
     var model_ctx: App.ModelCtx = .{ .agent_dir = agent_dir, .cwd = cwd, .settings = settings };
     var app: App = .{
         .gpa = gpa,
         .io = io,
         .env = env,
         .cwd = cwd,
+        .home = home,
         .agent_dir = agent_dir,
         .agent = agent,
         .state = &state,
@@ -1449,6 +2572,18 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .tty = tty,
         .tui_arena = &tui_arena,
         .model_ctx = &model_ctx,
+        .banner_info = .{
+            .version_str = version,
+            .provider_name = resolved.model.provider,
+            .model = resolved.model.id,
+            .effort = if (agent.settings.effort.len > 0) agent.settings.effort else "high",
+            .cwd = cwd,
+            .home = home,
+            .tool_count = json.items(agent.core_tools).len,
+            .skill_count = agent.skills.list.items.len,
+            .mcp_count = agent.mcp.servers.items.len,
+            .context_count = context_count,
+        },
     };
     defer app.deinit();
     app.initSessionHook();
@@ -1472,45 +2607,34 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             _ = child_env.put("JIG_SESSION_ID", s.id) catch {};
         }
     }
-    if (app.session != null and app.agent.messages.items.len > 0) app.rebuildFromMessages();
-    var context_count: usize = 0;
-    if (!settings.no_context_files) {
-        for ([_][]const u8{ "AGENTS.md", ".jig/AGENTS.md" }) |rel| {
-            const p = util.join(ta, &.{ cwd, rel }) catch continue;
-            if (util.exists(io, p)) context_count += 1;
-        }
+    if (app.session != null and app.agent.messages.items.len > 0) {
+        app.rebuildFromMessages();
+    } else {
+        state.addBlock(.banner, "", "");
     }
-    addBanner(&state, ta, .{
-        .version_str = version,
-        .provider_name = resolved.model.provider,
-        .model = resolved.model.id,
-        .effort = if (agent.settings.effort.len > 0) agent.settings.effort else "high",
-        .cwd = cwd,
-        .tool_count = json.items(agent.core_tools).len,
-        .skill_count = agent.skills.list.items.len,
-        .mcp_count = agent.mcp.servers.items.len,
-        .context_count = context_count,
-        .cols = term.size().cols,
-    });
 
     var kr: term.KeyReader = .{ .tty = tty, .gpa = gpa };
     defer kr.deinit();
     var frame: u32 = 0;
-    var last_second: i64 = @divTrunc(util.monoMs(io), 1000);
+    var last_ver: u64 = 0;
+    var last_anim_ms: i64 = util.monoMs(io);
+    var last_sz = term.size();
 
     while (!app.quit) {
         app.drainWorker();
-        const key = kr.next(33);
+        const key = kr.next(40);
         const was_dirty = app.dirty;
         app.dirty = false;
 
-        // Approval keys take precedence.
         var approval_active = false;
+        var running = false;
         {
             state.lock();
             approval_active = state.approval.waiting;
+            running = state.running;
             state.unlock();
         }
+
         if (approval_active) {
             switch (key) {
                 .rune => |cp| {
@@ -1519,11 +2643,13 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                         state.approval.answer = true;
                         state.approval.decided = true;
                         state.unlock();
+                        app.dirty = true;
                     } else if (cp == 'n' or cp == 'N') {
                         state.lock();
                         state.approval.answer = false;
                         state.approval.decided = true;
                         state.unlock();
+                        app.dirty = true;
                     }
                 },
                 .enter => {
@@ -1531,12 +2657,14 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                     state.approval.answer = true;
                     state.approval.decided = true;
                     state.unlock();
+                    app.dirty = true;
                 },
                 .esc, .ctrl_c => {
                     state.lock();
                     state.approval.answer = false;
                     state.approval.decided = true;
                     state.unlock();
+                    app.dirty = true;
                 },
                 else => {},
             }
@@ -1547,15 +2675,13 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             .paste => |s| {
                 app.input.insertSlice(app.gpa, app.cursor, s) catch {};
                 app.cursor += s.len;
-                app.dirty = true;
+                app.scroll = 0;
+                onInputChanged(&app);
             },
             .enter => submit(&app),
-            .newline => {
-                insertRune(&app, '\n');
-            },
+            .newline => insertRune(&app, '\n'),
             .tab => completeSlash(&app),
             .shift_tab => {
-                // Cycle permission modes.
                 const next: @import("policy.zig").Mode = switch (app.agent.mode) {
                     .ask => .auto,
                     .auto => .plan,
@@ -1563,7 +2689,13 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                     .yolo => .ask,
                 };
                 app.agent.mode = next;
-                app.state.addBlock(.info, "mode", app.gpa.print("Permission mode: {s}", .{@tagName(next)}) catch "mode");
+                var mbuf: [64]u8 = undefined;
+                const msg = std.mem.print(&mbuf, "Permission mode: {s}", .{@tagName(next)}) catch "mode updated";
+                app.state.addBlock(.info, "mode", msg);
+            },
+            .ctrl_o => {
+                app.show_details = !app.show_details;
+                app.dirty = true;
             },
             .backspace => deleteBefore(&app),
             .delete => deleteAfter(&app),
@@ -1587,17 +2719,33 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 if (start < app.cursor) {
                     app.input.replaceRangeAssumeCapacity(start, app.cursor - start, &.{});
                     app.cursor = start;
-                    app.dirty = true;
+                    onInputChanged(&app);
                 }
             },
             .up => {
-                if (app.history.items.len > 0) {
+                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+                    defer tmp.deinit();
+                    const matches = matchSlashCommands(tmp.allocator(), slashQuery(app.input.items).?);
+                    if (matches.len > 0) {
+                        app.palette_sel = if (app.palette_sel == 0) matches.len - 1 else app.palette_sel - 1;
+                        app.dirty = true;
+                    }
+                } else if (app.history.items.len > 0) {
                     if (app.hist_pos > 0) app.hist_pos -= 1;
                     setInput(&app, app.history.items[app.hist_pos]);
                 }
             },
             .down => {
-                if (app.hist_pos + 1 <= app.history.items.len) {
+                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+                    defer tmp.deinit();
+                    const matches = matchSlashCommands(tmp.allocator(), slashQuery(app.input.items).?);
+                    if (matches.len > 0) {
+                        app.palette_sel = (app.palette_sel + 1) % matches.len;
+                        app.dirty = true;
+                    }
+                } else if (app.hist_pos + 1 <= app.history.items.len) {
                     app.hist_pos += 1;
                     if (app.hist_pos < app.history.items.len) setInput(&app, app.history.items[app.hist_pos]) else setInput(&app, "");
                 }
@@ -1607,7 +2755,11 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 app.dirty = true;
             },
             .end => {
-                app.cursor = app.input.items.len;
+                if (app.input.items.len == 0 and app.scroll > 0) {
+                    app.scroll = 0;
+                } else {
+                    app.cursor = app.input.items.len;
+                }
                 app.dirty = true;
             },
             .page_up => {
@@ -1627,11 +2779,6 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 app.dirty = true;
             },
             .ctrl_c => {
-                const running = blk: {
-                    state.lock();
-                    defer state.unlock();
-                    break :blk state.running;
-                };
                 if (running) {
                     cancel.cancel();
                     if (app.queued) |q| {
@@ -1646,22 +2793,22 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 }
             },
             .esc => {
-                const running = blk: {
-                    state.lock();
-                    defer state.unlock();
-                    break :blk state.running;
-                };
-                if (running) cancel.cancel();
+                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                    app.palette_dismissed = true;
+                    app.dirty = true;
+                } else if (running) {
+                    cancel.cancel();
+                }
             },
             .ctrl_d => app.quit = true,
             .ctrl_u => {
                 app.input.clearRetainingCapacity();
                 app.cursor = 0;
-                app.dirty = true;
+                onInputChanged(&app);
             },
             .ctrl_k => {
                 if (app.cursor < app.input.items.len) app.input.shrinkRetainingCapacity(app.cursor);
-                app.dirty = true;
+                onInputChanged(&app);
             },
             .ctrl_l => {
                 app.dirty = true;
@@ -1669,12 +2816,174 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             else => {},
         }
 
-        const now_sec = @divTrunc(util.monoMs(io), 1000);
-        if (was_dirty or app.dirty or now_sec != last_second) {
-            last_second = now_sec;
-            frame +%= 1;
+        const cur_ver = state.version_counter.load(.acquire);
+        const cur_sz = term.size();
+        const resized = (cur_sz.cols != last_sz.cols or cur_sz.rows != last_sz.rows);
+        const now_ms = util.monoMs(io);
+        const anim_tick = running and (now_ms - last_anim_ms >= 90);
+
+        if (was_dirty or app.dirty or cur_ver != last_ver or resized or anim_tick) {
+            last_ver = cur_ver;
+            last_sz = cur_sz;
+            if (anim_tick) {
+                last_anim_ms = now_ms;
+                frame +%= 1;
+            }
             render(&app, frame);
         }
     }
     return 0;
+}
+
+// ---- Unit tests ------------------------------------------------------------------------
+
+test "visibleWidth ignores ANSI CSI sequences and handles wide chars" {
+    try std.testing.expectEqual(@as(usize, 5), visibleWidth("\x1b[1;38;5;69mhello\x1b[0m"));
+    try std.testing.expectEqual(@as(usize, 4), visibleWidth("你好"));
+    try std.testing.expectEqual(@as(usize, 7), visibleWidth("\x1b[36m◈ jig\x1b[0m!!"));
+}
+
+test "truncateVisible respects max width and resets ANSI" {
+    const gpa = std.testing.allocator;
+    const t = try truncateVisible(gpa, "\x1b[1;38;5;69mabcdef\x1b[0m", 3);
+    defer gpa.free(t);
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth(t));
+    try std.testing.expect(std.mem.endsWith(u8, t, "\x1b[0m"));
+}
+
+test "formatToolSummary formats built-in tools cleanly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const read_in = try json.object(a, .{ .path = "src/tui.zig", .offset = @as(i64, 10), .limit = @as(i64, 40) });
+    try std.testing.expectEqualStrings("src/tui.zig (L10–49)", formatToolSummary(a, "read", read_in));
+
+    const bash_in = try json.object(a, .{ .command = "zig build test\necho done" });
+    try std.testing.expectEqualStrings("zig build test", formatToolSummary(a, "bash", bash_in));
+
+    const edit_in = try json.object(a, .{ .path = "src/main.zig", .old_string = "old", .new_string = "new" });
+    try std.testing.expectEqualStrings("src/main.zig", formatToolSummary(a, "edit", edit_in));
+    const diff = formatEditDiff(a, "edit", edit_in);
+    try std.testing.expectEqualStrings("- old\n+ new", diff);
+}
+
+test "slash palette matches command prefixes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const matches = matchSlashCommands(a, "/mo");
+    try std.testing.expectEqual(@as(usize, 2), matches.len);
+    try std.testing.expectEqualStrings("/model", matches[0].name);
+    try std.testing.expectEqualStrings("/mode", matches[1].name);
+}
+
+test "banner renders rounded box with expected branding" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendBannerLines(a, &lines, .{
+        .version_str = "0.1.0",
+        .provider_name = "deepseek",
+        .model = "deepseek-flash",
+        .effort = "high",
+        .cwd = "/home/dev/project",
+        .home = "/home/dev",
+        .tool_count = 7,
+        .skill_count = 2,
+        .mcp_count = 1,
+        .context_count = 1,
+    }, 96, false);
+    const joined = try std.mem.join(a, "\n", lines.items);
+    try std.testing.expect(std.mem.find(u8, joined, "╭") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "╰") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "◈ jig") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "native coding agent") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "~/project") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "Shortcuts") != null);
+}
+
+test "thinking block collapses and expands with Agy disclosure arrows" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Block = .{ .kind = .thinking, .done = true, .duration_ms = 2400 };
+    try b.text.appendSlice(a, "step one\nstep two\nstep three");
+
+    var collapsed: std.ArrayList([]const u8) = .empty;
+    try appendThinkingLines(a, &collapsed, &b, 90, false, false, 0);
+    const cstr = try std.mem.join(a, "\n", collapsed.items);
+    try std.testing.expect(std.mem.find(u8, cstr, "▸ Thought") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "Ctrl+O to expand") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "step two") == null);
+
+    var expanded: std.ArrayList([]const u8) = .empty;
+    try appendThinkingLines(a, &expanded, &b, 90, false, true, 0);
+    const estr = try std.mem.join(a, "\n", expanded.items);
+    try std.testing.expect(std.mem.find(u8, estr, "▾ Thought") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "step two") != null);
+
+    b.done = false;
+    var streaming: std.ArrayList([]const u8) = .empty;
+    try appendThinkingLines(a, &streaming, &b, 90, false, false, 0);
+    const sstr = try std.mem.join(a, "\n", streaming.items);
+    try std.testing.expect(std.mem.find(u8, sstr, "⣟ Thinking…") != null);
+}
+
+test "assistant lines render markdown without raw markers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendAssistantLines(a, &lines, "## Summary\n- Fixed **bug** in `src/tui.zig`", 80, true);
+    const joined = try std.mem.join(a, "\n", lines.items);
+    try std.testing.expect(std.mem.find(u8, joined, "Summary") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "• ") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "**") == null);
+    try std.testing.expect(std.mem.find(u8, joined, "`") == null);
+}
+
+test "card rows maintain uniform visible width" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Banner card alignment.
+    var banner: std.ArrayList([]const u8) = .empty;
+    try appendBannerLines(a, &banner, .{
+        .version_str = "0.1.0",
+        .provider_name = "deepseek",
+        .model = "deepseek-flash",
+        .effort = "high",
+        .cwd = "/workspace/project",
+        .home = "/workspace",
+        .tool_count = 7,
+        .skill_count = 1,
+        .mcp_count = 0,
+        .context_count = 1,
+    }, 96, true);
+    const bw = visibleWidth(banner.items[0]);
+    for (banner.items) |row| {
+        if (row.len == 0) continue;
+        try std.testing.expectEqual(bw, visibleWidth(row));
+    }
+
+    // Slash palette card alignment.
+    const matches = matchSlashCommands(a, "/mo");
+    const pal = try buildPaletteCard(a, matches, 0, 96, true);
+    const pw = visibleWidth(pal[0]);
+    for (pal) |row| try std.testing.expectEqual(pw, visibleWidth(row));
+
+    // Approval card alignment.
+    var ap: Approval = .{ .waiting = true };
+    @memcpy(ap.tool[0..4], "bash");
+    ap.tool_len = 4;
+    @memcpy(ap.summary[0..7], "echo hi");
+    ap.summary_len = 7;
+    @memcpy(ap.input[0..21], "{\"command\":\"echo hi\"}");
+    ap.input_len = 21;
+    const card = try buildApprovalCard(a, ap, 96, true);
+    const aw = visibleWidth(card[0]);
+    for (card) |row| try std.testing.expectEqual(aw, visibleWidth(row));
 }
