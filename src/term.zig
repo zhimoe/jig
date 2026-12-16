@@ -181,7 +181,14 @@ pub fn readLineFromStdin(a: Allocator, io: Io) ?[]u8 {
 
 /// Reads one line from stdin with terminal echo suppressed on POSIX TTYs.
 pub fn readSecretFromStdin(a: Allocator, io: Io) ?[]u8 {
-    if (!is_windows and c.isatty(0) == 1) {
+    if (is_windows) {
+        if (win.disableEcho()) |saved| {
+            defer win.restoreInputMode(saved);
+            return readLineRaw(a, io);
+        }
+        return readLineRaw(a, io);
+    }
+    if (c.isatty(0) == 1) {
         var saved: c.termios = undefined;
         if (getAttr(0, &saved)) {
             var noecho = saved;
@@ -765,6 +772,8 @@ const win = if (is_windows) struct {
     pub const BOOL = W.BOOL;
     pub const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
     pub const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+    pub const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));
+    const ENABLE_ECHO_INPUT: u32 = 0x4;
     const GENERIC_READ: u32 = 0x80000000;
     const GENERIC_WRITE: u32 = 0x40000000;
     const FILE_SHARE_READ: u32 = 1;
@@ -802,6 +811,19 @@ const win = if (is_windows) struct {
 
     extern "kernel32" fn GetConsoleMode(h: HANDLE, mode: *u32) callconv(.winapi) BOOL;
     extern "kernel32" fn SetConsoleMode(h: HANDLE, mode: u32) callconv(.winapi) BOOL;
+
+    /// Clears ENABLE_ECHO_INPUT on stdin; returns the previous mode for restore.
+    pub fn disableEcho() ?u32 {
+        const h = GetStdHandle(STD_INPUT_HANDLE);
+        var mode: u32 = 0;
+        if (GetConsoleMode(h, &mode) == .FALSE) return null;
+        if (SetConsoleMode(h, mode & ~ENABLE_ECHO_INPUT) == .FALSE) return null;
+        return mode;
+    }
+
+    pub fn restoreInputMode(mode: u32) void {
+        _ = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
+    }
     extern "kernel32" fn GetStdHandle(n: u32) callconv(.winapi) HANDLE;
     extern "kernel32" fn SetStdHandle(n: u32, h: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn CreateFileW(name: [*:0]const u16, access: u32, share: u32, sa: ?*anyopaque, disposition: u32, flags: u32, template: ?HANDLE) callconv(.winapi) HANDLE;
