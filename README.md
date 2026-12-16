@@ -13,7 +13,7 @@ runtime      agent loop · canonical JSON messages · compaction · goal verifie
 tools/policy core tools · skills · MCP (direct + deferred) · web_fetch
              permissions · protected paths · OS sandbox · secret redaction · untrusted frames
                    │
-provider     OpenAI Chat Completions (DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq/Ollama/LM Studio)
+provider     OpenAI Chat Completions (DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq)
              Anthropic Messages · SSE streaming · reasoning · retries · cancellation
 ```
 
@@ -23,8 +23,13 @@ provider     OpenAI Chat Completions (DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq
 # build (Zig 0.17.1)
 zig build -Doptimize=ReleaseFast
 
-# authenticate (saved to ~/.jig/auth.json, 0600)
+# authenticate (interactive picker + hidden key prompt; saved to ~/.jig/auth.json, 0600)
+./zig-out/bin/jig auth login
 ./zig-out/bin/jig auth login deepseek --api-key "$DEEPSEEK_API_KEY"
+./zig-out/bin/jig auth status
+./zig-out/bin/jig auth check deepseek --json
+./zig-out/bin/jig auth list
+./zig-out/bin/jig auth logout deepseek
 
 # interactive TUI
 ./zig-out/bin/jig
@@ -46,7 +51,8 @@ Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `creden
 
 ## Highlights
 
-- **Two first-class interfaces, one runtime**: full-screen terminal UI (streaming transcript, thinking, tool cards, approvals, multiline editor, history, slash commands, rewind/fork/resume) and a web app (session sidebar, live SSE streaming, tool cards, approval modal, model/mode switching).
+- **Two first-class interfaces, one runtime**: full-screen terminal UI with a niya-style startup banner (dashed rules, brand tagline, Model / Resources / Shortcuts rows), streaming transcript, thinking, tool cards, approvals, multiline editor, history, slash commands, rewind/fork/resume; and a web app (session sidebar, live SSE streaming, tool cards, approval modal, model/mode switching). Both use an agy-inspired palette: dark neutral surfaces, periwinkle `#5F87FF` accent, lavender `#AF87FF`, and coral/gold/lime status hues.
+- **Credential management**: `jig auth login` (numbered provider picker, hidden API-key input, blank uses the provider env var), `logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL defaults to `config.json`.
 - **Built for accuracy**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, glob `find`, cancellable `bash`, skills routing, deferred MCP tool discovery, empty-reply nudges, and a goal verifier that checks completion against evidence.
 - **Security in the runtime, not just prompts**: permission modes (`ask`/`auto`/`plan`/`yolo`), protected-path denial, catastrophic-command blocking, untrusted-data framing, secret redaction, hash-chained audit log, API keys stripped from child environments, and an OS sandbox helper (Seatbelt on macOS, Landlock on Linux) that self-confines and re-execs.
 - **Fast and portable**: one native binary (~1.7 MB ReleaseFast, no runtime dependencies), ~3 ms median startup and ~2 MB RSS for `--version`, five cross-compiled targets (macOS/Linux/Windows, arm64/x86_64), and no external Zig packages (`scripts/bench.sh`, `scripts/cross.sh`).

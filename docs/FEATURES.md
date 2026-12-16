@@ -9,7 +9,7 @@ Legend: ✅ built in and exercised; ◐ partial or opt-in; ❌ not built in (pos
 
 | Capability | mote | niya | pi | jig |
 | --- | --- | --- | --- | --- |
-| Interactive TUI | ✅ | ✅ | ✅ | ✅ full-screen, streaming, tool cards, approvals, CJK wrapping |
+| Interactive TUI | ✅ | ✅ | ✅ | ✅ full-screen, niya-style startup banner, streaming, tool cards, approvals, CJK wrapping |
 | Headless text output | ✅ | ✅ | ✅ | ✅ `-p` |
 | Single-object JSON result | ✅ | ❌ | ❌ | ✅ `--json` |
 | JSONL event stream | ✅ | ✅ | ✅ | ✅ `--mode json` (Pi-compatible subset) |
@@ -18,10 +18,11 @@ Legend: ✅ built in and exercised; ◐ partial or opt-in; ❌ not built in (pos
 | HTTP + SSE server | ✅ | ✅ | ❌ | ✅ `jig serve` |
 | Embedded Web UI | ✅ | ❌ | ❌ | ✅ zero-dependency SPA at `/` |
 | In-process SDK | ✅ Go/Python | ✅ Nim | ✅ TS | ❌ (HTTP/RPC/ACP/JSONL instead) |
-| OpenAI-compatible provider | ✅ | ✅ | ✅ | ✅ DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq/Ollama/LM Studio |
+| OpenAI-compatible provider | ✅ | ✅ | ✅ | ✅ DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq |
 | Native Anthropic provider | ✅ | ✅ | ✅ | ✅ Messages API (streaming + thinking) |
 | Subscription OAuth login | ◐ | ✅ | ✅ | ❌ API keys/env only |
 | Session resume / fork / compact | ✅ | ✅ | ✅ | ✅ all three |
+| Auth login / logout / check | ✅ | ✅ | ✅ | ✅ interactive `auth login`, `logout`, `check [--json]`, `status`, `list` (masked keys, 0600) |
 | File-level rewind | ✅ | ✅ | ❌ | ✅ snapshots + restore + delete created files |
 | Image input | ✅ | ✅ | ✅ | ❌ |
 | Multi-platform | ✅ | ✅ | ✅ | ✅ macOS/Linux/Windows compile; runtime tested on macOS |
@@ -77,7 +78,7 @@ Legend: ✅ built in and exercised; ◐ partial or opt-in; ❌ not built in (pos
 - **Goal verifier and hash-chained audit log in the core**, not add-ons.
 - **Worktree-isolated sub-agents** and **checkpointed file rewind** with base64 before/after snapshots.
 - **Zig 0.17.1 native performance and binary size** with a clean provider/runtime/tool/interface split and leak-clean tests under `SafeAllocator`.
-- **Discoverability built in**: styled TUI startup banner (version/model/mode/sandbox/workspace/hints), comprehensive `jig --help` covering every flag, per-command help (`jig help serve|auth|doctor|mcp|skills|sessions|audit|rpc|acp` or `jig <cmd> --help`), TUI `/help` with all commands and keys, `jig doctor` including audit-chain status, and a CLI audit verifier (`jig audit verify`).
+- **Discoverability built in**: niya-style TUI startup banner (rules, brand tagline, Model / Resources / Shortcuts rows), agy-inspired theme shared with the Web UI, comprehensive `jig --help` covering every flag, per-command help (`jig help serve|auth|doctor|mcp|skills|sessions|audit|rpc|acp` or `jig <cmd> --help`), TUI `/help` with all commands and keys, `jig doctor` including credential source and audit-chain status, and a CLI audit verifier (`jig audit verify`).
 
 ## Known gaps and roadmap
 
