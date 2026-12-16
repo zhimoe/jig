@@ -264,6 +264,71 @@ def test_cli_basics(tmp: Path, base: str, env: dict):
     print("PASS cli basics")
 
 
+def test_auth(tmp: Path, env: dict):
+    ad = tmp / "agent_auth"; ad.mkdir()
+    w = tmp / "work_auth"; w.mkdir()
+    secret = "sk-unit-test-secret-0123456789"
+    r = run([str(BIN), "auth", "login", "deepseek", "--api-key", secret, "--model", "deepseek/deepseek-flash",
+             "--thinking", "high", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 0 and "Saved" in r.stdout, r.stdout + r.stderr
+    authp = ad / "auth.json"
+    data = json.loads(authp.read_text())
+    assert data["deepseek"]["key"] == secret, data
+    if os.name != "nt":
+        assert (authp.stat().st_mode & 0o777) == 0o600, oct(authp.stat().st_mode & 0o777)
+    cfg = json.loads((ad / "config.json").read_text())
+    assert cfg["provider"] == "deepseek" and cfg["model"] == "deepseek/deepseek-flash" and cfg["effort"] == "high", cfg
+    r = run([str(BIN), "auth", "check", "deepseek", "--json", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    obj = json.loads(r.stdout)
+    assert obj["provider"] == "deepseek" and obj["status"] == "ready" and obj["source"] == "auth.json", obj
+    r = run([str(BIN), "auth", "status", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 0 and "deepseek/deepseek-flash" in r.stdout and "ready" in r.stdout, r.stdout
+    r = run([str(BIN), "auth", "list", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 0 and "deepseek" in r.stdout and secret not in r.stdout, r.stdout
+    r = run([str(BIN), "auth", "logout", "deepseek", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 0 and "Removed" in r.stdout, r.stdout
+    r = run([str(BIN), "auth", "check", "deepseek", "--agent-dir", str(ad)], w, env)
+    assert r.returncode == 1 and "not_ready" in r.stdout, r.stdout
+    env2 = env.copy(); env2["DEEPSEEK_API_KEY"] = "sk-env-key-abcdefghij"
+    r = run([str(BIN), "auth", "check", "deepseek", "--json", "--agent-dir", str(ad)], w, env2)
+    assert r.returncode == 0 and "environment" in json.loads(r.stdout)["source"], r.stdout
+    # Interactive login over a PTY: default provider, hidden API key prompt.
+    master, slave = pty.openpty()
+    p = subprocess.Popen([str(BIN), "auth", "login", "--agent-dir", str(ad)], cwd=w, env=env,
+                         stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            rdy, _, _ = select.select([master], [], [], 0.05)
+            if rdy:
+                try: chunk = os.read(master, 65536)
+                except OSError: break
+                if not chunk: break
+                buf += chunk
+    drain(0.8)
+    assert b"Select provider:" in buf and b"Choice [1-8]" in buf, buf
+    os.write(master, b"\r")
+    deadline = time.time() + 4
+    while time.time() < deadline and b"API key" not in buf:
+        drain(0.2)
+    assert b"API key" in buf, buf
+    os.write(master, b"sk-interactive-secret-987654321\r")
+    deadline = time.time() + 4
+    while time.time() < deadline and p.poll() is None:
+        drain(0.2)
+    if p.poll() is None:
+        p.kill(); raise AssertionError("interactive auth login did not exit: " + repr(buf[-300:]))
+    assert p.returncode == 0, buf[-400:]
+    assert b"sk-interactive-secret-987654321" not in buf, "API key was echoed in terminal output"
+    d = json.loads((ad / "auth.json").read_text())
+    assert d["deepseek"]["key"] == "sk-interactive-secret-987654321", d
+    print("PASS auth login/logout/check/status/list")
+
+
 def test_headless(tmp: Path, base: str, env: dict):
     w = tmp / "work"; w.mkdir()
     ad = tmp / "agent"; ad.mkdir()
@@ -460,7 +525,7 @@ def test_tui(tmp: Path, base: str, env: dict):
                 buf += data
     drain(1.2)
     assert b"jig" in buf
-    assert b"fast, native coding agent" in buf and "╭".encode() in buf, buf[-600:]
+    assert b"Shortcuts" in buf and "◈ jig".encode() in buf and b"native coding agent" in buf, buf[-700:]
     os.write(master, b"/help\r")
     deadline = time.time() + 4
     while time.time() < deadline and b"Commands:" not in buf:
@@ -640,6 +705,7 @@ def main() -> int:
     try:
         env = env_for(tmp)
         test_cli_basics(tmp, base, env)
+        test_auth(tmp, env)
         test_headless(tmp, base, env)
         test_tool_loop_and_session(tmp, base, env)
         test_rpc(tmp, base, env)
