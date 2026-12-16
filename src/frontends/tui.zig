@@ -1744,8 +1744,6 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
         try pushRow(a, out, content_indent, content_w, cwrap(a, color, theme.sgr.muted, slogan_plain));
     }
 
-    const sub = "provider → runtime → tools → interfaces";
-    try pushRow(a, out, content_indent, content_w, try a.print("  {s}", .{cwrap(a, color, theme.sgr.dim_text, sub)}));
     try out.append(a, "");
 
     const model_val = try a.print("{s}/{s}{s}{s}", .{
