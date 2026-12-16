@@ -144,3 +144,40 @@ jobs:
           version: "0.17.1"
       - name: Check all release targets
         run: ./scripts/cross.sh
+
+  binaries:
+    name: Build binary (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64
+            target: aarch64-macos
+            binary: jig
+          - label: linux-x64
+            target: x86_64-linux
+            binary: jig
+          - label: windows-x64
+            target: x86_64-windows
+            binary: jig.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+      - name: Build ReleaseFast for ${{ matrix.target }}
+        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --prefix dist
+      - name: Verify artifact
+        run: |
+          test -s "dist/bin/${{ matrix.binary }}"
+          file "dist/bin/${{ matrix.binary }}" || true
+          ls -lh "dist/bin/${{ matrix.binary }}"
+      - name: Smoke run (linux-x64)
+        if: matrix.target == 'x86_64-linux'
+        run: ./dist/bin/jig --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jig-${{ matrix.label }}
+          path: dist/bin/${{ matrix.binary }}
+          if-no-files-found: error

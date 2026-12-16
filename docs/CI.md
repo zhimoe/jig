@@ -37,6 +37,7 @@ and `make e2e-sdk` wrap the commands above.
 | `tsan` | ReleaseSafe `zig build test -Dsanitize-thread=true` on Linux and macOS |
 | `fuzz` | seed replay + `zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000` |
 | `mutation` | `scripts/mutation_gate.py` (six targeted mutations on a temp copy must be killed) |
+| `binaries` | Builds ReleaseFast binaries for `aarch64-macos` (macOS arm64), `x86_64-linux` (Linux x64), and `x86_64-windows` (Windows x64), verifies each artifact, and uploads `jig-macos-arm64` / `jig-linux-x64` / `jig-windows-x64` |
 | `cross` | `scripts/cross.sh` over five targets |
 
 `.github/workflows/fuzz.yml` runs a longer fuzz pass nightly (default 500,000
