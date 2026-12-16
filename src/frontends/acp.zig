@@ -11,8 +11,7 @@ const agent_mod = @import("../agent/agent.zig");
 const provider = @import("../provider/provider.zig");
 const policy_mod = @import("../coding/policy.zig");
 const session_mod = @import("../agent/session.zig");
-const approval_mod = @import("../agent/approval.zig");
-const Cancel = @import("../support/cancel.zig").Cancel;
+const host_mod = @import("../agent/host.zig");
 const version = @import("build_options").version;
 
 const perm_id_prefix = "jig-perm-";
@@ -40,39 +39,26 @@ const AcpSession = struct {
     acp: *Acp,
     id: []u8,
     cwd: []u8,
+    host: *host_mod.SessionHost,
+    /// Convenience alias owned by `host`.
     agent: *agent_mod.Agent,
-    session: ?*session_mod.Session = null,
-    cancel: Cancel = .{},
-    mutex: Io.Mutex = .init,
-    running: bool = false,
-    worker: ?std.Thread = null,
-    perm: approval_mod.Gate = .{},
 
     fn isRunning(self: *AcpSession) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.running;
+        return self.host.isRunning();
     }
 
     fn joinWorker(self: *AcpSession) void {
-        self.mutex.lockUncancelable(self.io);
-        const w = self.worker;
-        self.worker = null;
-        self.mutex.unlock(self.io);
-        if (w) |t| t.join();
+        self.host.joinWorker();
     }
 
     fn stopTurn(self: *AcpSession) void {
-        self.cancel.cancel();
+        self.host.stopTurn();
         self.acp.clearPendingPermsFor(self);
-        self.perm.denyPending(self.io);
     }
 
     fn deinit(self: *AcpSession) void {
         self.stopTurn();
-        self.joinWorker();
-        if (self.session) |s| s.deinit();
-        self.agent.deinit();
+        self.host.deinit();
         self.gpa.free(self.cwd);
         self.gpa.free(self.id);
         self.gpa.destroy(self);
@@ -154,7 +140,7 @@ const AcpSession = struct {
 
     fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
         const self: *AcpSession = @ptrCast(@alignCast(ctx.?));
-        if (self.cancel.requested()) return false;
+        if (self.host.cancelRequested()) return false;
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -177,152 +163,32 @@ const AcpSession = struct {
                 },
             },
         }) catch {
-            self.perm.denyPending(self.io);
+            self.host.denyPendingPermission();
             return false;
         };
         self.acp.writeLine(a, payload);
-        const allow = self.perm.waitDecision(self.io, &self.cancel);
-        if (self.cancel.requested()) return false;
+        const allow = self.host.waitPermission();
+        if (self.host.cancelRequested()) return false;
         return allow;
     }
 
-    const OwnedImage = struct {
-        media_type: []u8,
-        data: []u8,
-    };
-
-    const Job = struct {
-        cs: *AcpSession,
-        id_json: []u8,
-        text: []u8,
-        images: []OwnedImage,
-    };
-
-    fn freeOwnedImages(gpa: Allocator, imgs: []OwnedImage) void {
-        for (imgs) |im| {
-            gpa.free(im.media_type);
-            gpa.free(im.data);
-        }
-        if (imgs.len > 0) gpa.free(imgs);
-    }
-
     fn startPrompt(self: *AcpSession, id: json.Value, text: []const u8, images_in: []const provider.ImageAttachment) enum { started, busy, failed } {
-        if (self.isRunning()) return .busy;
-        self.joinWorker();
-
-        self.mutex.lockUncancelable(self.io);
-        if (self.running) {
-            self.mutex.unlock(self.io);
-            return .busy;
-        }
-        self.running = true;
-        self.cancel.reset();
-        self.mutex.unlock(self.io);
-
-        const id_json = json.stringify(self.gpa, id) catch {
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return .failed;
+        const id_json = json.stringify(self.gpa, id) catch return .failed;
+        defer self.gpa.free(id_json);
+        return switch (self.host.submit(.{ .text = text, .images = images_in, .tag = id_json })) {
+            .started => .started,
+            .busy, .queued => .busy,
+            .failed => .failed,
         };
-        const owned_text = self.gpa.dupe(u8, text) catch {
-            self.gpa.free(id_json);
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return .failed;
-        };
-        var owned_imgs: []OwnedImage = &.{};
-        if (images_in.len > 0) {
-            owned_imgs = self.gpa.alloc(OwnedImage, images_in.len) catch {
-                self.gpa.free(owned_text);
-                self.gpa.free(id_json);
-                self.mutex.lockUncancelable(self.io);
-                self.running = false;
-                self.mutex.unlock(self.io);
-                return .failed;
-            };
-            var built: usize = 0;
-            for (images_in) |im| {
-                const mt = self.gpa.dupe(u8, im.media_type) catch {
-                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
-                    self.gpa.free(owned_imgs);
-                    self.gpa.free(owned_text);
-                    self.gpa.free(id_json);
-                    self.mutex.lockUncancelable(self.io);
-                    self.running = false;
-                    self.mutex.unlock(self.io);
-                    return .failed;
-                };
-                const dt = self.gpa.dupe(u8, im.data) catch {
-                    self.gpa.free(mt);
-                    freeOwnedImages(self.gpa, owned_imgs[0..built]);
-                    self.gpa.free(owned_imgs);
-                    self.gpa.free(owned_text);
-                    self.gpa.free(id_json);
-                    self.mutex.lockUncancelable(self.io);
-                    self.running = false;
-                    self.mutex.unlock(self.io);
-                    return .failed;
-                };
-                owned_imgs[built] = .{ .media_type = mt, .data = dt };
-                built += 1;
-            }
-        }
-        const job = self.gpa.create(Job) catch {
-            freeOwnedImages(self.gpa, owned_imgs);
-            self.gpa.free(owned_text);
-            self.gpa.free(id_json);
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return .failed;
-        };
-        job.* = .{ .cs = self, .id_json = id_json, .text = owned_text, .images = owned_imgs };
-
-        const t = std.Thread.spawn(.{}, workerMain, .{job}) catch {
-            freeOwnedImages(self.gpa, job.images);
-            self.gpa.free(job.text);
-            self.gpa.free(job.id_json);
-            self.gpa.destroy(job);
-            self.mutex.lockUncancelable(self.io);
-            self.running = false;
-            self.mutex.unlock(self.io);
-            return .failed;
-        };
-        self.mutex.lockUncancelable(self.io);
-        self.worker = t;
-        self.mutex.unlock(self.io);
-        return .started;
     }
 
-    fn workerMain(job: *Job) void {
-        const self = job.cs;
-        const gpa = self.gpa;
-        const id_json = job.id_json;
-        const text = job.text;
-        const owned_imgs = job.images;
-        defer gpa.destroy(job);
-
-        var img_buf: [provider.max_images_per_prompt]provider.ImageAttachment = undefined;
-        const img_n = @min(owned_imgs.len, img_buf.len);
-        for (0..img_n) |i| {
-            img_buf[i] = .{ .media_type = owned_imgs[i].media_type, .data = owned_imgs[i].data };
-        }
-        const result = self.agent.runTurnWithImages(text, img_buf[0..img_n]);
-        freeOwnedImages(gpa, owned_imgs);
-        gpa.free(text);
-        if (self.session) |s| {
-            s.syncMessages(self.agent.messages.items);
-            s.save() catch {};
-        }
-
-        var tmp: std.heap.ArenaAllocator = .init(gpa);
+    fn onTurnDone(ctx: ?*anyopaque, host: *host_mod.SessionHost, result: *const agent_mod.TurnResult, tag: []const u8) void {
+        const self: *AcpSession = @ptrCast(@alignCast(ctx.?));
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const id_val = json.parse(a, id_json) catch json.Value.null;
-        gpa.free(id_json);
-        const stop: []const u8 = if (self.cancel.requested() or std.mem.eql(u8, result.stop_reason, "cancelled"))
+        const id_val = json.parse(a, tag) catch json.Value.null;
+        const stop: []const u8 = if (host.cancelRequested() or std.mem.eql(u8, result.stop_reason, "cancelled"))
             "cancelled"
         else if (std.mem.eql(u8, result.stop_reason, "max_tokens"))
             "max_tokens"
@@ -331,13 +197,6 @@ const AcpSession = struct {
         else
             "end_turn";
         const resp = json.object(a, .{ .stopReason = stop }) catch json.emptyObject();
-
-        // Release busy state before writing the final response so a client that
-        // immediately submits the next turn does not observe a transient busy error.
-        self.mutex.lockUncancelable(self.io);
-        self.running = false;
-        self.mutex.unlock(self.io);
-
         self.acp.sendResult(a, id_val, resp);
     }
 };
@@ -357,12 +216,12 @@ const Acp = struct {
     fn registerPendingPerm(self: *Acp, cs: *AcpSession, tool: []const u8, args: []const u8) ?u64 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (cs.cancel.requested()) return null;
+        if (cs.host.cancelRequested()) return null;
         const pid = self.perm_seq;
         self.perm_seq += 1;
-        cs.perm.arm(self.io, pid, tool, "", args);
+        cs.host.armPermission(pid, tool, "", args);
         self.pending_perms.put(self.gpa, pid, cs) catch {
-            cs.perm.denyPending(self.io);
+            cs.host.denyPendingPermission();
             return null;
         };
         return pid;
@@ -393,7 +252,7 @@ const Acp = struct {
         const removed = self.pending_perms.fetchRemove(pid);
         self.mutex.unlock(self.io);
         if (removed) |kv| {
-            return kv.value.perm.resolve(self.io, pid, allow);
+            return kv.value.host.resolvePermission(pid, allow);
         }
         return false;
     }
@@ -434,6 +293,7 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
         .acp = acp,
         .id = sid_copy,
         .cwd = cwd_copy,
+        .host = undefined,
         .agent = undefined,
     };
 
@@ -441,7 +301,8 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
     settings.cwd = cwd_copy;
     settings.mode = "ask";
     settings.no_session = false;
-    const agent = try agent_mod.Agent.init(.{
+    const initial_session = session_mod.Session.init(gpa, ctx.io, ctx.agent_dir, cwd_copy, ctx.model.id, "acp session") catch null;
+    const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = ctx.io,
         .env = ctx.env,
@@ -450,10 +311,17 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
         .agent_dir = ctx.agent_dir,
         .settings = settings,
         .model = ctx.model,
-    }, &cs.cancel);
-    cs.agent = agent;
+        .session = initial_session,
+        .on_done = AcpSession.onTurnDone,
+        .on_done_ctx = cs,
+        .allow_queue = false,
+    }) catch |e| {
+        if (initial_session) |s| s.deinit();
+        return e;
+    };
+    cs.host = host;
+    cs.agent = host.agent;
     cs.agent.observer = cs.observer();
-    cs.session = session_mod.Session.init(gpa, ctx.io, ctx.agent_dir, cwd_copy, ctx.model.id, "acp session") catch null;
     cs.agent.on_change_ctx = null;
     return cs;
 }
@@ -559,10 +427,9 @@ pub fn run(ctx: anytype) u8 {
                 acp.sendError(ta, id_opt orelse .null, -32603, @errorName(e));
                 continue;
             };
-            if (cs.session) |s| {
+            if (cs.host.session != null) {
                 if (session_mod.Session.load(gpa, io, ctx.agent_dir, sid)) |loaded| {
-                    s.deinit();
-                    cs.session = loaded;
+                    cs.host.replaceSession(loaded);
                     cs.agent.importMessages(loaded.messages.items);
                 } else |_| {}
             }

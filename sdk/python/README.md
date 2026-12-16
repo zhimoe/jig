@@ -5,6 +5,33 @@ Zero-dependency Python Agent SDK for [`jig`](../../README.md), supporting both:
 1. **Remote Web / Server mode (`HttpTransport`)** — connects over HTTP + SSE to a remote `jig serve` daemon (with Bearer token auth, `--workspace-root` confinement, per-session options, streaming deltas, interactive tool approvals, `fork`, `rewind`, and `cancel`).
 2. **Subprocess RPC mode (`RpcTransport`)** — spawns an isolated `jig --mode rpc` subprocess over bidirectional JSONL stdio (the same architecture as Claude Agent SDK).
 
+## 3. In-process FFI mode (`FfiClient`, libjig C ABI)
+
+Build the shared library (`zig build lib`, or install into `zig-out-safe/` with
+`zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe`) and point
+`JIG_LIB` at it (or pass `library_path=`). The same zero-dependency package loads
+it with `ctypes`:
+
+```python
+from jig_sdk import FfiClient
+
+with FfiClient({
+    "cwd": ".",
+    "provider": "deepseek",
+    "model": "deepseek-flash",
+    "api_key": "...",
+    "mode": "ask",
+    "persist_session": True,
+}) as client:
+    result = client.run("Fix the failing test", on_permission=lambda req: req.tool == "read")
+    print(result.final_text)
+```
+
+`FfiClient` exposes `prompt` (raw JSON result + event callback), `run` (aggregated
+`RunResult` with typed events), `stream` (generator), `cancel`, `status`,
+`set_mode`, `compact`, `rewind(keep_len, dry_run=...)` and `session_id`. The C
+contract is documented in [`include/jig.h`](../../include/jig.h).
+
 ## Install
 
 ```bash

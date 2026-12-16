@@ -8,82 +8,21 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
+const events = @import("../protocol/events.zig");
 const config = @import("../provider/config.zig");
 const agent_mod = @import("../agent/agent.zig");
 const provider = @import("../provider/provider.zig");
 const policy_mod = @import("../coding/policy.zig");
 const session_mod = @import("../agent/session.zig");
-const approval_mod = @import("../agent/approval.zig");
-const Cancel = @import("../support/cancel.zig").Cancel;
+const host_mod = @import("../agent/host.zig");
 const version = @import("build_options").version;
-
-const OwnedImage = struct {
-    media_type: []u8,
-    data: []u8,
-};
-
-fn freeOwnedImages(gpa: Allocator, imgs: []OwnedImage) void {
-    for (imgs) |im| {
-        gpa.free(im.media_type);
-        gpa.free(im.data);
-    }
-    if (imgs.len > 0) gpa.free(imgs);
-}
-
-fn cloneOwnedImages(gpa: Allocator, imgs: []const provider.ImageAttachment) Allocator.Error![]OwnedImage {
-    if (imgs.len == 0) return &.{};
-    const out = try gpa.alloc(OwnedImage, imgs.len);
-    var n: usize = 0;
-    errdefer {
-        for (out[0..n]) |im| {
-            gpa.free(im.media_type);
-            gpa.free(im.data);
-        }
-        gpa.free(out);
-    }
-    for (imgs) |im| {
-        const mt = try gpa.dupe(u8, im.media_type);
-        errdefer gpa.free(mt);
-        const dt = try gpa.dupe(u8, im.data);
-        out[n] = .{ .media_type = mt, .data = dt };
-        n += 1;
-    }
-    return out;
-}
-
-const Queued = struct {
-    id_json: []u8,
-    text: []u8,
-    images: []OwnedImage = &.{},
-};
 
 const Rpc = struct {
     gpa: Allocator,
     io: Io,
-    agent: *agent_mod.Agent,
-    session: ?*session_mod.Session,
-    cancel: Cancel = .{},
-    mutex: Io.Mutex = .init,
+    host: *host_mod.SessionHost,
     out_mutex: Io.Mutex = .init,
-    running: bool = false,
-    worker: ?std.Thread = null,
-    queued: ?Queued = null,
-    perm: approval_mod.Gate = .{},
-    perm_seq: u64 = 1,
-    closed: bool = false,
-
-    fn lock(self: *Rpc) void {
-        self.mutex.lockUncancelable(self.io);
-    }
-    fn unlock(self: *Rpc) void {
-        self.mutex.unlock(self.io);
-    }
-
-    fn isBusy(self: *Rpc) bool {
-        self.lock();
-        defer self.unlock();
-        return self.running or self.queued != null;
-    }
+    perm_seq: std.atomic.Value(u64) = .init(1),
 
     fn emitValue(self: *Rpc, a: Allocator, v: json.Value) void {
         const line = json.stringify(a, v) catch return;
@@ -123,49 +62,48 @@ const Rpc = struct {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
-        self.emitEvent(tmp.allocator(), json.object(tmp.allocator(), .{ .type = "text", .text = s }) catch return);
+        self.emitEvent(tmp.allocator(), events.text(tmp.allocator(), s) catch return);
     }
     fn onThinking(ctx: ?*anyopaque, s: []const u8) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
-        self.emitEvent(tmp.allocator(), json.object(tmp.allocator(), .{ .type = "thinking", .text = s }) catch return);
+        self.emitEvent(tmp.allocator(), events.thinking(tmp.allocator(), s) catch return);
     }
     fn onToolStart(ctx: ?*anyopaque, id: []const u8, name: []const u8, input: json.Value) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        self.emitEvent(a, json.object(a, .{ .type = "tool_start", .toolCallId = id, .toolName = name, .input = input }) catch return);
+        self.emitEvent(a, events.toolStart(a, id, name, input) catch return);
     }
     fn onToolEnd(ctx: ?*anyopaque, id: []const u8, name: []const u8, content: []const u8, is_error: bool) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        const shown = if (content.len > 40_000) (util.truncateMiddle(a, content, 40_000) catch content) else content;
-        self.emitEvent(a, json.object(a, .{ .type = "tool_end", .toolCallId = id, .toolName = name, .content = shown, .isError = is_error }) catch return);
+        self.emitEvent(a, events.toolEnd(a, id, name, content, is_error) catch return);
     }
     fn onTurnEnd(ctx: ?*anyopaque, res: *const provider.Response) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        self.emitEvent(a, json.object(a, .{ .type = "turn_end", .stopReason = res.stop_reason, .tokensIn = res.tokens_in, .tokensOut = res.tokens_out, .cacheRead = res.cache_read, .costUsd = res.cost_usd }) catch return);
+        self.emitEvent(a, events.turnEnd(a, res.stop_reason, res.tokens_in, res.tokens_out, res.cache_read, res.cost_usd) catch return);
     }
     fn onAgentEnd(ctx: ?*anyopaque, res: *const agent_mod.TurnResult) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        self.emitEvent(a, json.object(a, .{ .type = "agent_end", .stopReason = res.stop_reason, .@"error" = if (res.err.len > 0) res.err else null, .finalText = res.final_text, .steps = res.steps, .tokensIn = res.tokens_in, .tokensOut = res.tokens_out, .costUsd = res.cost_usd }) catch return);
+        self.emitEvent(a, events.agentEnd(a, res.stop_reason, res.err, res.final_text, res.steps, res.tokens_in, res.tokens_out, res.cost_usd) catch return);
     }
     fn onStatus(ctx: ?*anyopaque, s: []const u8) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
-        self.emitEvent(a, json.object(a, .{ .type = "status", .message = s }) catch return);
+        self.emitEvent(a, events.status(a, s) catch return);
     }
     fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
@@ -173,166 +111,34 @@ const Rpc = struct {
         defer tmp.deinit();
         const a = tmp.allocator();
         const args = json.stringify(a, input) catch "";
-        self.lock();
-        const pid = self.perm_seq;
-        self.perm_seq += 1;
-        self.unlock();
-        self.perm.arm(self.io, pid, tool, "", args);
-        self.emitEvent(a, json.object(a, .{ .type = "permission", .id = pid, .tool = tool, .input = input }) catch {
-            self.perm.denyPending(self.io);
+        const pid = self.perm_seq.fetchAdd(1, .monotonic);
+        self.host.armPermission(pid, tool, "", args);
+        self.emitEvent(a, events.permission(a, pid, tool, input) catch {
+            self.host.denyPendingPermission();
             return false;
         });
-        const allow = self.perm.waitDecision(self.io, &self.cancel);
-        if (self.cancel.requested()) return false;
+        const allow = self.host.waitPermission();
+        if (self.host.cancelRequested()) return false;
         return allow;
     }
 
-    fn joinWorker(self: *Rpc) void {
-        self.lock();
-        const w = self.worker;
-        self.worker = null;
-        self.unlock();
-        if (w) |t| t.join();
-    }
-
-    fn stopAll(self: *Rpc) void {
-        self.lock();
-        self.closed = true;
-        if (self.queued) |q| {
-            self.gpa.free(q.id_json);
-            self.gpa.free(q.text);
-            freeOwnedImages(self.gpa, q.images);
-            self.queued = null;
-        }
-        self.unlock();
-        self.cancel.cancel();
-        self.perm.denyPending(self.io);
-        self.joinWorker();
-    }
-
-    fn startWorker(self: *Rpc, id_json: []u8, text: []const u8, images: []const provider.ImageAttachment) bool {
-        self.lock();
-        if (self.running) {
-            self.unlock();
-            self.gpa.free(id_json);
-            return false;
-        }
-        self.running = true;
-        self.cancel.reset();
-        self.unlock();
-        const job = self.gpa.create(Job) catch {
-            self.gpa.free(id_json);
-            self.lock();
-            self.running = false;
-            self.unlock();
-            return false;
-        };
-        const owned_text = self.gpa.dupe(u8, text) catch {
-            self.gpa.free(id_json);
-            self.gpa.destroy(job);
-            self.lock();
-            self.running = false;
-            self.unlock();
-            return false;
-        };
-        const owned_imgs = cloneOwnedImages(self.gpa, images) catch {
-            self.gpa.free(owned_text);
-            self.gpa.free(id_json);
-            self.gpa.destroy(job);
-            self.lock();
-            self.running = false;
-            self.unlock();
-            return false;
-        };
-        job.* = .{ .rpc = self, .id_json = id_json, .text = owned_text, .images = owned_imgs };
-        const t = std.Thread.spawn(.{}, workerMain, .{job}) catch {
-            freeOwnedImages(self.gpa, job.images);
-            self.gpa.free(job.id_json);
-            self.gpa.free(job.text);
-            self.gpa.destroy(job);
-            self.lock();
-            self.running = false;
-            self.unlock();
-            return false;
-        };
-        self.lock();
-        self.worker = t;
-        self.unlock();
-        return true;
-    }
-
-    const Job = struct { rpc: *Rpc, id_json: []u8, text: []u8, images: []OwnedImage };
-
-    fn workerMain(job: *Job) void {
-        const self = job.rpc;
-        const gpa = self.gpa;
-        var id_json = job.id_json;
-        var text = job.text;
-        var imgs = job.images;
-        defer gpa.destroy(job);
-        while (true) {
-            var img_buf: [provider.max_images_per_prompt]provider.ImageAttachment = undefined;
-            const img_n = @min(imgs.len, img_buf.len);
-            for (0..img_n) |i| img_buf[i] = .{ .media_type = imgs[i].media_type, .data = imgs[i].data };
-            const result = self.agent.runTurnWithImages(text, img_buf[0..img_n]);
-            freeOwnedImages(gpa, imgs);
-            gpa.free(text);
-            if (self.session) |s| {
-                s.syncMessages(self.agent.messages.items);
-                s.save() catch {};
-            }
-
-            // Prepare response in a thread-local arena before releasing `running`
-            // so the caller never observes a transient busy state right after
-            // receiving the final response.
-            var tmp: std.heap.ArenaAllocator = .init(gpa);
-            const a = tmp.allocator();
-            const id_val = json.parse(a, id_json) catch json.Value.null;
-            gpa.free(id_json);
-            const resp_obj = json.object(a, .{
-                .stop_reason = result.stop_reason,
-                .@"error" = if (result.err.len > 0) result.err else null,
-                .final_text = result.final_text,
-                .steps = result.steps,
-                .tokens_in = result.tokens_in,
-                .tokens_out = result.tokens_out,
-                .cost_usd = result.cost_usd,
-            }) catch json.emptyObject();
-
-            self.lock();
-            const next = if (!self.closed) self.queued else null;
-            if (self.closed) {
-                if (self.queued) |q| {
-                    gpa.free(q.id_json);
-                    gpa.free(q.text);
-                    freeOwnedImages(gpa, q.images);
-                    self.queued = null;
-                }
-            } else {
-                self.queued = null;
-            }
-            if (next == null) {
-                self.running = false;
-            } else {
-                self.cancel.reset();
-            }
-            self.unlock();
-
-            self.respond(a, id_val, resp_obj);
-            tmp.deinit();
-
-            if (next) |qq| {
-                id_json = qq.id_json;
-                text = qq.text;
-                imgs = qq.images;
-                continue;
-            }
-            break;
-        }
-    }
-
-    fn answerPermission(self: *Rpc, id: u64, allow: bool) bool {
-        return self.perm.resolve(self.io, id, allow);
+    fn onTurnDone(ctx: ?*anyopaque, host: *host_mod.SessionHost, result: *const agent_mod.TurnResult, tag: []const u8) void {
+        const self: *Rpc = @ptrCast(@alignCast(ctx.?));
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        _ = host;
+        const id_val = json.parse(a, tag) catch json.Value.null;
+        const resp_obj = json.object(a, .{
+            .stop_reason = result.stop_reason,
+            .@"error" = if (result.err.len > 0) result.err else null,
+            .final_text = result.final_text,
+            .steps = result.steps,
+            .tokens_in = result.tokens_in,
+            .tokens_out = result.tokens_out,
+            .cost_usd = result.cost_usd,
+        }) catch json.emptyObject();
+        self.respond(a, id_val, resp_obj);
     }
 };
 
@@ -345,14 +151,13 @@ pub fn run(ctx: anytype) u8 {
     var rpc: Rpc = .{
         .gpa = gpa,
         .io = io,
-        .agent = undefined,
-        .session = null,
+        .host = undefined,
     };
-    // Initialize session and agent after rpc is placed so cancel pointer is stable.
-    if (!ctx.settings.no_session) {
-        rpc.session = session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, "rpc session") catch null;
-    }
-    const agent = agent_mod.Agent.init(.{
+    const initial_session: ?*session_mod.Session = if (!ctx.settings.no_session)
+        session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, "rpc session") catch null
+    else
+        null;
+    const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = io,
         .env = ctx.env,
@@ -361,16 +166,20 @@ pub fn run(ctx: anytype) u8 {
         .agent_dir = ctx.agent_dir,
         .settings = ctx.settings,
         .model = ctx.model,
-    }, &rpc.cancel) catch |e| {
-        if (rpc.session) |s| s.deinit();
+        .session = initial_session,
+        .on_done = Rpc.onTurnDone,
+        .on_done_ctx = &rpc,
+        .allow_queue = true,
+    }) catch |e| {
+        if (initial_session) |s| s.deinit();
         _ = std.Io.File.stderr().writeStreamingAll(io, "jig rpc: cannot initialize agent: ") catch {};
         _ = std.Io.File.stderr().writeStreamingAll(io, @errorName(e)) catch {};
         _ = std.Io.File.stderr().writeStreamingAll(io, "\n") catch {};
         return 1;
     };
-    rpc.agent = agent;
-    defer agent.deinit();
-    defer if (rpc.session) |s| s.deinit();
+    rpc.host = host;
+    defer host.deinit();
+    const agent = host.agent;
     agent.observer = rpc.observer();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
@@ -396,7 +205,7 @@ pub fn run(ctx: anytype) u8 {
             rpc.respond(ta, id, json.object(ta, .{
                 .name = "jig",
                 .version = version,
-                .protocol = "jig-rpc/1",
+                .protocol = events.rpc_protocol,
                 .capabilities = .{ .streaming = true, .tools = true, .sessions = true, .permissions = true, .followup_queue = true, .cancel = true, .images = agent.model.vision },
                 .model = .{ .provider = agent.model.provider, .id = agent.model.id, .vision = agent.model.vision },
             }) catch json.emptyObject());
@@ -426,78 +235,40 @@ pub fn run(ctx: anytype) u8 {
                 rpc.respondErr(ta, id, "text is required");
                 continue;
             }
-            // If idle and joined old worker, start immediately; otherwise queue one follow-up.
-            const idle = blk: {
-                rpc.lock();
-                defer rpc.unlock();
-                break :blk !rpc.running;
+            const tag = json.stringify(gpa, id) catch {
+                rpc.respondErr(ta, id, "out of memory");
+                continue;
             };
-            if (idle) rpc.joinWorker();
-            if (idle) {
-                const id_json = json.stringify(gpa, id) catch {
-                    rpc.respondErr(ta, id, "out of memory");
-                    continue;
-                };
-                if (rpc.startWorker(id_json, text, imgs.items)) {
-                    rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .accepted = true }) catch return 1);
-                    continue;
-                }
+            defer gpa.free(tag);
+            switch (rpc.host.submit(.{ .text = text, .images = imgs.items, .tag = tag })) {
+                .started => rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .accepted = true }) catch return 1),
+                .queued => rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .queued = true }) catch return 1),
+                .busy => rpc.respondErr(ta, id, "busy: a turn is running and a follow-up is already queued"),
+                .failed => rpc.respondErr(ta, id, "cannot start turn"),
             }
-            rpc.lock();
-            if (rpc.queued != null) {
-                rpc.unlock();
-                rpc.respondErr(ta, id, "busy: a turn is running and a follow-up is already queued");
-                continue;
-            }
-            const id_json = json.stringify(gpa, id) catch {
-                rpc.unlock();
-                rpc.respondErr(ta, id, "out of memory");
-                continue;
-            };
-            const owned = gpa.dupe(u8, text) catch {
-                gpa.free(id_json);
-                rpc.unlock();
-                rpc.respondErr(ta, id, "out of memory");
-                continue;
-            };
-            const owned_imgs = cloneOwnedImages(gpa, imgs.items) catch {
-                gpa.free(owned);
-                gpa.free(id_json);
-                rpc.unlock();
-                rpc.respondErr(ta, id, "out of memory");
-                continue;
-            };
-            rpc.queued = .{ .id_json = id_json, .text = owned, .images = owned_imgs };
-            rpc.unlock();
-            rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .queued = true }) catch return 1);
             continue;
         }
         if (std.mem.eql(u8, method, "cancel")) {
-            rpc.cancel.cancel();
-            rpc.perm.denyPending(io);
+            rpc.host.stopTurn();
             rpc.respond(ta, id, json.object(ta, .{ .ok = true }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "permission")) {
             const pid: u64 = @intCast(@max(json.intOr(params, "id", 0), 0));
             const allow = json.boolOr(params, "allow", false);
-            const ok = rpc.answerPermission(pid, allow);
+            const ok = rpc.host.resolvePermission(pid, allow);
             rpc.respond(ta, id, json.object(ta, .{ .ok = ok }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "status") or std.mem.eql(u8, method, "get_state")) {
-            const running = blk: {
-                rpc.lock();
-                defer rpc.unlock();
-                break :blk rpc.running;
-            };
+            const running = rpc.host.isRunning();
             rpc.respond(ta, id, json.object(ta, .{
                 .running = running,
                 .model = .{ .provider = agent.model.provider, .id = agent.model.id },
                 .mode = @tagName(agent.mode),
                 .messages = agent.messageCount(),
                 .usage = .{ .input = agent.usage_in, .output = agent.usage_out, .cache_read = agent.usage_cache_read, .cost_usd = agent.usage_cost },
-                .session_id = if (rpc.session) |s| s.id else null,
+                .session_id = if (rpc.host.session) |s| s.id else null,
                 .skills = agent.skills.list.items.len,
                 .mcp_servers = agent.mcp.servers.items.len,
             }) catch json.emptyObject());
@@ -508,23 +279,23 @@ pub fn run(ctx: anytype) u8 {
                 rpc.respondErr(ta, id, "invalid mode");
                 continue;
             };
-            if (rpc.isBusy()) {
+            if (rpc.host.isBusy()) {
                 rpc.respondErr(ta, id, "session is busy");
                 continue;
             }
-            rpc.joinWorker();
+            rpc.host.joinWorker();
             agent.mode = m;
             rpc.respond(ta, id, json.object(ta, .{ .ok = true, .mode = @tagName(m) }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "compact")) {
-            if (rpc.isBusy()) {
+            if (rpc.host.isBusy()) {
                 rpc.respondErr(ta, id, "session is busy");
                 continue;
             }
-            rpc.joinWorker();
+            rpc.host.joinWorker();
             const did = agent.compact();
-            if (rpc.session) |s| {
+            if (rpc.host.session) |s| {
                 s.syncMessages(agent.messages.items);
                 s.save() catch {};
             }
@@ -532,22 +303,22 @@ pub fn run(ctx: anytype) u8 {
             continue;
         }
         if (std.mem.eql(u8, method, "new_session")) {
-            if (rpc.isBusy()) {
+            if (rpc.host.isBusy()) {
                 rpc.respondErr(ta, id, "session is busy");
                 continue;
             }
-            rpc.joinWorker();
-            if (rpc.session) |s| s.deinit();
-            rpc.session = if (!ctx.settings.no_session)
+            rpc.host.joinWorker();
+            const new_session: ?*session_mod.Session = if (!ctx.settings.no_session)
                 session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, agent.model.id, "rpc session") catch null
             else
                 null;
+            rpc.host.replaceSession(new_session);
             agent.resetConversation();
-            rpc.respond(ta, id, json.object(ta, .{ .ok = true, .session_id = if (rpc.session) |s| s.id else null }) catch json.emptyObject());
+            rpc.respond(ta, id, json.object(ta, .{ .ok = true, .session_id = if (rpc.host.session) |s| s.id else null }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "shutdown") or std.mem.eql(u8, method, "exit")) {
-            rpc.stopAll();
+            rpc.host.shutdown();
             rpc.respond(ta, id, json.object(ta, .{ .ok = true }) catch json.emptyObject());
             return 0;
         }
@@ -557,6 +328,6 @@ pub fn run(ctx: anytype) u8 {
         }
         rpc.respondErr(ta, id, "unknown method");
     }
-    rpc.stopAll();
+    rpc.host.shutdown();
     return 0;
 }

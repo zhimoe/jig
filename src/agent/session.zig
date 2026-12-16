@@ -311,7 +311,11 @@ pub fn verifyToolCallPairing(msgs: []const json.Value) bool {
 
 pub const Session = struct {
     gpa: Allocator,
+    /// Metadata, changes, and recovery journal storage.
     arena: std.heap.ArenaAllocator,
+    /// Message history storage; replaced on every `syncMessages` so long
+    /// sessions do not accumulate stale copies in a long-lived arena.
+    messages_arena: std.heap.ArenaAllocator,
     io: Io,
     agent_dir: []const u8,
     id: []const u8,
@@ -330,8 +334,11 @@ pub const Session = struct {
 
     pub fn init(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, model: []const u8, first_prompt: []const u8) !*Session {
         const self = try gpa.create(Session);
+        errdefer gpa.destroy(self);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
+        var messages_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer messages_arena.deinit();
         const a = arena.allocator();
         const now = util.nowNs(io);
         const id = try util.newId(a, io, "s");
@@ -339,6 +346,7 @@ pub const Session = struct {
         self.* = .{
             .gpa = gpa,
             .arena = arena,
+            .messages_arena = messages_arena,
             .io = io,
             .agent_dir = try a.dupe(u8, agent_dir),
             .id = id,
@@ -351,10 +359,12 @@ pub const Session = struct {
         // Copy the arena state after all allocations through `a` so the
         // chunks stay owned by self.arena.
         self.arena = arena;
+        self.messages_arena = messages_arena;
         return self;
     }
 
     pub fn deinit(self: *Session) void {
+        self.messages_arena.deinit();
         self.arena.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -366,7 +376,7 @@ pub const Session = struct {
     }
 
     fn ensureMessageIds(self: *Session) void {
-        const a = self.arena.allocator();
+        const a = self.messages_arena.allocator();
         for (self.messages.items) |*m| {
             if (m.* != .object) continue;
             const cur = json.str(m.*, "id");
@@ -401,24 +411,33 @@ pub const Session = struct {
         }
     }
 
-    /// Replaces the stored message list with a deep copy of `msgs`.
+    /// Replaces the stored message list with a deep copy of `msgs`, swapping in
+    /// a fresh messages arena and freeing the previous snapshot. On OOM the
+    /// previous snapshot is left intact.
     pub fn syncMessages(self: *Session, msgs: []const json.Value) void {
-        const a = self.arena.allocator();
+        var new_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        const ma = new_arena.allocator();
         var items: std.ArrayList(json.Value) = .empty;
         for (msgs) |m| {
-            const copy = json.clone(a, m) catch continue;
-            items.append(a, copy) catch break;
+            const copy = json.clone(ma, m) catch {
+                new_arena.deinit();
+                return;
+            };
+            items.append(ma, copy) catch {
+                new_arena.deinit();
+                return;
+            };
         }
+        const old_arena = self.messages_arena;
+        self.messages_arena = new_arena;
         self.messages = items;
         self.ensureMessageIds();
         self.backfillPendingChangeMsgIds();
+        old_arena.deinit();
     }
 
     pub fn setMessages(self: *Session, msgs: []const json.Value) void {
-        self.messages.clearRetainingCapacity();
-        self.messages.appendSlice(self.arena.allocator(), msgs) catch {};
-        self.ensureMessageIds();
-        self.backfillPendingChangeMsgIds();
+        self.syncMessages(msgs);
     }
 
     pub fn addChange(self: *Session, ch: tools.Change, msg_index: usize) void {
@@ -534,7 +553,19 @@ pub const Session = struct {
         const ta = tmp_arena.allocator();
         const file = try util.join(ta, &.{ agent_dir, "sessions", try ta.print("{s}.json", .{id}) });
         const raw = util.readFile(ta, io, file, max_snapshot_read) orelse return error.SessionNotFound;
-        const v = json.parse(ta, raw) catch return error.InvalidSession;
+        return parseStored(gpa, io, agent_dir, id, raw);
+    }
+
+    /// Parses stored session JSON bytes without touching the filesystem.
+    /// Exposed for migration tests and fuzz targets; `load` is the normal entry.
+    pub fn parseStored(gpa: Allocator, io: Io, agent_dir: []const u8, id: []const u8, raw: []const u8) !*Session {
+        var tmp_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer tmp_arena.deinit();
+        const ta = tmp_arena.allocator();
+        const v = json.parse(ta, raw) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSession,
+        };
         if (!json.isObject(v)) return error.InvalidSession;
 
         const self = try gpa.create(Session);
@@ -542,6 +573,9 @@ pub const Session = struct {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        var messages_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer messages_arena.deinit();
+        const ma = messages_arena.allocator();
 
         var read_only = false;
         var read_only_reason: []const u8 = "";
@@ -563,6 +597,7 @@ pub const Session = struct {
         self.* = .{
             .gpa = gpa,
             .arena = arena,
+            .messages_arena = messages_arena,
             .io = io,
             .agent_dir = try a.dupe(u8, agent_dir),
             .id = try a.dupe(u8, json.strOr(v, "id", id)),
@@ -575,7 +610,7 @@ pub const Session = struct {
             .read_only_reason = read_only_reason,
         };
         for (json.arr(v, "messages")) |m| {
-            try self.messages.append(a, try json.clone(a, m));
+            try self.messages.append(ma, try json.clone(ma, m));
         }
         // Stamp stable IDs on legacy messages that predate message IDs.
         for (self.messages.items) |*m| {
@@ -584,9 +619,9 @@ pub const Session = struct {
             if (cur.len > 0) {
                 if (parseSeqSuffix("m", cur)) |n| self.next_msg_seq = @max(self.next_msg_seq, n + 1);
             } else {
-                const gid = try a.print("m{d}", .{self.next_msg_seq});
+                const gid = try ma.print("m{d}", .{self.next_msg_seq});
                 self.next_msg_seq += 1;
-                try m.object.put(a, "id", .{ .string = gid });
+                try m.object.put(ma, "id", .{ .string = gid });
             }
         }
         const legacy_summary_idx = self.hasLegacySummary();
@@ -687,6 +722,7 @@ pub const Session = struct {
             }
         }
         self.arena = arena;
+        self.messages_arena = messages_arena;
         return self;
     }
 
@@ -1326,8 +1362,9 @@ pub const Session = struct {
         const child = try Session.init(self.gpa, self.io, self.agent_dir, self.cwd, self.model, self.title);
         errdefer child.deinit();
         const ca = child.arena.allocator();
+        const cma = child.messages_arena.allocator();
         child.title = try ca.print("{s} (fork)", .{self.title});
-        for (self.messages.items) |m| try child.messages.append(ca, try json.clone(ca, m));
+        for (self.messages.items) |m| try child.messages.append(cma, try json.clone(cma, m));
         for (self.changes.items) |c| try child.changes.append(ca, .{
             .id = try ca.dupe(u8, c.id),
             .msg_id = try ca.dupe(u8, c.msg_id),
@@ -1543,14 +1580,18 @@ test "rewind preflight detects manual edit, missing file, outside path, and corr
     try addTestTurn(a, s1, "edit", "ok");
     const f1 = try util.join(a, &.{ ws, "a.txt" });
     s1.addChange(.{ .path = f1, .before = "v0", .after = "v1" }, 1);
-    try util.writeFile(io, f1, "v1-user-edit");
+    try util.writeFile(io, f1, "v2");
     try s1.save();
+    const plan1 = try s1.planRewind(a, 0);
+    try std.testing.expect(!plan1.ok);
+    try std.testing.expectEqual(@as(usize, 1), plan1.conflicts.len);
+    try std.testing.expectEqual(ConflictKind.content_mismatch, plan1.conflicts[0].kind);
     const r1 = s1.rewind(a, 0);
     try std.testing.expect(!r1.ok);
     try std.testing.expectEqual(@as(usize, 1), r1.conflicts.len);
     try std.testing.expectEqual(ConflictKind.content_mismatch, r1.conflicts[0].kind);
     try std.testing.expectEqual(@as(usize, 2), s1.messages.items.len);
-    try std.testing.expectEqualStrings("v1-user-edit", util.readFile(a, io, f1, 1024).?);
+    try std.testing.expectEqualStrings("v2", util.readFile(a, io, f1, 1024).?);
 
     // 2. Missing file blocks rewind.
     const s2 = try Session.init(gpa, io, agent_dir, ws, "mock", "missing file");
@@ -1805,4 +1846,249 @@ test "unmapped legacy compaction boundary blocks rewind across boundary" {
     try std.testing.expect(safe_partial.ok);
     try std.testing.expectEqual(@as(usize, 1), safe_partial.removed_messages);
     try std.testing.expectEqualStrings("new_old", util.readFile(a, io, f_old, 1024).?);
+}
+
+test "session parse is allocation-failure safe" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const raw =
+        "{\"version\":1,\"id\":\"af\",\"title\":\"t\",\"cwd\":\"/tmp\",\"model\":\"m\",\"created_ns\":1,\"updated_ns\":2," ++
+        "\"messages\":[{\"id\":\"m1\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]," ++
+        "\"changes\":[{\"id\":\"c1\",\"msg_id\":\"m1\",\"path\":\"/tmp/a.txt\",\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":1}]," ++
+        "\"pending_rewind\":{\"target_len\":0,\"ops\":[{\"path\":\"/tmp/a.txt\",\"expected\":\"bmV3\",\"has_target\":true,\"target\":\"b2xk\",\"applied\":false}]}}";
+    const Case = struct {
+        fn run(alloc: Allocator, io_arg: Io, raw_arg: []const u8) !void {
+            const s = try Session.parseStored(alloc, io_arg, "agent", "af", raw_arg);
+            defer s.deinit();
+            try std.testing.expectEqual(@as(usize, 1), s.messages.items.len);
+            try std.testing.expect(s.pending_rewind != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Case.run, .{ io, raw });
+}
+
+test "session save is allocation-failure safe and keeps its arena bounded" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const file_path = try util.join(a, &.{ cwd, "alloc.txt" });
+    const Case = struct {
+        fn run(alloc: Allocator, io_arg: Io, agent_dir_arg: []const u8, cwd_arg: []const u8, file_arg: []const u8) !void {
+            const s = try Session.init(alloc, io_arg, agent_dir_arg, cwd_arg, "mock", "alloc failure save");
+            defer s.deinit();
+            const sa = s.arena.allocator();
+            const msg = try json.object(sa, .{ .id = "m1", .role = "user", .content = .{.{ .type = "text", .text = "hello" }} });
+            try s.messages.append(sa, msg);
+            s.next_msg_seq = 2;
+            try s.changes.append(sa, .{
+                .id = "c1",
+                .msg_id = "m1",
+                .path = try sa.dupe(u8, file_arg),
+                .before = try sa.dupe(u8, "old"),
+                .after = try sa.dupe(u8, "new"),
+                .msg_index = 1,
+            });
+            try s.save();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Case.run, .{ io, agent_dir, cwd, file_path });
+
+    // Saves stage JSON in a scratch arena; the session arena must not grow.
+    const s = try Session.init(gpa, io, agent_dir, cwd, "mock", "bounded arena");
+    defer s.deinit();
+    try s.save();
+    const before = s.arena.queryCapacity();
+    for (0..16) |_| try s.save();
+    try std.testing.expectEqual(before, s.arena.queryCapacity());
+
+    const loaded = try Session.load(gpa, io, agent_dir, s.id);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.arena.queryCapacity() <= 64 * 1024);
+}
+
+test "rewind planning is allocation-failure safe" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = try util.join(a, &.{ ws, "a.txt" });
+    try util.writeFile(io, file, "new");
+    const raw = try a.print(
+        "{{\"version\":1,\"id\":\"af\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":2,\"messages\":[{{\"id\":\"m1\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"changes\":[{{\"id\":\"c1\",\"msg_id\":\"m1\",\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":1}}]}}",
+        .{ std.json.fmt(ws, .{}), std.json.fmt(file, .{}) },
+    );
+    const agent_dir = try util.join(a, &.{ ws, "agent" });
+    const Case = struct {
+        fn run(alloc: Allocator, io_arg: Io, agent_dir_arg: []const u8, raw_arg: []const u8) !void {
+            const s = try Session.parseStored(alloc, io_arg, agent_dir_arg, "af", raw_arg);
+            defer s.deinit();
+            var out_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer out_arena.deinit();
+            const res = try s.planRewind(out_arena.allocator(), 0);
+            // Planning is read-only: history must stay untouched on every path.
+            try std.testing.expectEqual(@as(usize, 1), s.messages.items.len);
+            _ = res;
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, Case.run, .{ io, agent_dir, raw });
+}
+
+test "rewind journal save and recovery tolerate allocation failure without leaks" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ ws, "agent" });
+    const file = try util.join(a, &.{ ws, "journal.txt" });
+    const fresh_raw = try a.print(
+        "{{\"version\":1,\"id\":\"af\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":2,\"messages\":[{{\"id\":\"m1\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"changes\":[{{\"id\":\"c1\",\"msg_id\":\"m1\",\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":1}}]}}",
+        .{ std.json.fmt(ws, .{}), std.json.fmt(file, .{}) },
+    );
+    const pending_raw = try a.print(
+        "{{\"version\":1,\"id\":\"af\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":2,\"messages\":[{{\"id\":\"m1\",\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}]}}],\"changes\":[{{\"id\":\"c1\",\"msg_id\":\"m1\",\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":1}}],\"pending_rewind\":{{\"target_len\":0,\"ops\":[{{\"path\":{f},\"expected\":\"bmV3\",\"has_target\":true,\"target\":\"b2xk\",\"applied\":false}}]}}}}",
+        .{ std.json.fmt(ws, .{}), std.json.fmt(file, .{}), std.json.fmt(file, .{}) },
+    );
+    const Case = struct {
+        fn run(alloc: Allocator, io_arg: Io, agent_dir_arg: []const u8, raw_arg: []const u8) void {
+            const s = Session.parseStored(alloc, io_arg, agent_dir_arg, "af", raw_arg) catch return;
+            defer s.deinit();
+            var out_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer out_arena.deinit();
+            const res = s.rewind(out_arena.allocator(), 0);
+            // On OOM the rewind reports a structured failure instead of crashing.
+            if (!res.ok) {
+                _ = res.failures.len;
+            }
+        }
+    };
+    const raws = [_][]const u8{ fresh_raw, pending_raw };
+    for (raws) |raw| {
+        try util.writeFile(io, file, "new");
+        var unlimited = std.testing.FailingAllocator.init(gpa, .{ .resize_fail_index = 0 });
+        Case.run(unlimited.allocator(), io, agent_dir, raw);
+        try std.testing.expectEqual(unlimited.allocated_bytes, unlimited.freed_bytes);
+        const needed = unlimited.alloc_index;
+        for (0..needed) |fail_index| {
+            try util.writeFile(io, file, "new");
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+            Case.run(failing.allocator(), io, agent_dir, raw);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+    }
+}
+
+test "syncMessages swaps the messages arena and keeps memory bounded per turn" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+
+    const s = try Session.init(gpa, io, agent_dir, cwd, "mock", "bounded messages");
+    defer s.deinit();
+    s.addChangeWithId(.{ .path = try util.join(a, &.{ cwd, "a.txt" }), .before = "old", .after = "new" }, 2, "", "c1");
+
+    var big: [1024]u8 = undefined;
+    @memset(&big, 'h');
+    const source = try a.alloc(json.Value, 2);
+    for (source, 0..) |*msg, idx| {
+        const blocks = try a.alloc(json.Value, 1);
+        blocks[0] = try json.object(a, .{ .type = "text", .text = try a.dupe(u8, big[0..]) });
+        msg.* = try json.object(a, .{
+            .id = if (idx == 0) "m1" else "m2",
+            .role = if (idx == 0) "user" else "assistant",
+            .content = blocks,
+        });
+    }
+
+    s.syncMessages(source);
+    const first_capacity = s.messages_arena.queryCapacity();
+    try std.testing.expect(first_capacity > 0 and first_capacity <= 64 * 1024);
+    try std.testing.expectEqualStrings("m2", s.changes.items[0].msg_id);
+    try std.testing.expectEqual(@as(usize, 2), s.messages.items.len);
+
+    for (0..200) |_| s.syncMessages(source);
+    try std.testing.expectEqual(first_capacity, s.messages_arena.queryCapacity());
+    try std.testing.expect(s.arena.queryCapacity() <= 32 * 1024);
+    try std.testing.expectEqualStrings("m2", s.changes.items[0].msg_id);
+    try std.testing.expectEqualStrings("m1", json.str(s.messages.items[0], "id"));
+    const content = json.arr(s.messages.items[1], "content");
+    try std.testing.expectEqual(@as(usize, 1), content.len);
+    try std.testing.expectEqualStrings(big[0..], json.str(content[0], "text"));
+}
+
+test "property session: syncMessages keeps memory bounded for random histories" {
+    const prop = @import("../support/proptest.zig");
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer base_arena.deinit();
+    const ba = base_arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", ba);
+    const agent_dir = try util.join(ba, &.{ cwd, "agent" });
+    const s = try Session.init(gpa, io, agent_dir, cwd, "mock", "property messages");
+    defer s.deinit();
+
+    var rng = prop.Rng.init(2026);
+    for (0..48) |_| {
+        var case_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer case_arena.deinit();
+        const ca = case_arena.allocator();
+        const n = 1 + rng.below(8);
+        const source = try ca.alloc(json.Value, n);
+        var payload_bytes: usize = 0;
+        for (source, 0..) |*msg, idx| {
+            const text_len = rng.below(1500);
+            const text = try ca.alloc(u8, text_len);
+            rng.fill(text, "abcdefghijklmnopqrstuvwxyz ");
+            payload_bytes += text_len;
+            const blocks = try ca.alloc(json.Value, 1);
+            blocks[0] = try json.object(ca, .{ .type = "text", .text = text });
+            msg.* = try json.object(ca, .{
+                .id = try ca.print("m{d}", .{idx + 1}),
+                .role = if (idx % 2 == 0) "user" else "assistant",
+                .content = blocks,
+            });
+        }
+        s.syncMessages(source);
+        try std.testing.expectEqual(n, s.messages.items.len);
+        try std.testing.expect(s.messages_arena.queryCapacity() <= payload_bytes * 3 + 32 * 1024);
+        try std.testing.expectEqualStrings("m1", json.str(s.messages.items[0], "id"));
+        for (0..16) |_| s.syncMessages(source);
+        const cap = s.messages_arena.queryCapacity();
+        try std.testing.expect(cap <= payload_bytes * 3 + 32 * 1024);
+        try std.testing.expectEqual(n, s.messages.items.len);
+    }
 }

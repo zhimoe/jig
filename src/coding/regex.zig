@@ -439,8 +439,10 @@ pub const Pattern = struct {
         }
     }
 
+    pub const Match = struct { start: usize, end: usize };
+
     /// Finds the leftmost match; returns its byte range in `text`.
-    pub fn find(self: Pattern, text: []const u8) ?struct { start: usize, end: usize } {
+    pub fn find(self: Pattern, text: []const u8) ?Match {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -467,8 +469,8 @@ pub const Pattern = struct {
     }
 
     /// Finds all non-overlapping matches (for highlighting/replacement).
-    pub fn findAll(self: Pattern, a: Allocator, text: []const u8) ![]struct { start: usize, end: usize } {
-        var out: std.ArrayList(struct { start: usize, end: usize }) = .empty;
+    pub fn findAll(self: Pattern, a: Allocator, text: []const u8) ![]Match {
+        var out: std.ArrayList(Match) = .empty;
         var pos: usize = 0;
         while (pos <= text.len) {
             const m = self.find(text[pos..]) orelse break;
@@ -517,5 +519,60 @@ test "regex basics" {
         defer p.deinit();
         const m = p.find("2024-01-01 start then 2024-02-03 end").?;
         try std.testing.expectEqualStrings("2024-01-01", "2024-01-01 start then 2024-02-03 end"[m.start..m.end]);
+    }
+}
+
+test "regex findAll returns ordered non-overlapping matches" {
+    const gpa = std.testing.allocator;
+    var p = try Pattern.compile(gpa, "[0-9]+", false);
+    defer p.deinit();
+    const all = try p.findAll(gpa, "a12b345c6");
+    defer gpa.free(all);
+    try std.testing.expectEqual(@as(usize, 3), all.len);
+    try std.testing.expectEqualStrings("12", "a12b345c6"[all[0].start..all[0].end]);
+    try std.testing.expectEqualStrings("345", "a12b345c6"[all[1].start..all[1].end]);
+    try std.testing.expectEqualStrings("6", "a12b345c6"[all[2].start..all[2].end]);
+}
+
+test "property regex: matches stay in bounds and findAll is ordered" {
+    const prop = @import("../support/proptest.zig");
+    const gpa = std.testing.allocator;
+    const tokens = [_][]const u8{ "a", "b", "c", ".", "*", "+", "?", "|", "(", ")", "[a-c]", "^", "$", "\\d", "\\s" };
+    const seeds = [_]u64{ 3, 17, 4096 };
+    for (seeds) |s0| {
+        var rng = prop.Rng.init(s0);
+        for (0..120) |_| {
+            var pat: std.ArrayList(u8) = .empty;
+            defer pat.deinit(gpa);
+            const n_tok = rng.below(6);
+            for (0..n_tok) |_| try pat.appendSlice(gpa, tokens[rng.below(tokens.len)]);
+            var p = Pattern.compile(gpa, pat.items, false) catch |err| switch (err) {
+                error.InvalidPattern => continue,
+                error.OutOfMemory => return err,
+            };
+            defer p.deinit();
+            var text_buf: [24]u8 = undefined;
+            const tlen = rng.below(text_buf.len + 1);
+            rng.fill(text_buf[0..tlen], "abc123 \n");
+            const text = text_buf[0..tlen];
+            const first = p.find(text);
+            if (first) |m| {
+                try std.testing.expect(m.start <= m.end and m.end <= text.len);
+            }
+            const all = try p.findAll(gpa, text);
+            defer gpa.free(all);
+            var prev: usize = 0;
+            for (all) |m| {
+                try std.testing.expect(m.start <= m.end and m.end <= text.len);
+                try std.testing.expect(m.start >= prev);
+                prev = m.end;
+            }
+            if (first) |m| {
+                try std.testing.expect(all.len > 0);
+                try std.testing.expectEqual(m.start, all[0].start);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), all.len);
+            }
+        }
     }
 }

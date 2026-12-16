@@ -94,7 +94,9 @@ const HttpWatchdog = struct {
     }
 };
 
-fn parseSseJsonRpc(a: Allocator, raw: []const u8, expected_id: i64) ?json.Value {
+/// Extracts a JSON-RPC response from an SSE-framed HTTP MCP body.
+/// Exposed for tests and fuzz targets.
+pub fn parseSseJsonRpc(a: Allocator, raw: []const u8, expected_id: i64) ?json.Value {
     var fallback: ?json.Value = null;
     var data_buf: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, raw, '\n');
@@ -735,6 +737,7 @@ pub const Manager = struct {
 pub fn parseConfig(a: Allocator, raw: []const u8) ![]const ServerConfig {
     const v = try json.parse(a, raw);
     const servers = json.get(v, "mcpServers") orelse json.get(v, "servers") orelse return &.{};
+    if (servers != .object) return &.{};
     var out: std.ArrayList(ServerConfig) = .empty;
     var it = servers.object.iterator();
     while (it.next()) |e| {
@@ -807,4 +810,14 @@ test "http mcp sse json-rpc extractor" {
     const v = parseSseJsonRpc(a, sse_body, 7).?;
     try std.testing.expectEqual(@as(i64, 7), json.int(v, "id"));
     try std.testing.expectEqual(@as(usize, 1), json.arr(json.get(v, "result").?, "tools").len);
+}
+
+test "mcp config parsing rejects non-object server maps without panicking" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(usize, 0), (try parseConfig(a, "{\"mcpServers\":\"not-an-object\"}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseConfig(a, "{\"servers\":42}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseConfig(a, "[1,2,3]")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseConfig(a, "{}")).len);
 }

@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import queue
+import re
 import subprocess
 import threading
 from typing import Any, AsyncIterator, Iterator, Sequence
@@ -26,6 +27,18 @@ from .types import (
     ThinkingDelta,
     parse_event,
 )
+
+_LEAK_RE = re.compile(r"memory address 0x[0-9a-fA-F]+ leaked:|memory leaked")
+
+
+def _raise_if_leaked(stderr_text: str) -> None:
+    """Surface allocator leak reports from Safety builds (Debug/ReleaseSafe)."""
+    if not stderr_text:
+        return
+    match = _LEAK_RE.search(stderr_text)
+    if match:
+        snippet = stderr_text[max(0, match.start() - 80): match.end() + 240].strip()
+        raise JigProcessError(f"jig subprocess reported a memory leak: {snippet}")
 
 
 class RpcSession:
@@ -245,6 +258,16 @@ class RpcSession:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        stderr_text = ""
+        if proc.stderr is not None:
+            try:
+                stderr_text = proc.stderr.read()
+            except (OSError, ValueError):
+                stderr_text = ""
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None and not pipe.closed:
                 try:
@@ -252,6 +275,7 @@ class RpcSession:
                 except OSError:
                     pass
         self._proc = None
+        _raise_if_leaked(stderr_text)
 
     def __enter__(self) -> RpcSession:
         return self.start()
@@ -481,9 +505,21 @@ class AsyncRpcSession:
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
             except asyncio.TimeoutError:
                 proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+        stderr_text = ""
+        if proc.stderr is not None:
+            try:
+                raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                stderr_text = raw_err.decode("utf-8", errors="replace")
+            except Exception:
+                stderr_text = ""
         if self._reader_task is not None:
             self._reader_task.cancel()
         self._proc = None
+        _raise_if_leaked(stderr_text)
 
     async def __aenter__(self) -> AsyncRpcSession:
         return await self.start()

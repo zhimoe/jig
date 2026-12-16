@@ -483,3 +483,71 @@ test "tuples become arrays" {
     const v = try object(a, .{ .@"enum" = .{ "fresh", "fork" }, .required = .{"task"}, .m = .{ 1, .{ .k = true } } });
     try std.testing.expectEqualStrings("{\"enum\":[\"fresh\",\"fork\"],\"m\":[1,{\"k\":true}],\"required\":[\"task\"]}", try stringify(a, v));
 }
+
+test "property json: valid UTF-8 strings round-trip through quote and parse" {
+    const prop = @import("proptest.zig");
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pieces = [_][]const u8{ "a", "Z", " ", "\\", "\"", "\n", "\t", "\r", "\x01", "\x7f", "é", "中", "😀" };
+    var rng = prop.Rng.init(99);
+    for (0..150) |_| {
+        var s: std.ArrayList(u8) = .empty;
+        defer s.deinit(gpa);
+        const n_pieces = rng.below(8);
+        for (0..n_pieces) |_| try s.appendSlice(gpa, pieces[rng.below(pieces.len)]);
+        const quoted = try quote(a, s.items);
+        const v = parseOrNull(a, quoted) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(s.items, asStr(v) orelse "");
+    }
+}
+
+fn genPropValue(rng: *@import("proptest.zig").Rng, a: Allocator, depth: u8) !Value {
+    const alphabet = "ab \\\n\t\"xyzé";
+    const kinds: usize = if (depth >= 3) 5 else 6;
+    switch (rng.below(kinds)) {
+        0 => return .null,
+        1 => return .{ .bool = rng.boolean() },
+        2 => return .{ .integer = @as(i64, @intCast(rng.below(2000))) - 1000 },
+        3 => return .{ .float = @as(f64, @floatFromInt(@as(i32, @intCast(rng.below(2000))) - 1000)) / 4.0 },
+        4 => {
+            var buf: [24]u8 = undefined;
+            const len = rng.below(buf.len + 1);
+            rng.fill(buf[0..len], alphabet);
+            return .{ .string = try a.dupe(u8, buf[0..len]) };
+        },
+        5 => {
+            if (rng.below(2) == 0) {
+                var list = Array.init(a);
+                const len = rng.below(4);
+                for (0..len) |_| try list.append(try genPropValue(rng, a, depth + 1));
+                return .{ .array = list };
+            }
+            var o: ObjectMap = .empty;
+            const len = rng.below(4);
+            for (0..len) |i| {
+                const key = try a.print("k{d}", .{i});
+                try o.put(a, key, try genPropValue(rng, a, depth + 1));
+            }
+            return .{ .object = o };
+        },
+        else => return .null,
+    }
+}
+
+test "property json: generated values stringify, parse, and hash identically" {
+    const prop = @import("proptest.zig");
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rng = prop.Rng.init(12345);
+    for (0..100) |_| {
+        const v = try genPropValue(&rng, a, 0);
+        const text = try stringify(a, v);
+        const parsed = parseOrNull(a, text) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(hashValue(v, 7), hashValue(parsed, 7));
+        _ = try stringify(a, parsed);
+    }
+}
