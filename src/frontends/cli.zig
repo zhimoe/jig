@@ -78,10 +78,12 @@ pub const help_text =
     \\      --port <n>            Listen port (default 4096)
     \\      --host <addr>         Bind IP (default 127.0.0.1; non-loopback requires a token)
     \\      --token               Require Authorization: Bearer <token> (or set JIG_SERVE_TOKEN)
+    \\      --workspace-root <d>  Confine session cwd values inside directory (or JIG_WORKSPACE_ROOT)
     \\
     \\Environment:
     \\  JIG_AGENT_DIR             Default agent/config directory (default ~/.jig)
     \\  JIG_SERVE_TOKEN           Bearer token for `jig serve`; also enables auth when set
+    \\  JIG_WORKSPACE_ROOT        Default workspace confinement root for `jig serve`
     \\  JIG_SHELL                 Shell used by the bash tool
     \\  JIG_API_KEY               Fallback API key for custom providers
     \\  DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY,
@@ -103,6 +105,7 @@ pub const serve_help =
     \\  --host <ip>           Bind IP address (default 127.0.0.1)
     \\  --token               Require Authorization: Bearer <token>
     \\                        (uses JIG_SERVE_TOKEN if set, otherwise generates one and prints it)
+    \\  --workspace-root <d>  Confine session cwd values inside directory (or JIG_WORKSPACE_ROOT)
     \\  --agent-dir <dir>     Agent dir for sessions, auth, skills, MCP, audit
     \\  --provider <name>, -m/--model <ref>, --thinking <level>, --base-url <url>, --api-key <key>
     \\  --permission <mode>, --yolo, --sandbox <mode>, --no-mcp, --no-skills, --no-context-files
@@ -119,7 +122,7 @@ pub const serve_help =
     \\  POST   /api/sessions/:id/prompt       submit a prompt
     \\  POST   /api/sessions/:id/cancel       cancel the active turn
     \\  GET    /api/sessions/:id/events       SSE event stream (?after=N replay)
-    \\  POST   /api/sessions/:id/{mode,model,permission,compact,rewind}
+    \\  POST   /api/sessions/:id/{mode,model,thinking,permission,compact,rewind,fork}
     \\
     \\Non-loopback binds require a bearer token. See docs/HTTP-API.md.
     \\
@@ -278,6 +281,7 @@ const Options = struct {
     serve_host: []const u8 = "",
     serve_web: bool = false,
     serve_token: bool = false,
+    serve_workspace_root: []const u8 = "",
     model_override: []const u8 = "", // raw model id for subcommands
     continue_session: bool = false,
     resume_id: []const u8 = "",
@@ -476,6 +480,10 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
             }
             if (std.mem.eql(u8, name, "--token")) {
                 o.serve_token = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--workspace-root")) {
+                o.serve_workspace_root = argValue(args, &i, inline_val) orelse return .{ .err = "option --workspace-root requires a value" };
                 continue;
             }
             if (std.mem.eql(u8, name, "-c") or std.mem.eql(u8, name, "--continue")) {

@@ -117,6 +117,7 @@ test {
     _ = tui_kit.markdown;
     _ = tui_kit.ansi;
     _ = frontends.tui;
+    _ = frontends.server;
     _ = frontends.cli;
 }
 

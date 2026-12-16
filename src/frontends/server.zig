@@ -102,6 +102,7 @@ const Server = struct {
     arena: std.heap.ArenaAllocator,
     agent_dir: []const u8,
     cwd: []const u8,
+    workspace_root: []const u8 = "",
     token: []const u8 = "",
     base_settings: config.Settings,
     base_model: config.Model,
@@ -352,7 +353,34 @@ fn childEnvBuild(a: Allocator, base: *const std.process.Environ.Map, agent_dir: 
     return env;
 }
 
-fn createLiveSession(srv: *Server, cwd_in: []const u8, session_id: []const u8) !*LiveSession {
+const CreateSessionOpts = struct {
+    cwd: []const u8 = "",
+    session_id: []const u8 = "",
+    model: []const u8 = "",
+    mode: []const u8 = "",
+    effort: []const u8 = "",
+    system_prompt: []const u8 = "",
+    goal: []const u8 = "",
+    max_turns: u32 = 0,
+};
+
+fn trimTrailingSep(p: []const u8) []const u8 {
+    var end = p.len;
+    while (end > 1 and (p[end - 1] == '/' or p[end - 1] == '\\')) end -= 1;
+    return p[0..end];
+}
+
+pub fn isWithinRoot(path: []const u8, root: []const u8) bool {
+    if (root.len == 0) return true;
+    const r = trimTrailingSep(root);
+    const p = trimTrailingSep(path);
+    if (std.mem.eql(u8, p, r)) return true;
+    if (p.len <= r.len) return false;
+    if (!std.mem.startsWith(u8, p, r)) return false;
+    return p[r.len] == '/' or p[r.len] == '\\';
+}
+
+fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     const gpa = srv.gpa;
     const io = srv.io;
     const self = try gpa.create(LiveSession);
@@ -360,15 +388,46 @@ fn createLiveSession(srv: *Server, cwd_in: []const u8, session_id: []const u8) !
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    const cwd = util.canonicalPath(a, io, srv.env, srv.cwd, if (cwd_in.len > 0) cwd_in else srv.cwd) catch try a.dupe(u8, srv.cwd);
+    const base_cwd = if (srv.workspace_root.len > 0) srv.workspace_root else srv.cwd;
+    const req_cwd = if (opts.cwd.len > 0) opts.cwd else base_cwd;
+    const cwd = util.canonicalPath(a, io, srv.env, base_cwd, req_cwd) catch try a.dupe(u8, base_cwd);
+    if (srv.workspace_root.len > 0 and !isWithinRoot(cwd, srv.workspace_root)) {
+        return error.WorkspaceForbidden;
+    }
+
+    var settings = srv.base_settings;
+    settings.cwd = cwd;
+    settings.no_session = false;
+    if (opts.mode.len > 0) {
+        if (policy_mod.parseMode(opts.mode) == null) return error.InvalidMode;
+        settings.mode = try a.dupe(u8, opts.mode);
+    }
+    if (opts.effort.len > 0) {
+        settings.effort = try a.dupe(u8, opts.effort);
+    }
+    if (opts.max_turns > 0) {
+        settings.max_turns = @min(opts.max_turns, 500);
+    }
+
+    var model = srv.base_model;
+    if (opts.model.len > 0) {
+        var m_settings = settings;
+        m_settings.model_ref = opts.model;
+        m_settings.provider = "";
+        var auth = config.loadAuth(a, io, srv.env, srv.agent_dir);
+        defer auth.deinit();
+        const r = config.resolveModel(a, srv.env, &auth, srv.cfg_file, m_settings) catch return error.InvalidModel;
+        model = r.model;
+    }
+
     var sess: *session_mod.Session = undefined;
-    if (session_id.len > 0) {
-        sess = session_mod.Session.load(gpa, io, srv.agent_dir, session_id) catch blk: {
-            const first = a.print("web session {s}", .{session_id}) catch "web session";
-            break :blk try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, srv.base_model.id, first);
+    if (opts.session_id.len > 0) {
+        sess = session_mod.Session.load(gpa, io, srv.agent_dir, opts.session_id) catch blk: {
+            const first = a.print("web session {s}", .{opts.session_id}) catch "web session";
+            break :blk try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, model.id, first);
         };
     } else {
-        sess = try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, srv.base_model.id, "web session");
+        sess = try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, model.id, "web session");
     }
     errdefer sess.deinit();
     const id = try a.dupe(u8, sess.id);
@@ -384,12 +443,7 @@ fn createLiveSession(srv: *Server, cwd_in: []const u8, session_id: []const u8) !
         .log = EventLog.init(gpa, io),
         .created_ms = nowMs(io),
     };
-    const aa = self.arena.allocator();
-    var settings = srv.base_settings;
-    settings.cwd = cwd;
-    settings.no_session = false;
-    const model = srv.base_model;
-    const agent = agent_mod.Agent.init(.{
+    const agent = try agent_mod.Agent.init(.{
         .gpa = gpa,
         .io = io,
         .env = srv.env,
@@ -398,11 +452,14 @@ fn createLiveSession(srv: *Server, cwd_in: []const u8, session_id: []const u8) !
         .agent_dir = srv.agent_dir,
         .settings = settings,
         .model = model,
-    }, &self.cancel) catch |e| {
-        _ = aa;
-        return e;
-    };
+    }, &self.cancel);
     self.agent = agent;
+    if (opts.system_prompt.len > 0) {
+        self.agent.system_prompt = try self.agent.arena.allocator().print("{s}\n\n{s}", .{ self.agent.system_prompt, opts.system_prompt });
+    }
+    if (opts.goal.len > 0) {
+        self.agent.goal = try self.agent.arena.allocator().dupe(u8, opts.goal);
+    }
     self.agent.observer = self.observer();
     self.agent.on_change_ctx = self;
     self.agent.on_change = LiveSession.onChange;
@@ -507,6 +564,7 @@ fn sessionJson(s: *LiveSession, a: Allocator) !json.Value {
         .cwd = s.cwd,
         .model = try s.agent.model.ref(a),
         .mode = @tagName(s.agent.mode),
+        .effort = s.agent.settings.effort,
         .running = s.isRunning(),
         .messages = s.agent.messages.items.len,
         .updated_ns = s.sess.updated_ns,
@@ -519,8 +577,9 @@ fn routePrompt(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: 
     const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON body");
     const text = json.str(v, "text");
     if (text.len == 0) return respondErr(request, a, 400, "text is required");
+    const after_seq = s.log.lastSeq();
     if (!s.startPrompt(text)) return respondErr(request, a, 409, "a turn is already running on this session");
-    respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id }) catch return);
+    respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id, .after_seq = after_seq }) catch return);
 }
 
 fn routeEvents(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: Allocator, req: Req) void {
@@ -636,11 +695,26 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             return respondJson(request, a, 200, json.object(a, .{ .sessions = list }) catch return);
         }
         if (req.method == .POST) {
-            const v = if (req.body.len > 0) (json.parse(a, req.body) catch json.emptyObject()) else json.emptyObject();
-            const cwd = json.str(v, "cwd");
-            const sid = json.str(v, "session_id");
-            const s = createLiveSession(srv, cwd, sid) catch |e| {
-                return respondErr(request, a, 500, @errorName(e));
+            const v = if (req.body.len > 0) (json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON")) else json.emptyObject();
+            const mt_raw = json.intOr(v, "max_turns", 0);
+            const eff = blk: {
+                const e = json.str(v, "effort");
+                break :blk if (e.len > 0) e else json.str(v, "thinking");
+            };
+            const s = createLiveSession(srv, .{
+                .cwd = json.str(v, "cwd"),
+                .session_id = json.str(v, "session_id"),
+                .model = json.str(v, "model"),
+                .mode = json.str(v, "mode"),
+                .effort = eff,
+                .system_prompt = json.str(v, "system_prompt"),
+                .goal = json.str(v, "goal"),
+                .max_turns = if (mt_raw > 0) @intCast(@min(mt_raw, 500)) else 0,
+            }) catch |e| switch (e) {
+                error.WorkspaceForbidden => return respondErr(request, a, 403, "cwd outside workspace root"),
+                error.InvalidMode => return respondErr(request, a, 400, "invalid permission mode"),
+                error.InvalidModel => return respondErr(request, a, 400, "cannot resolve model"),
+                else => return respondErr(request, a, 500, @errorName(e)),
             };
             srv.mutex.lockUncancelable(srv.io);
             srv.sessions.put(srv.gpa, s.id, s) catch {
@@ -661,7 +735,7 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
         const s = findLive(srv, sid) orelse {
             // A saved session can be opened by prompting/reading: auto-load it.
             if ((req.method == .POST or req.method == .GET) and (std.mem.eql(u8, action, "prompt") or std.mem.eql(u8, action, "events") or action.len == 0)) {
-                const loaded = createLiveSession(srv, "", sid) catch return respondErr(request, a, 404, "session not found");
+                const loaded = createLiveSession(srv, .{ .session_id = sid }) catch return respondErr(request, a, 404, "session not found");
                 srv.mutex.lockUncancelable(srv.io);
                 srv.sessions.put(srv.gpa, loaded.id, loaded) catch {
                     srv.mutex.unlock(srv.io);
@@ -729,6 +803,42 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             const r = config.resolveModel(s.arena.allocator(), srv.env, &auth, srv.cfg_file, settings) catch return respondErr(request, a, 400, "cannot resolve model");
             s.agent.model = r.model;
             return respondJson(request, a, 200, json.object(a, .{ .ok = true, .model = r.model.ref(a) catch ref }) catch return);
+        }
+        if (std.mem.eql(u8, action, "thinking")) {
+            const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
+            const eff = blk: {
+                const e = json.str(v, "effort");
+                break :blk if (e.len > 0) e else json.str(v, "thinking");
+            };
+            if (eff.len == 0) return respondErr(request, a, 400, "effort is required");
+            s.agent.settings.effort = s.arena.allocator().dupe(u8, eff) catch return respondErr(request, a, 500, "out of memory");
+            return respondJson(request, a, 200, json.object(a, .{ .ok = true, .effort = s.agent.settings.effort }) catch return);
+        }
+        if (std.mem.eql(u8, action, "fork")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
+            if (s.isRunning()) return respondErr(request, a, 409, "session is busy");
+            s.sess.syncMessages(s.agent.messages.items);
+            s.sess.save() catch {};
+            const forked_sess = s.sess.fork() catch return respondErr(request, a, 500, "cannot fork session");
+            const forked_id = a.dupe(u8, forked_sess.id) catch {
+                forked_sess.deinit();
+                return respondErr(request, a, 500, "out of memory");
+            };
+            forked_sess.deinit();
+            const live = createLiveSession(srv, .{
+                .cwd = s.cwd,
+                .session_id = forked_id,
+                .mode = @tagName(s.agent.mode),
+                .effort = s.agent.settings.effort,
+            }) catch |e| return respondErr(request, a, 500, @errorName(e));
+            srv.mutex.lockUncancelable(srv.io);
+            srv.sessions.put(srv.gpa, live.id, live) catch {
+                srv.mutex.unlock(srv.io);
+                live.deinit();
+                return respondErr(request, a, 500, "out of memory");
+            };
+            srv.mutex.unlock(srv.io);
+            return respondJson(request, a, 201, sessionJson(live, a) catch return);
         }
         if (std.mem.eql(u8, action, "compact")) {
             if (s.isRunning()) return respondErr(request, a, 409, "session is busy");
@@ -833,6 +943,12 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     const child_env = a.create(std.process.Environ.Map) catch return 1;
     child_env.* = childEnvBuild(a, env, agent_dir, cwd) catch return 1;
 
+    const raw_ws_root = if (o.serve_workspace_root.len > 0) o.serve_workspace_root else util.trimSpace(util.getenv(env, "JIG_WORKSPACE_ROOT"));
+    const ws_root = if (raw_ws_root.len > 0)
+        (util.canonicalPath(a, io, env, cwd, raw_ws_root) catch raw_ws_root)
+    else
+        "";
+
     var srv: Server = .{
         .gpa = gpa,
         .io = io,
@@ -840,6 +956,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .arena = arena,
         .agent_dir = agent_dir,
         .cwd = cwd,
+        .workspace_root = ws_root,
         .base_settings = settings,
         .base_model = resolved.model,
         .child_env = child_env,
@@ -891,4 +1008,14 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         };
         t.detach();
     }
+}
+
+test "isWithinRoot prevents sibling prefix escapes" {
+    try std.testing.expect(isWithinRoot("/srv/ws", "/srv/ws"));
+    try std.testing.expect(isWithinRoot("/srv/ws/", "/srv/ws"));
+    try std.testing.expect(isWithinRoot("/srv/ws/user1", "/srv/ws"));
+    try std.testing.expect(isWithinRoot("/srv/ws/user1/sub", "/srv/ws/"));
+    try std.testing.expect(!isWithinRoot("/srv/ws-evil", "/srv/ws"));
+    try std.testing.expect(!isWithinRoot("/srv/other", "/srv/ws"));
+    try std.testing.expect(isWithinRoot("/anywhere", ""));
 }

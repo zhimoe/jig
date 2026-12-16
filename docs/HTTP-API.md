@@ -1,6 +1,6 @@
 # `jig serve` HTTP API and SSE
 
-`jig serve [--port 4096] [--host 127.0.0.1] [--web] [--token]`
+`jig serve [--port 4096] [--host 127.0.0.1] [--web] [--token] [--workspace-root <dir>]`
 
 Binds `127.0.0.1` by default. A non-loopback `--host` or `--token` (or
 `JIG_SERVE_TOKEN`) requires a bearer token on every `/api/*` route except `/api/health` (`Authorization: Bearer
@@ -8,6 +8,10 @@ Binds `127.0.0.1` by default. A non-loopback `--host` or `--token` (or
 `#token=` fragment. The startup line prints the URL. Requests validate the
 `Host` header (loopback or explicit IP literal / exposed mode) and mutating
 requests validate `Origin` (same host or localhost).
+
+When `--workspace-root <dir>` (or `JIG_WORKSPACE_ROOT`) is set, new sessions
+default to that directory and reject any `cwd` resolving outside it with
+HTTP `403`.
 
 ## Routes
 
@@ -17,19 +21,25 @@ requests validate `Origin` (same host or localhost).
 | GET | `/api/health` | `{ok, version, sessions}` |
 | GET | `/api/models` | Current model + preset list with `configured` flags |
 | GET | `/api/sessions` | Live sessions merged with saved sessions on disk |
-| POST | `/api/sessions` | Create or open a live session: `{cwd?, session_id?}` |
+| POST | `/api/sessions` | 201 Create or open a live session: `{cwd?, session_id?, model?, mode?, effort?, system_prompt?, goal?, max_turns?}` |
 | GET | `/api/sessions/:id` | Session metadata + `messages` array + `last_seq` |
 | DELETE | `/api/sessions/:id` | Stop turn, remove from live map (retired until exit) |
-| POST | `/api/sessions/:id/prompt` | Start a turn `{text}`; `409` when busy |
+| POST | `/api/sessions/:id/prompt` | 202 Start a turn `{text}` → `{ok, id, after_seq}`; `409` when busy |
 | POST | `/api/sessions/:id/cancel` | Cooperative cancel/deny pending approval |
 | GET | `/api/sessions/:id/events` | SSE event stream (`Last-Event-ID` / `?after=N`) |
 | POST | `/api/sessions/:id/permission` | Answer approval `{id, allow}` |
-| POST | `/api/sessions/:id/mode` | Set mode `{mode: ask|auto|plan|yolo}` |
+| POST | `/api/sessions/:id/mode` | Set mode `{mode: ask\|auto\|plan\|yolo}` |
 | POST | `/api/sessions/:id/model` | Switch model `{model: "provider/id"}` |
+| POST | `/api/sessions/:id/thinking` | Set reasoning effort `{effort: "low"\|"medium"\|"high"\|"off"}` |
 | POST | `/api/sessions/:id/compact` | Compact history (idle sessions only) |
-| POST | `/api/sessions/:id/rewind` | Rewind to message index `{index}` and restore files |
+| POST | `/api/sessions/:id/rewind` | Keep `index` messages and attempt [file restoration](ARCHITECTURE.md#persistence-and-rewind) with `{index}` |
+| POST | `/api/sessions/:id/fork` | 201 Fork an idle session into a new live session |
+
+Errors carry `{"error":"..."}`. Invalid mode or empty prompt returns 400, missing credentials on a protected route returns 401, rejected Host or Origin returns 403, and a missing session returns 404. See the [server test](../tests/README.md) for a complete exchange.
 
 ## SSE events
+
+Replay returns frames strictly after the supplied ID. A valid `after` query overrides the `Last-Event-ID` header. Reconnect with the last processed frame ID. On resync, discard stale buffered frames and rebuild from the session detail.
 
 Each frame has an `id` (monotonic sequence) and a JSON `data` object with `type`:
 
