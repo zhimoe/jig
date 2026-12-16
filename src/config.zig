@@ -94,16 +94,6 @@ pub const presets = [_]ProviderPreset{
         .env = "GROQ_API_KEY",
         .default_model = "llama-3.3-70b-versatile",
     },
-    .{
-        .name = "ollama",
-        .base_url = "http://127.0.0.1:11434/v1",
-        .default_model = "qwen3-coder",
-    },
-    .{
-        .name = "lmstudio",
-        .base_url = "http://127.0.0.1:1234/v1",
-        .default_model = "local-model",
-    },
 };
 
 pub fn preset(name: []const u8) ?ProviderPreset {
@@ -311,7 +301,7 @@ pub fn resolveModel(a: Allocator, env: *const std.process.Environ.Map, auth: *co
             ref = "deepseek/deepseek-flash";
         } else {
             for (presets) |p| {
-                if (auth.get(p.name) != null or (p.env.len == 0 and (std.mem.eql(u8, p.name, "ollama") or std.mem.eql(u8, p.name, "lmstudio")))) {
+                if (auth.get(p.name) != null) {
                     ref = p.default_model;
                     provider_flag = p.name;
                     break;
@@ -370,6 +360,10 @@ pub fn effectiveEffort(s: Settings, cfg: ConfigFile) []const u8 {
 /// Writes an API key into `<agent_dir>/auth.json` in pi-compatible shape,
 /// preserving existing entries and setting 0600 permissions on POSIX.
 pub fn saveApiKey(a: Allocator, io: Io, agent_dir: []const u8, provider: []const u8, key: []const u8) !void {
+    return saveApiKeyWithBase(a, io, agent_dir, provider, key, "");
+}
+
+pub fn saveApiKeyWithBase(a: Allocator, io: Io, agent_dir: []const u8, provider: []const u8, key: []const u8, base_url: []const u8) !void {
     const p = try util.join(a, &.{ agent_dir, "auth.json" });
     var root: json.Value = json.emptyObject();
     if (util.readFile(a, io, p, 1 << 20)) |raw| {
@@ -377,11 +371,15 @@ pub fn saveApiKey(a: Allocator, io: Io, agent_dir: []const u8, provider: []const
             if (v == .object) root = v;
         } else |_| {}
     }
-    // Load pi-shaped entries to the top level (convert providers if needed).
+    // Keep pi-shaped entries at the top level (flatten a legacy providers map).
     if (json.get(root, "providers")) |provs| {
         root = provs;
     }
-    try root.object.put(a, provider, try json.object(a, .{ .type = "api_key", .key = key }));
+    const entry = if (base_url.len > 0)
+        try json.object(a, .{ .type = "api_key", .key = key, .base_url = base_url })
+    else
+        try json.object(a, .{ .type = "api_key", .key = key });
+    try root.object.put(a, provider, entry);
     const text = try json.stringifyOpts(a, root, .{ .pretty = true });
     try util.writeFile(io, p, text);
     if (@import("builtin").target.os.tag != .windows) {
@@ -389,6 +387,45 @@ pub fn saveApiKey(a: Allocator, io: Io, agent_dir: []const u8, provider: []const
         defer f.close(io);
         f.setPermissions(io, @fromBackingInt(@intCast(0o600))) catch {};
     }
+}
+
+/// Removes a stored provider credential from auth.json. Returns true if one was removed.
+pub fn removeApiKey(a: Allocator, io: Io, agent_dir: []const u8, provider: []const u8) !bool {
+    const p = try util.join(a, &.{ agent_dir, "auth.json" });
+    const raw = util.readFile(a, io, p, 1 << 20) orelse return false;
+    var root = json.parse(a, raw) catch return false;
+    if (root != .object) return false;
+    if (json.get(root, "providers")) |provs| {
+        if (provs == .object) root = provs;
+    }
+    const removed = root.object.orderedRemove(provider);
+    if (!removed) return false;
+    const text = try json.stringifyOpts(a, root, .{ .pretty = true });
+    try util.writeFile(io, p, text);
+    if (@import("builtin").target.os.tag != .windows) {
+        const f = try Io.Dir.cwd().openFile(io, p, .{ .mode = .read_write });
+        defer f.close(io);
+        f.setPermissions(io, @fromBackingInt(@intCast(0o600))) catch {};
+    }
+    return true;
+}
+
+/// Persists the active provider/model/thinking/base URL chosen by `auth login`
+/// into <agent_dir>/config.json, preserving unrelated keys.
+pub fn saveLoginConfig(a: Allocator, io: Io, agent_dir: []const u8, provider: []const u8, model_ref: []const u8, effort: []const u8, base_url: []const u8) !void {
+    const p = try util.join(a, &.{ agent_dir, "config.json" });
+    var root: json.Value = json.emptyObject();
+    if (util.readFile(a, io, p, 1 << 20)) |raw| {
+        if (json.parse(a, raw)) |v| {
+            if (v == .object) root = v;
+        } else |_| {}
+    }
+    if (provider.len > 0) try json.put(a, &root, "provider", .{ .string = provider });
+    if (model_ref.len > 0) try json.put(a, &root, "model", .{ .string = model_ref });
+    if (effort.len > 0) try json.put(a, &root, "effort", .{ .string = effort });
+    if (base_url.len > 0) try json.put(a, &root, "base_url", .{ .string = base_url });
+    const text = try json.stringifyOpts(a, root, .{ .pretty = true });
+    try util.writeFile(io, p, text);
 }
 
 test "resolve deepseek model" {

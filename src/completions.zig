@@ -1,4 +1,4 @@
-//! OpenAI Chat Completions wire adapter (DeepSeek, OpenAI, OpenRouter, Ollama,
+//! OpenAI Chat Completions wire adapter (DeepSeek, OpenAI, OpenRouter,
 //! Gemini OpenAI-compatible, and other compatible servers). Streaming SSE with
 //! tool calls, reasoning deltas, and a plain-JSON fallback.
 

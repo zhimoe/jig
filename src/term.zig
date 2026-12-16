@@ -6,6 +6,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const util = @import("util.zig");
 
 const is_windows = builtin.target.os.tag == .windows;
@@ -149,6 +150,49 @@ fn readFd(fd: c_int, buf: []u8) isize {
         if (n < 0 and std.posix.errno(n) == .INTR) continue;
         return n;
     }
+}
+
+fn readLineRaw(a: Allocator, io: Io) ?[]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    var ch: [1]u8 = undefined;
+    var bufs = [1][]u8{&ch};
+    const stdin = Io.File.stdin();
+    while (true) {
+        const n = stdin.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return null,
+        };
+        if (n == 0) break;
+        if (ch[0] == '\n' or ch[0] == '\r') break;
+        if (ch[0] == 0x7f or ch[0] == 0x08) {
+            if (buf.items.len > 0) buf.items.len -= 1;
+            continue;
+        }
+        if (buf.items.len < (16 << 10)) buf.append(a, ch[0]) catch return null;
+    }
+    return buf.toOwnedSlice(a) catch null;
+}
+
+/// Reads one line from stdin (echo left as configured). Used by interactive prompts.
+pub fn readLineFromStdin(a: Allocator, io: Io) ?[]u8 {
+    return readLineRaw(a, io);
+}
+
+/// Reads one line from stdin with terminal echo suppressed on POSIX TTYs.
+pub fn readSecretFromStdin(a: Allocator, io: Io) ?[]u8 {
+    if (!is_windows and c.isatty(0) == 1) {
+        var saved: c.termios = undefined;
+        if (getAttr(0, &saved)) {
+            var noecho = saved;
+            noecho.lflag.ECHO = false;
+            if (setAttr(0, &noecho)) {
+                defer _ = setAttr(0, &saved);
+                return readLineRaw(a, io);
+            }
+        }
+    }
+    return readLineRaw(a, io);
 }
 
 /// Stops the process like Ctrl+Z in a shell; returns once it is resumed.
