@@ -66,7 +66,7 @@ Legend: ✅ built in and exercised; ◐ partial or opt-in; ❌ not built in (pos
 
 | Capability | mote | niya | pi | jig |
 | --- | --- | --- | --- | --- |
-| Distribution | Go single binary | Nim single binary | Node 22+ | **Zig single binary, ~1.7 MB ReleaseFast** |
+| Distribution | Go single binary | Nim single binary | Node 22+ | **Zig single binary, ~1.8 MB ReleaseFast** |
 | Build dependencies | Go 1.27+ | Nim 2.4+, OpenSSL | npm | **Zig 0.17.1 only, zero packages** |
 | Extensibility | plugins + MCP + skills | Pi-compatible + MCP | npm extensions | MCP + skills + hooks + subagents + custom providers |
 | Config dir | `~/.config/mote` | `~/.pi/agent` | `~/.pi/agent` | `~/.jig` (reads pi/mote credential shapes) |
