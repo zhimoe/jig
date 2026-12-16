@@ -1,7 +1,7 @@
 # Feature coverage
 
 Products compared in this snapshot:
-**mote 2.0.2** (Go), **niya 0.8.6** (Nim), **pi 1.10.0** (Node.js), plus **jig 0.1.0** (Zig 0.17.1).
+**mote 2.0.2** (Go), **niya 0.8.6** (Nim), **pi 1.10.0** (Node.js), plus **jig 0.2.0** (Zig 0.17.1).
 
 Legend: ✅ available in the comparison snapshot; ◐ partial or opt-in; ❌ not built in (possible via shell/MCP/skills).
 

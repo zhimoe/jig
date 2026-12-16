@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jig-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python Agent SDK for jig (remote HTTP/SSE server and stdio JSONL RPC transports)"
 readme = "README.md"
 requires-python = ">=3.10"

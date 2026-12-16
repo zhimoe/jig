@@ -1725,7 +1725,7 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
         }
     }.call;
 
-    // Title row: ◈ jig · v0.1.0  —  Fast, native coding agent in Zig.
+    // Title row: ◈ jig · v0.2.0  —  Fast, native coding agent in Zig.
     const brand = try a.print("{s}{s}{s}", .{
         cwrap(a, color, theme.sgr.accent_bold, "◈ jig"),
         cwrap(a, color, theme.sgr.dim_text, " · "),
@@ -3112,7 +3112,7 @@ test "banner renders borderless rules with expected branding" {
     const a = arena.allocator();
     var lines: std.ArrayList([]const u8) = .empty;
     try appendBannerLines(a, &lines, .{
-        .version_str = "0.1.0",
+        .version_str = "0.2.0",
         .provider_name = "deepseek",
         .model = "deepseek-flash",
         .effort = "high",
@@ -3211,7 +3211,7 @@ test "card rows maintain uniform visible width" {
     // Banner: top and bottom rules align; content rows stay within the width.
     var banner: std.ArrayList([]const u8) = .empty;
     try appendBannerLines(a, &banner, .{
-        .version_str = "0.1.0",
+        .version_str = "0.2.0",
         .provider_name = "deepseek",
         .model = "deepseek-flash",
         .effort = "high",

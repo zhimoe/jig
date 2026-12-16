@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-12-16
+
+### Added
+- Dual-mode kernel boundary (`src/kernel.zig`, `src/protocol/events.zig`) with the `jig-core` module, layer import guards, architecture ratchet, and kernel-only test target.
+- `SessionHost` (`src/agent/host.zig`) unifying turn workers, cancellation, approval gates, and follow-up queueing across HTTP/SSE, stdio RPC, and ACP frontends.
+- C ABI shared library `libjig` (`include/jig.h`, `src/lib.zig`, `zig build lib`) and zero-dependency Python SDK `FfiClient` transport.
+- Swappable session message arena for bounded long-session memory, allocation-failure and arena-bound tests, parser fuzz targets, seeded property tests, and a targeted mutation gate.
+- ReleaseSafe E2E leak assertions, ThreadSanitizer build option, and GitHub CI (Linux/macOS/Windows) plus nightly fuzz workflow.
+- TUI: OSC 7501 program status, live step checklist/focus updates, drag selection copy, proxy tunnel fixes, and simplified startup banner.
+
+### Changed
+- Version bumped to 0.2.0.
+
 ## 0.1.0 — 2026-12-15
 
 Initial release (renamed from the working title `zag` to `jig` across the binary, config dirs, env vars, docs, and Web UI).
