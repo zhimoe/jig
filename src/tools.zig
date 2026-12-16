@@ -1,0 +1,448 @@
+//! Built-in coding tools: read, write, edit, bash, grep, glob.
+//! Tool implementations are pure functions over (Env, JSON input) returning
+//! Output; they never own conversation state.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const json = @import("json.zig");
+const util = @import("util.zig");
+const platform = @import("platform.zig");
+const search = @import("search.zig");
+const Cancel = @import("cancel.zig").Cancel;
+const sandbox = @import("sandbox.zig");
+
+pub const Change = struct {
+    path: []const u8,
+    before: ?[]const u8,
+    after: []const u8,
+};
+
+pub const Output = struct {
+    content: []const u8,
+    is_error: bool = false,
+    change: ?Change = null,
+
+    pub fn err(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
+        return .{ .content = a.print(fmt, args) catch "error", .is_error = true };
+    }
+    pub fn ok(a: Allocator, comptime fmt: []const u8, args: anytype) Output {
+        return .{ .content = a.print(fmt, args) catch "" };
+    }
+};
+
+pub const max_output: usize = 30_000;
+pub const read_default_limit: usize = 2000;
+const max_read_file: usize = 64 << 20;
+
+pub const Env = struct {
+    io: Io,
+    env: *const std.process.Environ.Map,
+    /// Environment given to shell children (already includes AI_AGENT=jig).
+    child_env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    cancel: *const Cancel,
+    session_id: []const u8 = "",
+    sandbox: sandbox.Mode = .off,
+    self_exe: []const u8 = "",
+};
+
+pub const schema =
+    \\[
+    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 30 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 2000)"}},"required":["path"]}},
+    \\{"name":"write","description":"Create or overwrite a file with the exact given content. Parent directories are created. Existing line endings and bytes elsewhere are untouched because the whole file is replaced.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+    \\{"name":"edit","description":"Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true. All bytes outside the replacement are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
+    \\{"name":"bash","description":"Run a shell command in the workspace (bash -c). Returns combined stdout/stderr and the exit code. Use it to run tests, builds, git, scripts and searches that need shell tools. Commands time out after timeout_ms (default 120000, max 600000). Use non-interactive flags; stdin is closed. Set run_in_background for servers/watchers: returns an id for bash_output and bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"milliseconds (default 120000, max 600000)"},"run_in_background":{"type":"boolean","description":"start a background job and return its id immediately"}},"required":["command"]}},
+    \\{"name":"grep","description":"Search file contents recursively with a regular expression (or literal string). Returns path:line:text. Use glob (e.g. **/*.py) to filter files and path to narrow the directory.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"file or directory (default .)"},"glob":{"type":"string","description":"optional path glob filter"},"ignore_case":{"type":"boolean"},"literal":{"type":"boolean"}},"required":["pattern"]}},
+    \\{"name":"glob","description":"Find files matching a glob pattern (** crosses directories, * within a name, ? one char). Returns paths relative to path (default .), sorted.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"search root (default .)"}},"required":["pattern"]}}
+    \\]
+;
+
+fn listDir(a: Allocator, io: Io, p: []const u8, abs: []const u8) Output {
+    var dir = Io.Dir.cwd().openDir(io, abs, .{ .iterate = true }) catch |x| return Output.err(a, "cannot list {s}: {s}", .{ p, @errorName(x) });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const n = if (entry.kind == .directory)
+            a.print("{s}/", .{entry.name}) catch continue
+        else
+            a.dupe(u8, entry.name) catch continue;
+        names.append(a, n) catch break;
+    }
+    std.mem.sort([]const u8, names.items, {}, util.lessThan);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |n| {
+        out.appendSlice(a, n) catch break;
+        out.append(a, '\n') catch break;
+    }
+    if (out.items.len == 0) return .{ .content = "[empty directory]" };
+    return .{ .content = out.items };
+}
+
+pub fn read(a: Allocator, e: Env, input: json.Value) Output {
+    const p = json.str(input, "path");
+    if (p.len == 0) return .{ .content = "path is required", .is_error = true };
+    const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
+    const st = Io.Dir.cwd().statFile(e.io, abs, .{}) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+    if (st.kind == .directory) return listDir(a, e.io, p, abs);
+    if (st.size > max_read_file) return Output.err(a, "{s} is too large ({d} bytes, limit {d})", .{ p, st.size, max_read_file });
+    const data = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_read_file)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+
+    // Binary sniff: NUL bytes in the head with invalid UTF-8 means binary.
+    const valid_utf8 = std.unicode.utf8ValidateSlice(data);
+    if (!valid_utf8 and std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
+        return Output.ok(a, "[binary file {s}: {d} bytes; not shown as text]", .{ p, data.len });
+    }
+
+    const offset: usize = @intCast(@max(json.intOr(input, "offset", 1), 1));
+    var limit = json.intOr(input, "limit", @intCast(read_default_limit));
+    if (limit <= 0) limit = @intCast(read_default_limit);
+    const limit_u: usize = @intCast(@min(limit, 100_000));
+
+    const has_crlf = std.mem.find(u8, data, "\r\n") != null;
+    const shown_data = if (valid_utf8) data else (util.escapeInvalidUtf8(a, data) catch data);
+    var out: std.ArrayList(u8) = .empty;
+    const budget: usize = max_output - 1600;
+    if (!valid_utf8) {
+        // Find first invalid byte for a useful diagnostic.
+        var first_bad: usize = 0;
+        var k: usize = 0;
+        while (k < data.len) {
+            const n = std.unicode.utf8ByteSequenceLength(data[k]) catch {
+                first_bad = k;
+                break;
+            };
+            if (k + n > data.len or (util.decodeUtf8(data[k..][0..n]) catch null) == null) {
+                first_bad = k;
+                break;
+            }
+            k += n;
+        }
+        out.print(a, "[file: {d} bytes, valid UTF-8: no, invalid byte at offset {d}; invalid bytes shown as \\xNN]\n", .{ data.len, first_bad }) catch {};
+    }
+    var line_no: usize = 0;
+    var shown: usize = 0;
+    var total: usize = 0;
+    var truncated = false;
+    var it = std.mem.splitScalar(u8, shown_data, '\n');
+    // If the file ends with '\n', the final empty piece is not a line.
+    var count_lines: usize = 0;
+    for (shown_data) |c| {
+        if (c == '\n') count_lines += 1;
+    }
+    if (shown_data.len > 0 and shown_data[shown_data.len - 1] != '\n') count_lines += 1;
+    total = count_lines;
+    while (it.next()) |raw_piece| {
+        line_no += 1;
+        if (line_no > total) break;
+        if (line_no < offset) continue;
+        if (shown >= limit_u) {
+            truncated = true;
+            break;
+        }
+        // Strip a trailing CR for display only; raw bytes in the file are untouched.
+        const piece = std.mem.trimEnd(u8, raw_piece, "\r");
+        const line = if (piece.len > 2000) util.cutUtf8(piece, 2000) else piece;
+        if (shown > 0 and out.items.len + line.len + 32 > budget) {
+            truncated = true;
+            break;
+        }
+        out.print(a, "{d: >6}\t{s}{s}\n", .{ line_no, line, if (piece.len > 2000) "… [line truncated]" else "" }) catch {};
+        shown += 1;
+    }
+    if (total == 0) return .{ .content = "[empty file]" };
+    if (truncated) {
+        out.print(a, "[showing lines {d}-{d} of {d}; continue with offset={d}{s}]\n", .{ offset, offset + shown -| 1, total, offset + shown, if (has_crlf) "; file uses CRLF line endings" else "" }) catch {};
+    } else if (!valid_utf8) {
+        out.print(a, "[end of file: {d} bytes, invalid UTF-8]\n", .{data.len}) catch {};
+    }
+    return .{ .content = out.items };
+}
+
+pub fn write(a: Allocator, e: Env, input: json.Value) Output {
+    const p = json.str(input, "path");
+    if (p.len == 0) return .{ .content = "path is required", .is_error = true };
+    const content_val = json.get(input, "content") orelse return .{ .content = "content (string) is required", .is_error = true };
+    const s = json.asStr(content_val) orelse return .{ .content = "content (string) is required", .is_error = true };
+    const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
+    const max_snapshot: u64 = 8 << 20;
+    var existed = false;
+    const before: ?[]const u8 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |st| blk: {
+        existed = true;
+        if (st.kind == .directory) return Output.err(a, "{s} is a directory", .{p});
+        if (s.len > max_snapshot or st.size > max_snapshot) break :blk null;
+        break :blk Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_snapshot)) catch null;
+    } else |x| switch (x) {
+        error.FileNotFound => null,
+        else => return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) }),
+    };
+    Io.Dir.cwd().createDirPath(e.io, util.dirname(abs)) catch |x| return Output.err(a, "cannot create parent of {s}: {s}", .{ p, @errorName(x) });
+    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = s }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    var out = Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (existed) "Overwrote" else "Created", p, s.len, if (s.len == 0) 0 else std.mem.countScalar(u8, s, '\n') + @intFromBool(s[s.len - 1] != '\n') });
+    if (s.len <= max_snapshot and (!existed or before != null)) out.change = .{ .path = abs, .before = before, .after = s };
+    return out;
+}
+
+pub const Edited = struct {
+    text: []const u8,
+    count: usize,
+    line: usize,
+};
+
+pub const EditError = error{ OutOfMemory, Empty, Identical, NotFound, Ambiguous };
+
+pub fn applyEdit(a: Allocator, text: []const u8, old: []const u8, new: []const u8, all: bool, n_out: *usize) EditError!Edited {
+    if (old.len == 0) return error.Empty;
+    if (std.mem.eql(u8, old, new)) return error.Identical;
+    var needle = old;
+    var repl = new;
+    var first = std.mem.find(u8, text, needle);
+    // CRLF-aware fallback: model read displays lines without CR, so a
+    // multi-line old_string with LF only still matches a CRLF file.
+    if (first == null and std.mem.find(u8, text, "\r\n") != null and std.mem.findScalar(u8, old, '\r') == null and std.mem.findScalar(u8, old, '\n') != null) {
+        needle = try util.replaceAll(a, old, "\n", "\r\n");
+        repl = try util.replaceAll(a, new, "\n", "\r\n");
+        first = std.mem.find(u8, text, needle);
+    }
+    if (first == null and std.mem.find(u8, text, "\r\n") == null and std.mem.find(u8, old, "\r\n") != null) {
+        needle = try util.replaceAll(a, old, "\r\n", "\n");
+        repl = try util.replaceAll(a, new, "\r\n", "\n");
+        first = std.mem.find(u8, text, needle);
+    }
+    const pos = first orelse {
+        n_out.* = 0;
+        return error.NotFound;
+    };
+    if (!all) {
+        if (std.mem.findPos(u8, text, pos + needle.len, needle) != null) {
+            n_out.* = 1 + std.mem.count(u8, text[pos + needle.len ..], needle);
+            return error.Ambiguous;
+        }
+        n_out.* = 1;
+        const out = try std.mem.concat(a, u8, &.{ text[0..pos], repl, text[pos + needle.len ..] });
+        return .{ .text = out, .count = 1, .line = std.mem.countScalar(u8, text[0..pos], '\n') + 1 };
+    }
+    const n = 1 + std.mem.count(u8, text[pos + needle.len ..], needle);
+    n_out.* = n;
+    const out = try std.mem.replaceOwned(u8, a, text, needle, repl);
+    return .{ .text = out, .count = n, .line = std.mem.countScalar(u8, text[0..pos], '\n') + 1 };
+}
+
+pub fn edit(a: Allocator, e: Env, input: json.Value) Output {
+    const p = json.str(input, "path");
+    const old = json.str(input, "old_string");
+    const new = json.str(input, "new_string");
+    if (p.len == 0) return .{ .content = "path is required", .is_error = true };
+    const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
+    const text = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+    var n: usize = 0;
+    const ed = applyEdit(a, text, old, new, json.boolean(input, "replace_all"), &n) catch |x| return switch (x) {
+        error.OutOfMemory => .{ .content = "out of memory", .is_error = true },
+        error.Empty => .{ .content = "old_string must not be empty (use write to create files)", .is_error = true },
+        error.Identical => .{ .content = "old_string and new_string are identical", .is_error = true },
+        error.NotFound => Output.err(a, "old_string not found in {s}. Read the file again and copy the exact text, including whitespace and indentation.", .{p}),
+        error.Ambiguous => Output.err(a, "old_string matches {d} places in {s}; include more surrounding context to make it unique or set replace_all=true", .{ n, p }),
+    };
+    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = ed.text }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    var out = Output.ok(a, "Edited {s}: {d} replacement{s} (first at line {d})", .{ p, ed.count, if (ed.count > 1) "s" else "", ed.line });
+    out.change = .{ .path = abs, .before = text, .after = ed.text };
+    return out;
+}
+
+pub const Capture = struct {
+    head: std.ArrayList(u8) = .empty,
+    tail: std.ArrayList(u8) = .empty,
+    skipped: usize = 0,
+    pub const half = 2 << 20;
+
+    pub fn add(c: *Capture, a: Allocator, bytes: []const u8) void {
+        var b = bytes;
+        if (c.head.items.len < half) {
+            const n = @min(b.len, half - c.head.items.len);
+            c.head.appendSlice(a, b[0..n]) catch {};
+            b = b[n..];
+        }
+        if (b.len == 0) return;
+        c.tail.appendSlice(a, b) catch {};
+        if (c.tail.items.len > 2 * half) {
+            const drop = c.tail.items.len - half;
+            c.skipped += drop;
+            @memmove(c.tail.items[0..half], c.tail.items[drop..]);
+            c.tail.shrinkRetainingCapacity(half);
+        }
+    }
+
+    pub fn text(c: *const Capture, a: Allocator) []const u8 {
+        if (c.tail.items.len == 0) return c.head.items;
+        if (c.skipped == 0) return std.mem.concat(a, u8, &.{ c.head.items, c.tail.items }) catch c.head.items;
+        var t = c.tail.items;
+        while (t.len > 0 and util.isContinuation(t[0])) t = t[1..];
+        return a.print("{s}\n[... {d} bytes of output omitted ...]\n{s}", .{ c.head.items, c.skipped, t }) catch c.head.items;
+    }
+};
+
+/// Runs a shell command with stdout/stderr captured under a deadline.
+pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
+    const cmd = json.str(input, "command");
+    if (cmd.len == 0) return .{ .content = "command is required", .is_error = true };
+    var timeout_ms: u32 = 120_000;
+    const raw_to = json.intOr(input, "timeout_ms", 120_000);
+    if (raw_to > 0) timeout_ms = @intCast(@min(raw_to, 600_000));
+    const raw_argv = platform.shellArgv(a, e.io, e.child_env, cmd) catch return .{ .content = "out of memory", .is_error = true };
+    const argv = sandbox.wrap(a, e.io, e.child_env, e.self_exe, e.cwd, e.sandbox, raw_argv) catch raw_argv;
+    const io = e.io;
+    const merged = builtin.target.os.tag != .windows;
+    const ends: [2]Io.File = if (merged) (platform.pipe() catch return .{ .content = "pipe failed", .is_error = true }) else undefined;
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = e.cwd },
+        .environ_map = e.child_env,
+        .stdin = .ignore,
+        .stdout = if (merged) .{ .file = ends[1] } else .pipe,
+        .stderr = if (merged) .{ .file = ends[1] } else .pipe,
+    }) catch |x| {
+        if (merged) {
+            ends[0].close(io);
+            ends[1].close(io);
+        }
+        return Output.err(a, "failed to start shell: {s}", .{@errorName(x)});
+    };
+    if (merged) ends[1].close(io);
+    defer if (merged) ends[0].close(io);
+    const n_streams = if (merged) 1 else 2;
+    const streams: [n_streams]Io.File = if (merged) .{ends[0]} else .{ child.stdout.?, child.stderr.? };
+
+    var out: Capture = .{};
+    var timed_out = false;
+    var cancelled = false;
+    const start_ms = util.monoMs(io);
+    const deadline = start_ms + timeout_ms;
+
+    var mr_buf: Io.File.MultiReader.Buffer(n_streams) = undefined;
+    var mr: Io.File.MultiReader = undefined;
+    mr.init(a, io, mr_buf.toStreams(), &streams);
+    defer mr.deinit();
+    while (true) {
+        const done = blk: {
+            mr.fill(4096, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |x| switch (x) {
+                error.Timeout => break :blk false,
+                else => break :blk true,
+            };
+            break :blk false;
+        };
+        for (0..n_streams) |i| {
+            const r = mr.reader(i);
+            out.add(a, r.buffered());
+            r.tossBuffered();
+        }
+        if (done) break;
+        if (util.monoMs(io) > deadline) {
+            timed_out = true;
+            break;
+        }
+        if (e.cancel.requested()) {
+            cancelled = true;
+            break;
+        }
+    }
+    if (timed_out or cancelled) platform.killTree(a, io, &child);
+    const term = child.wait(io) catch null;
+
+    const full = out.text(a);
+    const text = if (full.len > max_output) (util.truncateMiddle(a, full, max_output) catch full) else full;
+    if (timed_out) return Output.err(a, "{s}\n[timed out after {d} ms; process group killed]", .{ text, timeout_ms });
+    if (cancelled) return Output.err(a, "{s}\n[cancelled]", .{text});
+    const code: i32 = if (term) |t| switch (t) {
+        .exited => |c| c,
+        .signal => |s| 128 + @as(i32, @intCast(@backingInt(s))),
+        else => -1,
+    } else -1;
+    const sep = if (text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
+    return .{ .content = a.print("{s}{s}[exit code {d}]", .{ text, sep, code }) catch text, .is_error = code != 0 };
+}
+
+pub fn grep(a: Allocator, e: Env, input: json.Value) Output {
+    const r = search.grep(a, e.io, e.env, e.cwd, input);
+    return .{ .content = r.content, .is_error = r.is_error };
+}
+
+pub fn glob(a: Allocator, e: Env, input: json.Value) Output {
+    const r = search.glob(a, e.io, e.env, e.cwd, input);
+    return .{ .content = r.content, .is_error = r.is_error };
+}
+
+/// Dispatches a core tool by name. Returns null when `name` is not core.
+pub fn call(a: Allocator, e: Env, name: []const u8, input: json.Value) ?Output {
+    if (std.mem.eql(u8, name, "read")) return read(a, e, input);
+    if (std.mem.eql(u8, name, "write")) return write(a, e, input);
+    if (std.mem.eql(u8, name, "edit")) return edit(a, e, input);
+    if (std.mem.eql(u8, name, "bash")) return bash(a, e, input);
+    if (std.mem.eql(u8, name, "grep")) return grep(a, e, input);
+    if (std.mem.eql(u8, name, "glob")) return glob(a, e, input);
+    return null;
+}
+
+test "read reports byte length and invalid UTF-8" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.txt", .data = "abc\xffdefghijklmn" });
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+    const r = read(a, e, try json.parse(a, "{\"path\":\"bad.txt\"}"));
+    try std.testing.expect(!r.is_error);
+    try std.testing.expect(std.mem.find(u8, r.content, "15 bytes") != null);
+    try std.testing.expect(std.mem.find(u8, r.content, "valid UTF-8: no") != null);
+    try std.testing.expect(std.mem.find(u8, r.content, "\\xff") != null);
+}
+
+test "edit preserves CRLF and UTF-8" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const orig = "旧版 🚀\r\nline two\r\nfooter=old\r\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = orig });
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+    var out = edit(a, e, try json.parse(a, "{\"path\":\"notes.txt\",\"old_string\":\"旧版\",\"new_string\":\"新版\"}"));
+    try std.testing.expect(!out.is_error);
+    out = edit(a, e, try json.parse(a, "{\"path\":\"notes.txt\",\"old_string\":\"line two\\nfooter=old\",\"new_string\":\"line two\\nfooter=ready\"}"));
+    try std.testing.expect(!out.is_error);
+    const got = try tmp.dir.readFileAlloc(io, "notes.txt", a, .limited(1 << 20));
+    try std.testing.expectEqualStrings("新版 🚀\r\nline two\r\nfooter=ready\r\n", got);
+}
+
+test "write then read numbered lines" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+    const w = write(a, e, try json.parse(a, "{\"path\":\"d/f.txt\",\"content\":\"one\\ntwo\\n\"}"));
+    try std.testing.expect(!w.is_error);
+    const r = read(a, e, try json.parse(a, "{\"path\":\"d/f.txt\"}"));
+    try std.testing.expectEqualStrings("     1\tone\n     2\ttwo\n", r.content);
+}
