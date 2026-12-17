@@ -2,15 +2,14 @@
 """Architecture debt ratchet for jig frontends.
 
 The layer guard (`check_arch.py`) forbids wrong-way imports. This ratchet
-tracks duplicated worker/approval orchestration that should live in
-`src/agent/host.zig`: a frontend may not add new `workerMain` loops or
-`approval.Gate` fields beyond the checked-in baseline. Existing debt (the
-TUI's UI-owned loop) is recorded in `scripts/arch_ratchet_baseline.json`
-and can only shrink; run with `--update` after paying down debt.
+tracks duplicated worker orchestration that should live in
+`src/agent/host.zig`: a frontend may not add new `workerMain` loops beyond the
+checked-in baseline. Existing debt (the TUI's UI-owned loop) is recorded in
+`scripts/arch_ratchet_baseline.json` and can only shrink; run with `--update`
+after paying down debt.
 
 Metric definitions (matched on comment/string-masked Zig source):
   worker_main_defs      number of `fn workerMain` definitions
-  approval_gate_fields  number of `approval_mod.Gate` references
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ from check_arch import ROOT, SRC, code_mask, rel_path  # noqa: E402
 BASELINE_PATH = os.path.join(ROOT, "scripts", "arch_ratchet_baseline.json")
 METRICS = {
     "worker_main_defs": re.compile(r"\bfn\s+workerMain\b"),
-    "approval_gate_fields": re.compile(r"\bapproval_mod\s*\.\s*Gate\b"),
 }
 
 
@@ -60,7 +58,7 @@ def main() -> int:
     if args.update:
         payload = {
             "version": 1,
-            "description": "Maximum allowed workerMain/approval.Gate occurrences per frontend file; may only decrease.",
+            "description": "Maximum allowed workerMain occurrences per frontend file; may only decrease.",
             "metrics": current,
         }
         with open(BASELINE_PATH, "w", encoding="utf-8") as fh:

@@ -1,6 +1,6 @@
 //! Full-screen interactive terminal UI: streaming Markdown transcript,
 //! unified tool cards with diff previews, collapsible thinking, framed
-//! multiline composer, live slash-command palette, and approval cards.
+//! multiline composer, and live slash-command palette.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -14,7 +14,7 @@ const provider = @import("../provider/provider.zig");
 const tools = @import("../coding/tools.zig");
 const skills_mod = @import("../coding/skills.zig");
 const session_mod = @import("../agent/session.zig");
-const approval_mod = @import("../agent/approval.zig");
+const sandbox_mod = @import("../coding/sandbox.zig");
 const term = @import("../tui/term.zig");
 const prog = @import("../tui/program_status.zig");
 const theme = @import("../tui/theme.zig");
@@ -32,7 +32,6 @@ const pushWrappedAnsi = ansi.pushWrappedAnsi;
 const pushWrappedPlain = ansi.pushWrappedPlain;
 const sgr = ansi.sgr;
 const cwrap = ansi.cwrap;
-const Approval = approval_mod.Snapshot;
 
 const spinner_frames = [_][]const u8{ "⣟", "⣯", "⣷", "⣾", "⣽", "⣻", "⢿", "⡿" };
 
@@ -47,9 +46,8 @@ const SlashCmd = struct {
 const slash_commands = [_]SlashCmd{
     .{ .name = "/help", .desc = "Show commands and shortcuts" },
     .{ .name = "/model", .desc = "Show or switch provider/model", .takes_arg = true },
-    .{ .name = "/mode", .desc = "Set permission mode (ask|auto|plan|yolo)", .takes_arg = true },
+    .{ .name = "/mode", .desc = "Set permission mode (auto|yolo)", .takes_arg = true },
     .{ .name = "/thinking", .desc = "Set reasoning effort (low|medium|high)", .takes_arg = true },
-    .{ .name = "/plan", .desc = "Draft or approve a read-only plan", .takes_arg = true },
     .{ .name = "/goal", .desc = "Verify completion against a condition", .takes_arg = true },
     .{ .name = "/compact", .desc = "Summarize older conversation context" },
     .{ .name = "/clear", .desc = "Clear transcript and context" },
@@ -63,7 +61,7 @@ const slash_commands = [_]SlashCmd{
     .{ .name = "/mcp", .desc = "List configured MCP servers" },
     .{ .name = "/status", .desc = "Show session, model, and usage summary" },
     .{ .name = "/copy", .desc = "Copy last assistant reply to clipboard" },
-    .{ .name = "/yolo", .desc = "Skip approval prompts" },
+    .{ .name = "/yolo", .desc = "Switch to full-access yolo mode" },
     .{ .name = "/quit", .desc = "Exit jig" },
 };
 
@@ -140,7 +138,6 @@ const State = struct {
     cost: f64 = 0,
     stream_idx: ?usize = null,
     stream_kind: ?BlockKind = null,
-    approval: approval_mod.Gate = .{},
     turn_started_ms: i64 = 0,
     final_stop: []u8 = &.{},
 
@@ -394,22 +391,6 @@ const State = struct {
         self.unlock();
         self.bump();
     }
-    fn permission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
-        const self: *State = @ptrCast(@alignCast(ctx.?));
-        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const summary = formatToolSummary(a, tool, input);
-        const args = json.stringify(a, input) catch "";
-        self.setProgramStatus(.wait_permission);
-        self.approval.arm(self.io, 1, tool, summary, args);
-        self.bump();
-        const ans = self.approval.waitDecision(self.io, null);
-        self.setProgramStatus(.working);
-        self.bump();
-        return ans;
-    }
-
     fn queueProgramStatusLocked(self: *State, st: prog.Status) void {
         if (st == self.prog_last) return;
         self.prog_last = st;
@@ -479,7 +460,6 @@ const State = struct {
             .on_status = status,
             .on_steps = stepsUpdate,
             .on_focus = focusUpdate,
-            .on_permission = permission,
         };
     }
 };
@@ -690,8 +670,6 @@ fn extractSelectedText(a: Allocator, lines: []const []const u8, sel: ScreenSelec
 fn modeColor(mode: @import("../coding/policy.zig").Mode) []const u8 {
     return switch (mode) {
         .auto => theme.sgr.accent,
-        .plan => theme.sgr.accent2,
-        .ask => theme.sgr.warning_plain,
         .yolo => theme.sgr.danger,
     };
 }
@@ -1205,10 +1183,9 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\Commands:
             \\  /help                     show this help
             \\  /model [provider/model]   show or switch model
-            \\  /mode [ask|auto|plan|yolo] show or set permission mode
-            \\  /yolo                     skip approval prompts
+            \\  /mode [auto|yolo]         show or set permission mode
+            \\  /yolo                     switch to full-access yolo mode
             \\  /thinking [level]         show or set reasoning effort (/effort alias)
-            \\  /plan [task|approve|off]  draft or approve a read-only plan
             \\  /goal [condition|off]     verify completion against a condition
             \\  /compact                  summarize older context
             \\  /clear                    clear transcript and context
@@ -1260,19 +1237,16 @@ fn handleSlash(app: *App, line: []const u8) void {
             return;
         }
         const m = @import("../coding/policy.zig").parseMode(arg) orelse {
-            app.state.addBlock(.err, "", "unknown mode; use ask, auto, plan or yolo");
+            app.state.addBlock(.err, "", "unknown mode; use auto or yolo");
             return;
         };
-        if (m == .plan) {
-            app.state.addBlock(.info, "mode", "Plan mode: read-only exploration; edits and shell are blocked.");
-        }
         app.agent.mode = m;
         app.state.addBlock(.info, "mode", a.print("Permission mode: {s}", .{@tagName(m)}) catch "");
         return;
     }
     if (std.mem.eql(u8, cmd, "yolo")) {
         app.agent.mode = .yolo;
-        app.state.addBlock(.info, "mode", "YOLO mode enabled (catastrophic commands and protected paths still blocked).");
+        app.state.addBlock(.info, "mode", "YOLO mode enabled (catastrophic commands, protected paths, and dangerous patterns still blocked).");
         return;
     }
     if (std.mem.eql(u8, cmd, "thinking") or std.mem.eql(u8, cmd, "effort")) {
@@ -1284,29 +1258,6 @@ fn handleSlash(app: *App, line: []const u8) void {
         app.agent.settings.effort = app.tui_arena.allocator().dupe(u8, arg) catch app.agent.settings.effort;
         app.banner_info.effort = app.agent.settings.effort;
         app.state.addBlock(.info, "thinking", a.print("Thinking effort: {s}", .{arg}) catch "");
-        return;
-    }
-    if (std.mem.eql(u8, cmd, "plan")) {
-        const rest = std.mem.trim(u8, it.rest(), " \t");
-        if (rest.len == 0) {
-            app.state.addBlock(.info, "plan", "Plan mode drafts a read-only plan. Use /plan <task> to draft, /plan approve to allow edits, /plan off to leave.");
-            return;
-        }
-        if (std.mem.eql(u8, rest, "approve")) {
-            app.agent.mode = .auto;
-            app.state.addBlock(.info, "plan", "Plan approved. Edits and shell are allowed again.");
-            return;
-        }
-        if (std.mem.eql(u8, rest, "off")) {
-            app.agent.mode = .auto;
-            app.state.addBlock(.info, "plan", "Plan mode off.");
-            return;
-        }
-        app.agent.mode = .plan;
-        const prompt = a.print("Create a concise implementation plan for the following task. Do not modify files or run commands that change state; after exploring, reply with the plan only.\n\nTask: {s}", .{rest}) catch rest;
-        const owned = app.tui_arena.allocator().dupe(u8, prompt) catch rest;
-        app.state.addBlock(.user, "", rest);
-        app.startTurn(owned);
         return;
     }
     if (std.mem.eql(u8, cmd, "goal")) {
@@ -1560,7 +1511,7 @@ fn handleLocalCommand(app: *App, line: []const u8) void {
     defer tmp.deinit();
     const a = tmp.allocator();
     const cancel = Cancel{};
-    const env: tools.Env = .{ .io = app.io, .env = app.env, .child_env = app.agent.child_env, .cwd = app.cwd, .cancel = &cancel, .sandbox = app.agent.sandbox_mode, .self_exe = app.agent.self_exe };
+    const env: tools.Env = .{ .io = app.io, .env = app.env, .child_env = app.agent.child_env, .cwd = app.cwd, .cancel = &cancel, .sandbox = app.agent.sandbox_mode, .sandbox_net = app.agent.sandbox_net, .self_exe = app.agent.self_exe };
     const json_input = json.object(a, .{ .command = cmd }) catch return;
     setAndFlushProgramStatus(app, .working);
     const out = tools.bash(a, env, json_input);
@@ -1725,7 +1676,7 @@ fn appendBannerLines(a: Allocator, out: *std.ArrayList([]const u8), info: Banner
         }
     }.call;
 
-    // Title row: ◈ jig · v0.2.0  —  Fast, native coding agent in Zig.
+    // Title row: ◈ jig · v0.3.0  —  Fast, native coding agent in Zig.
     const brand = try a.print("{s}{s}{s}", .{
         cwrap(a, color, theme.sgr.accent_bold, "◈ jig"),
         cwrap(a, color, theme.sgr.dim_text, " · "),
@@ -2130,81 +2081,7 @@ fn sanitizeMultiline(a: Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-// ---- Overlay cards (Approval modal & Slash Command Palette) ----------------------------
-
-fn buildApprovalCard(a: Allocator, ap: Approval, cols: usize, color: bool) ![]const []const u8 {
-    var rows_out: std.ArrayList([]const u8) = .empty;
-    const card_w = @min(@max(cols -| 4, 36), 84);
-    const inner_w = card_w -| 2;
-    const indent = "  ";
-    const wc = sgr(color, theme.sgr.warning_plain);
-    const rst = if (color) esc_reset else "";
-
-    // Top border with embedded title: ╭─ ⚠ APPROVAL REQUIRED ───────╮
-    const title_plain = " ⚠ APPROVAL REQUIRED ";
-    const top_rem = inner_w -| (1 + visibleWidth(title_plain));
-    var top: std.ArrayList(u8) = .empty;
-    try top.appendSlice(a, indent);
-    if (wc.len > 0) try top.print(a, "\x1b[{s}", .{wc});
-    try top.appendSlice(a, "╭─");
-    try top.appendSlice(a, rst);
-    try top.appendSlice(a, cwrap(a, color, theme.sgr.warning, title_plain));
-    if (wc.len > 0) try top.print(a, "\x1b[{s}", .{wc});
-    for (0..top_rem) |_| try top.appendSlice(a, "─");
-    try top.appendSlice(a, "╮");
-    try top.appendSlice(a, rst);
-    try rows_out.append(a, try top.toOwnedSlice(a));
-
-    const pushRow = struct {
-        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, iw: usize, bc: []const u8, reset: []const u8, body: []const u8) !void {
-            const fitted = try truncateVisible(alloc, body, iw -| 4);
-            const padded = try padRight(alloc, fitted, iw -| 4);
-            var r: std.ArrayList(u8) = .empty;
-            try r.appendSlice(alloc, ind);
-            if (bc.len > 0) try r.print(alloc, "\x1b[{s}", .{bc});
-            try r.appendSlice(alloc, "│");
-            try r.appendSlice(alloc, reset);
-            try r.appendSlice(alloc, "  ");
-            try r.appendSlice(alloc, padded);
-            try r.appendSlice(alloc, "  ");
-            if (bc.len > 0) try r.print(alloc, "\x1b[{s}", .{bc});
-            try r.appendSlice(alloc, "│");
-            try r.appendSlice(alloc, reset);
-            try dst.append(alloc, try r.toOwnedSlice(alloc));
-        }
-    }.call;
-
-    const tool_name = ap.tool[0..ap.tool_len];
-    const summary_raw = if (ap.summary_len > 0) ap.summary[0..ap.summary_len] else ap.input[0..ap.input_len];
-    const summary = try md.sanitizeLine(a, summary_raw);
-    const tool_line = try a.print("{s}  {s}", .{
-        cwrap(a, color, theme.sgr.text_bold, displayToolName(tool_name)),
-        cwrap(a, color, theme.sgr.muted, try fitLine(a, summary, inner_w -| (displayToolName(tool_name).len + 8))),
-    });
-    try pushRow(a, &rows_out, indent, inner_w, wc, rst, tool_line);
-
-    const raw_args = try md.sanitizeLine(a, ap.input[0..ap.input_len]);
-    if (raw_args.len > 0 and !std.mem.eql(u8, raw_args, summary)) {
-        try pushRow(a, &rows_out, indent, inner_w, wc, rst, cwrap(a, color, theme.sgr.dim_text, try fitLine(a, raw_args, inner_w -| 4)));
-    }
-
-    const actions = try a.print("{s} Allow   {s} Deny", .{
-        cwrap(a, color, theme.sgr.success, "[Enter / y]"),
-        cwrap(a, color, theme.sgr.danger_bold, "[Esc / n]"),
-    });
-    try pushRow(a, &rows_out, indent, inner_w, wc, rst, actions);
-
-    // Bottom border.
-    var bot: std.ArrayList(u8) = .empty;
-    try bot.appendSlice(a, indent);
-    if (wc.len > 0) try bot.print(a, "\x1b[{s}", .{wc});
-    try bot.appendSlice(a, "╰");
-    for (0..inner_w) |_| try bot.appendSlice(a, "─");
-    try bot.appendSlice(a, "╯");
-    try bot.appendSlice(a, rst);
-    try rows_out.append(a, try bot.toOwnedSlice(a));
-    return rows_out.items;
-}
+// ---- Overlay card (Slash Command Palette) ----------------------------------------------
 
 fn buildPaletteCard(a: Allocator, matches: []const SlashCmd, sel: usize, cols: usize, color: bool) ![]const []const u8 {
     var rows_out: std.ArrayList([]const u8) = .empty;
@@ -2293,7 +2170,6 @@ fn render(app: *App, frame: u32) void {
 
     // Snapshot state + build transcript lines.
     var lines: std.ArrayList([]const u8) = .empty;
-    var approval_copy: ?Approval = null;
     var running = false;
     var phase: AgentPhase = .idle;
     var stream_chars: usize = 0;
@@ -2318,7 +2194,6 @@ fn render(app: *App, frame: u32) void {
     tout = app.state.tokens_out;
     cost = app.state.cost;
     tstart = app.state.turn_started_ms;
-    approval_copy = app.state.approval.snapshot(app.io);
     if (app.state.focus.len > 0) {
         focus_buf = a.dupe(u8, app.state.focus) catch app.state.focus;
     }
@@ -2358,11 +2233,9 @@ fn render(app: *App, frame: u32) void {
     const max_input_rows: usize = if (rows >= 22) 5 else 2;
     const input_rows: usize = std.math.clamp(total_input_lines, 1, max_input_rows);
 
-    // Optional overlay card (approval takes precedence over slash palette).
+    // Optional slash-command palette overlay.
     var overlay_rows: []const []const u8 = &.{};
-    if (approval_copy) |ap| {
-        overlay_rows = buildApprovalCard(a, ap, cols, app.use_color) catch &.{};
-    } else if (!app.palette_dismissed) {
+    if (!app.palette_dismissed) {
         if (slashQuery(app.input.items)) |q| {
             const matches = matchSlashCommands(a, q);
             if (matches.len > 0) {
@@ -2413,7 +2286,7 @@ fn render(app: *App, frame: u32) void {
         screen_rows.append(a, ln) catch {};
     }
 
-    // 2. Optional overlay card (approval or slash palette).
+    // 2. Optional slash palette overlay.
     for (overlay_rows) |orow| {
         const fitted = truncateVisible(a, orow, cols) catch orow;
         screen_rows.append(a, fitted) catch {};
@@ -2468,7 +2341,7 @@ fn render(app: *App, frame: u32) void {
     }
 
     // 4. Hairline multiline composer (Claude + Agy style).
-    const rule_color = if (approval_copy != null) theme.sgr.warning_plain else theme.sgr.border;
+    const rule_color = theme.sgr.border;
     const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + steps_rows + 1;
 
     // Top hairline rule.
@@ -2646,7 +2519,7 @@ fn render(app: *App, frame: u32) void {
     }
 
     // 6. Cursor placement inside composer.
-    if (approval_copy == null) {
+    {
         var cursor_lines: std.ArrayList([]const u8) = .empty;
         pushWrappedPlain(a, &cursor_lines, app.input.items[0..app.cursor], text_room, "❯ ", "  ") catch {};
         const c_line = if (cursor_lines.items.len == 0) 0 else cursor_lines.items.len - 1;
@@ -2683,15 +2556,20 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .effort = if (o.thinking.len > 0) o.thinking else "high",
         .api_key = o.api_key,
         .base_url = o.base_url,
+        .wire = o.wire,
         .mode = mode_str,
-        .sandbox = o.sandbox,
+        .sandbox = sandbox_mod.defaultForMode(mode_str, o.sandbox),
+        .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
         .no_skills = o.no_skills,
+        .no_plugins = o.no_plugins,
         .no_session = o.no_session,
         .no_context_files = o.no_context_files,
         .max_turns = o.max_turns,
         .subagents = o.subagents,
         .web_tools = o.web_tools,
+        .browser_tools = o.browser_tools,
+        .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,
     };
     const resolved = config.resolveModel(ta, env, &auth, cfg_file, settings) catch return 1;
@@ -2707,7 +2585,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     child_env.put("JIG_AGENT_DIR", agent_dir) catch {};
     child_env.put("PAGER", "cat") catch {};
     child_env.put("GIT_PAGER", "cat") catch {};
-    for ([_][]const u8{ "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROQ_API_KEY" }) |n| _ = child_env.swapRemove(n);
+    config.stripProviderEnv(&child_env, cfg_file);
 
     var cancel: Cancel = .{};
     const agent = agent_mod.Agent.init(.{
@@ -2828,35 +2706,13 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         const was_dirty = app.dirty;
         app.dirty = false;
 
-        const approval_active = state.approval.isWaiting(io);
         const running = blk: {
             state.lock();
             defer state.unlock();
             break :blk state.running;
         };
 
-        if (approval_active) {
-            switch (key) {
-                .rune => |cp| {
-                    if (cp == 'y' or cp == 'Y') {
-                        _ = state.approval.resolve(io, 0, true);
-                        app.dirty = true;
-                    } else if (cp == 'n' or cp == 'N') {
-                        _ = state.approval.resolve(io, 0, false);
-                        app.dirty = true;
-                    }
-                },
-                .enter => {
-                    _ = state.approval.resolve(io, 0, true);
-                    app.dirty = true;
-                },
-                .esc, .ctrl_c => {
-                    _ = state.approval.resolve(io, 0, false);
-                    app.dirty = true;
-                },
-                else => {},
-            }
-        } else switch (key) {
+        switch (key) {
             .none => {},
             .eof => app.quit = true,
             .rune => |cp| insertRune(&app, cp),
@@ -2871,10 +2727,8 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             .tab => completeSlash(&app),
             .shift_tab => {
                 const next: @import("../coding/policy.zig").Mode = switch (app.agent.mode) {
-                    .ask => .auto,
-                    .auto => .plan,
-                    .plan => .yolo,
-                    .yolo => .ask,
+                    .auto => .yolo,
+                    .yolo => .auto,
                 };
                 app.agent.mode = next;
                 var mbuf: [64]u8 = undefined;
@@ -3056,7 +2910,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         app.state.lock();
         const cur = app.state.prog_last;
         app.state.unlock();
-        if (cur == .working or cur == .wait_permission or cur == .wait_question or cur == .wait_auth) {
+        if (cur == .working or cur == .wait_question or cur == .wait_auth) {
             setAndFlushProgramStatus(&app, .idle);
         }
     }
@@ -3112,7 +2966,7 @@ test "banner renders borderless rules with expected branding" {
     const a = arena.allocator();
     var lines: std.ArrayList([]const u8) = .empty;
     try appendBannerLines(a, &lines, .{
-        .version_str = "0.2.0",
+        .version_str = "0.3.0",
         .provider_name = "deepseek",
         .model = "deepseek-flash",
         .effort = "high",
@@ -3211,7 +3065,7 @@ test "card rows maintain uniform visible width" {
     // Banner: top and bottom rules align; content rows stay within the width.
     var banner: std.ArrayList([]const u8) = .empty;
     try appendBannerLines(a, &banner, .{
-        .version_str = "0.2.0",
+        .version_str = "0.3.0",
         .provider_name = "deepseek",
         .model = "deepseek-flash",
         .effort = "high",
@@ -3235,18 +3089,6 @@ test "card rows maintain uniform visible width" {
     const pal = try buildPaletteCard(a, matches, 0, 96, true);
     const pw = visibleWidth(pal[0]);
     for (pal) |row| try std.testing.expectEqual(pw, visibleWidth(row));
-
-    // Approval card alignment.
-    var ap: Approval = .{ .waiting = true };
-    @memcpy(ap.tool[0..4], "bash");
-    ap.tool_len = 4;
-    @memcpy(ap.summary[0..7], "echo hi");
-    ap.summary_len = 7;
-    @memcpy(ap.input[0..21], "{\"command\":\"echo hi\"}");
-    ap.input_len = 21;
-    const card = try buildApprovalCard(a, ap, 96, true);
-    const aw = visibleWidth(card[0]);
-    for (card) |row| try std.testing.expectEqual(aw, visibleWidth(row));
 }
 
 test "checklist panel renders live steps and windows long lists" {

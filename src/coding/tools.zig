@@ -45,6 +45,7 @@ pub const Env = struct {
     cancel: *const Cancel,
     session_id: []const u8 = "",
     sandbox: sandbox.Mode = .off,
+    sandbox_net: sandbox.Net = .auto,
     self_exe: []const u8 = "",
 };
 
@@ -293,7 +294,7 @@ pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
     const raw_to = json.intOr(input, "timeout_ms", 120_000);
     if (raw_to > 0) timeout_ms = @intCast(@min(raw_to, 600_000));
     const raw_argv = platform.shellArgv(a, e.io, e.child_env, cmd) catch return .{ .content = "out of memory", .is_error = true };
-    const argv = sandbox.wrap(a, e.io, e.child_env, e.self_exe, e.cwd, e.sandbox, raw_argv) catch raw_argv;
+    const argv = sandbox.wrap(a, e.io, e.child_env, e.self_exe, e.cwd, e.sandbox, e.sandbox_net, raw_argv) catch raw_argv;
     const io = e.io;
     const merged = builtin.target.os.tag != .windows;
     const ends: [2]Io.File = if (merged) (platform.pipe() catch return .{ .content = "pipe failed", .is_error = true }) else undefined;

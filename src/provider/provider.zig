@@ -8,6 +8,7 @@ const Cancel = @import("../support/cancel.zig").Cancel;
 const http_mod = @import("http.zig");
 pub const completions = @import("completions.zig");
 pub const anthropic = @import("anthropic.zig");
+pub const responses = @import("responses.zig");
 
 pub const Request = struct {
     model: config.Model,
@@ -154,6 +155,7 @@ pub fn complete(http: *http_mod.Http, a: Allocator, req: Request, cb: Callbacks)
     return switch (req.model.wire) {
         .completions => completions.complete(http, a, req, cb),
         .anthropic => anthropic.complete(http, a, req, cb),
+        .responses => responses.complete(http, a, req, cb),
     };
 }
 

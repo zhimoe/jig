@@ -11,7 +11,7 @@ Example::
 
     with FfiClient({"cwd": ".", "provider": "deepseek", "model": "deepseek-flash",
                     "api_key": "...", "mode": "auto"}) as client:
-        result = client.run("Summarize this repo", on_permission=lambda req: True)
+        result = client.run("Summarize this repo")
         print(result.final_text)
 """
 
@@ -30,8 +30,6 @@ from .types import (
     AgentEnd,
     AgentEvent,
     ImageAttachment,
-    PermissionCallback,
-    PermissionRequest,
     RunResult,
     StatusEvent,
     TextDelta,
@@ -111,7 +109,6 @@ _EVENT_KIND_AGENT_END = 5
 _EVENT_KIND_STATUS = 6
 
 _EVENT_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(_CEvent))
-_PERMISSION_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
 
 
 def _s(value: bytes | None) -> str:
@@ -170,8 +167,7 @@ class FfiClient:
     """In-process client backed by `libjig` (see include/jig.h).
 
     A handle runs one prompt at a time; `cancel()` may be called from another
-    thread to interrupt an active turn. Permission callbacks run synchronously
-    on the prompt thread.
+    thread to interrupt an active turn. Permission modes are `auto` and `yolo`.
     """
 
     def __init__(
@@ -180,15 +176,11 @@ class FfiClient:
         *,
         options_json: str | None = None,
         library_path: str | None = None,
-        on_permission: PermissionCallback | None = None,
     ) -> None:
         self._lib = ctypes.CDLL(str(find_library(library_path)))
         self._configure_lib()
         self._handle: int | None = None
         self._closed = False
-        self._permission = on_permission
-        self._active_permission: PermissionCallback | None = on_permission
-        self._permission_trampoline = _PERMISSION_CB(self._handle_permission)
 
         payload = options_json if options_json is not None else json.dumps(options or {})
         raw = payload.encode("utf-8")
@@ -201,7 +193,6 @@ class FfiClient:
                 self._lib.jig_free(err.value)
             raise JigError(msg)
         self._handle = handle
-        self._lib.jig_set_approval(handle, ctypes.cast(self._permission_trampoline, ctypes.c_void_p), None)
 
     def _configure_lib(self) -> None:
         lib = self._lib
@@ -212,8 +203,6 @@ class FfiClient:
         lib.jig_close.restype = None
         lib.jig_free.argtypes = [ctypes.c_void_p]
         lib.jig_free.restype = None
-        lib.jig_set_approval.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        lib.jig_set_approval.restype = None
         lib.jig_prompt.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p]
         lib.jig_prompt.restype = ctypes.c_void_p
         lib.jig_prompt_with_images.argtypes = [
@@ -250,31 +239,9 @@ class FfiClient:
         finally:
             self._lib.jig_free(ptr)
 
-    def _handle_permission(self, _user: int, tool: bytes | None, input_json: bytes | None) -> int:
-        callback = self._active_permission
-        if callback is None:
-            return 0
-        try:
-            parsed = json.loads(_s(input_json) or "{}")
-        except ValueError:
-            parsed = {}
-        request = PermissionRequest(
-            id=0,
-            tool=_s(tool),
-            input=parsed if isinstance(parsed, dict) else {},
-        )
-        try:
-            return 1 if callback(request) else 0
-        except Exception:
-            return 0
-
     @property
     def version(self) -> str:
         return _s(self._lib.jig_version())
-
-    def set_permission_callback(self, callback: PermissionCallback | None) -> None:
-        self._permission = callback
-        self._active_permission = callback
 
     def prompt(
         self,
@@ -282,12 +249,8 @@ class FfiClient:
         *,
         images: Sequence[ImageAttachment] | None = None,
         on_event: Callable[[AgentEvent], None] | None = None,
-        on_permission: PermissionCallback | None = None,
     ) -> dict[str, Any]:
         handle = self._require_open()
-        previous = self._active_permission
-        if on_permission is not None:
-            self._active_permission = on_permission
         event_cb_ref = None
         cb_ptr = None
         if on_event is not None:
@@ -305,7 +268,6 @@ class FfiClient:
             else:
                 ptr = self._lib.jig_prompt(handle, text.encode("utf-8"), cb_ptr, None)
         finally:
-            self._active_permission = previous
             del event_cb_ref
         raw = self._take_string(ptr)
         if raw is None:
@@ -322,7 +284,6 @@ class FfiClient:
         *,
         images: Sequence[ImageAttachment] | None = None,
         on_event: Callable[[AgentEvent], None] | None = None,
-        on_permission: PermissionCallback | None = None,
     ) -> RunResult:
         events: list[AgentEvent] = []
 
@@ -331,7 +292,7 @@ class FfiClient:
             if on_event is not None:
                 on_event(ev)
 
-        data = self.prompt(text, images=images, on_event=collect, on_permission=on_permission)
+        data = self.prompt(text, images=images, on_event=collect)
         thinking = "".join(ev.text for ev in events if isinstance(ev, ThinkingDelta))
         error = data.get("error")
         return RunResult(
@@ -351,7 +312,6 @@ class FfiClient:
         text: str,
         *,
         images: Sequence[ImageAttachment] | None = None,
-        on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
         q: queue.Queue[AgentEvent | None] = queue.Queue()
         error_box: list[BaseException] = []
@@ -362,7 +322,6 @@ class FfiClient:
                     text,
                     images=images,
                     on_event=q.put,
-                    on_permission=on_permission,
                 )
             except BaseException as exc:  # noqa: BLE001 - re-raised on caller thread
                 error_box.append(exc)

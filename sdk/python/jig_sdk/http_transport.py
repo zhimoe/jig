@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import http.client
-import inspect
 import json
 import ssl
 import threading
 from typing import Any, AsyncIterator, Iterator, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from .errors import (
     JigAuthError,
@@ -22,11 +21,8 @@ from .errors import (
 from .types import (
     AgentEnd,
     AgentEvent,
-    AsyncPermissionCallback,
     ImageAttachment,
-    PermissionCallback,
     PermissionMode,
-    PermissionRequest,
     RunResult,
     SessionInfo,
     SessionOptions,
@@ -134,8 +130,11 @@ class HttpTransport:
     def models(self) -> dict[str, Any]:
         return self.request_json("GET", "/api/models")
 
-    def list_sessions(self) -> list[SessionInfo]:
-        res = self.request_json("GET", "/api/sessions")
+    def list_sessions(self, query: str | None = None) -> list[SessionInfo]:
+        path = "/api/sessions"
+        if query:
+            path += "?q=" + quote(query, safe="")
+        res = self.request_json("GET", path)
         return [SessionInfo.from_dict(s) for s in res.get("sessions", [])]
 
     def create_session(self, options: SessionOptions | None = None) -> SessionInfo:
@@ -148,23 +147,47 @@ class HttpTransport:
     def delete_session(self, session_id: str) -> None:
         self.request_json("DELETE", f"/api/sessions/{session_id}")
 
-    def start_prompt(self, session_id: str, text: str, *, images: Sequence[ImageAttachment] = ()) -> int:
+    def rename_session(self, session_id: str, title: str) -> str:
+        res = self.request_json("POST", f"/api/sessions/{session_id}/title", {"title": title})
+        return str(res.get("title", title))
+
+    def submit_prompt(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        images: Sequence[ImageAttachment] = (),
+    ) -> dict[str, Any]:
+        """POSTs a prompt and returns the raw response (including ``queued`` when steered)."""
         body: dict[str, Any] = {"text": text}
         if images:
             body["images"] = [im.to_dict() for im in images]
-        res = self.request_json("POST", f"/api/sessions/{session_id}/prompt", body)
+        return self.request_json("POST", f"/api/sessions/{session_id}/prompt", body)
+
+    def start_prompt(self, session_id: str, text: str, *, images: Sequence[ImageAttachment] = ()) -> int:
+        res = self.submit_prompt(session_id, text, images=images)
         return int(res.get("after_seq", 0))
+
+    def export_markdown(self, session_id: str) -> str:
+        full_path = f"{self._prefix}/api/sessions/{session_id}/export"
+        headers = self._headers({"Accept": "text/markdown"})
+        conn = self._connect(self._timeout)
+        try:
+            conn.request("GET", full_path, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                _raise_for_status(resp.status, raw, f"/api/sessions/{session_id}/export")
+            return raw.decode("utf-8", errors="replace")
+        except JigError:
+            raise
+        except Exception as exc:
+            raise JigError(f"HTTP GET export failed: {exc}") from exc
+        finally:
+            conn.close()
 
     def cancel(self, session_id: str) -> None:
         self.request_json("POST", f"/api/sessions/{session_id}/cancel", {})
-
-    def answer_permission(self, session_id: str, perm_id: int, allow: bool) -> bool:
-        res = self.request_json(
-            "POST",
-            f"/api/sessions/{session_id}/permission",
-            {"id": perm_id, "allow": bool(allow)},
-        )
-        return bool(res.get("ok", False))
 
     def set_mode(self, session_id: str, mode: PermissionMode) -> str:
         res = self.request_json("POST", f"/api/sessions/{session_id}/mode", {"mode": mode})
@@ -196,7 +219,6 @@ class HttpTransport:
         *,
         after: int = 0,
         stop_on_agent_end: bool = True,
-        on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
         """Streams SSE events from `/api/sessions/:id/events`."""
         full_path = f"{self._prefix}/api/sessions/{session_id}/events?after={after}"
@@ -226,9 +248,6 @@ class HttpTransport:
                             continue
                         ev = parse_event(payload, seq=seq)
                         seq = None
-                        if isinstance(ev, PermissionRequest) and on_permission is not None:
-                            allow = bool(on_permission(ev))
-                            self.answer_permission(session_id, ev.id, allow)
                         yield ev
                         if stop_on_agent_end and isinstance(ev, AgentEnd):
                             break
@@ -265,19 +284,28 @@ class HttpSession:
         self.info = self._transport.get_session(self.id)
         return self.info
 
+    def start_prompt(self, prompt: str, *, images: Sequence[ImageAttachment] = ()) -> int:
+        """Starts a turn without subscribing to events; returns the event cursor."""
+        return self._transport.start_prompt(self.id, prompt, images=images)
+
+    def steer(self, prompt: str, *, images: Sequence[ImageAttachment] = ()) -> dict[str, Any]:
+        """Submits a follow-up prompt while a turn runs (queued response carries ``queued: true``)."""
+        res = self._transport.submit_prompt(self.id, prompt, images=images)
+        if res.get("queued"):
+            self.info.queued = True
+        return res
+
     def stream(
         self,
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
         after_seq = self._transport.start_prompt(self.id, prompt, images=images)
         yield from self._transport.iter_events(
             self.id,
             after=after_seq,
             stop_on_agent_end=True,
-            on_permission=on_permission,
         )
 
     def run(
@@ -285,12 +313,11 @@ class HttpSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: PermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        for ev in self.stream(prompt, images=images, on_permission=on_permission):
+        for ev in self.stream(prompt, images=images):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -314,8 +341,15 @@ class HttpSession:
     def cancel(self) -> None:
         self._transport.cancel(self.id)
 
-    def answer_permission(self, perm_id: int, allow: bool) -> bool:
-        return self._transport.answer_permission(self.id, perm_id, allow)
+    def export(self) -> str:
+        """Returns the session transcript as Markdown."""
+        return self._transport.export_markdown(self.id)
+
+    def rename(self, title: str) -> str:
+        """Renames the session and updates ``self.info.title``."""
+        t = self._transport.rename_session(self.id, title)
+        self.info.title = t
+        return t
 
     def set_mode(self, mode: PermissionMode) -> str:
         m = self._transport.set_mode(self.id, mode)
@@ -360,15 +394,23 @@ class AsyncHttpSession:
         self.info = await asyncio.to_thread(self._transport.get_session, self.id)
         return self.info
 
+    async def start_prompt(self, prompt: str, *, images: Sequence[ImageAttachment] = ()) -> int:
+        return await asyncio.to_thread(self._transport.start_prompt, self.id, prompt, images=images)
+
+    async def steer(self, prompt: str, *, images: Sequence[ImageAttachment] = ()) -> dict[str, Any]:
+        res = await asyncio.to_thread(self._transport.submit_prompt, self.id, prompt, images=images)
+        if res.get("queued"):
+            self.info.queued = True
+        return res
+
     async def stream(
         self,
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: AsyncPermissionCallback | None = None,
     ) -> AsyncIterator[AgentEvent]:
         after_seq = await asyncio.to_thread(self._transport.start_prompt, self.id, prompt, images=images)
-        async for ev in self.subscribe(after=after_seq, stop_on_agent_end=True, on_permission=on_permission):
+        async for ev in self.subscribe(after=after_seq, stop_on_agent_end=True):
             yield ev
 
     async def subscribe(
@@ -376,7 +418,6 @@ class AsyncHttpSession:
         *,
         after: int = 0,
         stop_on_agent_end: bool = True,
-        on_permission: AsyncPermissionCallback | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Subscribes to the session's SSE stream without blocking the asyncio loop."""
         loop = asyncio.get_running_loop()
@@ -389,7 +430,6 @@ class AsyncHttpSession:
                     self.id,
                     after=after,
                     stop_on_agent_end=stop_on_agent_end,
-                    on_permission=None,
                 ):
                     if stop_flag.is_set():
                         break
@@ -408,13 +448,6 @@ class AsyncHttpSession:
                     break
                 if isinstance(item, BaseException):
                     raise item
-                if isinstance(item, PermissionRequest) and on_permission is not None:
-                    decision = on_permission(item)
-                    if inspect.isawaitable(decision):
-                        allow = bool(await decision)
-                    else:
-                        allow = bool(decision)
-                    await asyncio.to_thread(self._transport.answer_permission, self.id, item.id, allow)
                 yield item
                 if stop_on_agent_end and isinstance(item, AgentEnd):
                     break
@@ -426,12 +459,11 @@ class AsyncHttpSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: AsyncPermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        async for ev in self.stream(prompt, images=images, on_permission=on_permission):
+        async for ev in self.stream(prompt, images=images):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -455,8 +487,13 @@ class AsyncHttpSession:
     async def cancel(self) -> None:
         await asyncio.to_thread(self._transport.cancel, self.id)
 
-    async def answer_permission(self, perm_id: int, allow: bool) -> bool:
-        return await asyncio.to_thread(self._transport.answer_permission, self.id, perm_id, allow)
+    async def export(self) -> str:
+        return await asyncio.to_thread(self._transport.export_markdown, self.id)
+
+    async def rename(self, title: str) -> str:
+        t = await asyncio.to_thread(self._transport.rename_session, self.id, title)
+        self.info.title = t
+        return t
 
     async def set_mode(self, mode: PermissionMode) -> str:
         m = await asyncio.to_thread(self._transport.set_mode, self.id, mode)

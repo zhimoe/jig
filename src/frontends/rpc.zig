@@ -1,7 +1,8 @@
 //! Bidirectional JSONL RPC over stdio. Requests are JSON lines with `id` and
 //! `method`; events stream as `{"type":"event","event":{...}}` lines while a
-//! turn runs; `cancel`, `permission`, `steer` (queued follow-up), `status`,
-//! and `shutdown` are accepted concurrently.
+//! turn runs; `cancel`, queued follow-up prompts, `status`, and `shutdown`
+//! are accepted concurrently. Permission modes are `auto` and `yolo`; there
+//! are no interactive approval round-trips.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -22,7 +23,6 @@ const Rpc = struct {
     io: Io,
     host: *host_mod.SessionHost,
     out_mutex: Io.Mutex = .init,
-    perm_seq: std.atomic.Value(u64) = .init(1),
 
     fn emitValue(self: *Rpc, a: Allocator, v: json.Value) void {
         const line = json.stringify(a, v) catch return;
@@ -54,7 +54,6 @@ const Rpc = struct {
             .on_turn_end = onTurnEnd,
             .on_agent_end = onAgentEnd,
             .on_status = onStatus,
-            .on_permission = onPermission,
         };
     }
 
@@ -105,23 +104,6 @@ const Rpc = struct {
         const a = tmp.allocator();
         self.emitEvent(a, events.status(a, s) catch return);
     }
-    fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
-        const self: *Rpc = @ptrCast(@alignCast(ctx.?));
-        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const args = json.stringify(a, input) catch "";
-        const pid = self.perm_seq.fetchAdd(1, .monotonic);
-        self.host.armPermission(pid, tool, "", args);
-        self.emitEvent(a, events.permission(a, pid, tool, input) catch {
-            self.host.denyPendingPermission();
-            return false;
-        });
-        const allow = self.host.waitPermission();
-        if (self.host.cancelRequested()) return false;
-        return allow;
-    }
-
     fn onTurnDone(ctx: ?*anyopaque, host: *host_mod.SessionHost, result: *const agent_mod.TurnResult, tag: []const u8) void {
         const self: *Rpc = @ptrCast(@alignCast(ctx.?));
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
@@ -206,7 +188,7 @@ pub fn run(ctx: anytype) u8 {
                 .name = "jig",
                 .version = version,
                 .protocol = events.rpc_protocol,
-                .capabilities = .{ .streaming = true, .tools = true, .sessions = true, .permissions = true, .followup_queue = true, .cancel = true, .images = agent.model.vision },
+                .capabilities = .{ .streaming = true, .tools = true, .sessions = true, .followup_queue = true, .cancel = true, .images = agent.model.vision },
                 .model = .{ .provider = agent.model.provider, .id = agent.model.id, .vision = agent.model.vision },
             }) catch json.emptyObject());
             continue;
@@ -251,13 +233,6 @@ pub fn run(ctx: anytype) u8 {
         if (std.mem.eql(u8, method, "cancel")) {
             rpc.host.stopTurn();
             rpc.respond(ta, id, json.object(ta, .{ .ok = true }) catch json.emptyObject());
-            continue;
-        }
-        if (std.mem.eql(u8, method, "permission")) {
-            const pid: u64 = @intCast(@max(json.intOr(params, "id", 0), 0));
-            const allow = json.boolOr(params, "allow", false);
-            const ok = rpc.host.resolvePermission(pid, allow);
-            rpc.respond(ta, id, json.object(ta, .{ .ok = ok }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "status") or std.mem.eql(u8, method, "get_state")) {
@@ -323,7 +298,7 @@ pub fn run(ctx: anytype) u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "help")) {
-            rpc.respond(ta, id, json.object(ta, .{ .methods = .{ "initialize", "prompt", "cancel", "permission", "status", "set_mode", "compact", "new_session", "shutdown" } }) catch json.emptyObject());
+            rpc.respond(ta, id, json.object(ta, .{ .methods = .{ "initialize", "prompt", "cancel", "status", "set_mode", "compact", "new_session", "shutdown" } }) catch json.emptyObject());
             continue;
         }
         rpc.respondErr(ta, id, "unknown method");

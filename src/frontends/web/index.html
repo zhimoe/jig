@@ -103,14 +103,13 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
 #prompt { width: 100%; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); min-height: 24px; max-height: 180px; line-height: 1.5; }
 .composer-row { display: flex; align-items: center; gap: 8px; }
 .composer-row .hint { color: var(--muted); font-size: 11px; flex: 1; }
-.icon-btn { width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel2); display: grid; place-items: center; font-size: 14px; }
+.icon-btn { width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel2); display: grid; place-items: center; font-size: 14px; text-decoration: none; color: inherit; }
 .icon-btn:hover { border-color: var(--accent); color: var(--accent); }
 #sendBtn { padding: 6px 13px; border-radius: 9px; }
 .modal-bg { position: fixed; inset: 0; background: rgba(3,7,12,.7); display: none; align-items: center; justify-content: center; z-index: 20; padding: 16px; }
 .modal-bg.show { display: flex; }
 .modal { width: min(560px, 100%); background: var(--panel); border: 1px solid #3a4f8a; border-radius: 14px; padding: 16px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
 .modal h3 { margin: 0 0 6px; color: var(--warn); }
-.modal pre { background: var(--code); border: 1px solid var(--border); border-radius: 9px; padding: 10px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
 .modal .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 .toast { position: fixed; right: 16px; bottom: 16px; background: #1b2338; border: 1px solid #33457a; color: var(--text); padding: 9px 12px; border-radius: 10px; font-size: 12px; opacity: 0; transform: translateY(6px); transition: .2s; z-index: 30; max-width: 380px; }
 .toast.show { opacity: 1; transform: none; }
@@ -126,19 +125,18 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><div class="logo">j</div>jig <small id="ver">0.2.0</small></div>
+    <div class="brand"><div class="logo">j</div>jig <small id="ver">0.3.0</small></div>
     <div class="side-pad">
       <button class="btn primary" id="newBtn">+ New session</button>
       <input class="cwd-input" id="cwdInput" placeholder="workspace directory (server cwd)" title="Workspace for new sessions">
+      <input class="cwd-input" id="sessionSearch" placeholder="Search sessions…" title="Search saved sessions by title, cwd, or message text">
     </div>
     <div class="sessions" id="sessions"><h4>Sessions</h4></div>
     <div class="side-foot">
       <label>Model <select id="modelSel"></select></label>
       <label>Mode <select id="modeSel">
-        <option value="auto">auto — workspace writes, safe shell</option>
-        <option value="ask">ask — approve actions</option>
-        <option value="plan">plan — read-only</option>
-        <option value="yolo">yolo — skip approvals</option>
+        <option value="auto" selected title="Safe autonomous, no prompts: blocks outside-workspace writes, privileged commands, protected paths, dangerous commands">auto — safe autonomous (no prompts)</option>
+        <option value="yolo" title="Full access with hard safety blocks">yolo — full access (hard safety blocks)</option>
       </select></label>
     </div>
   </aside>
@@ -147,6 +145,9 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
       <button class="icon-btn" id="menuBtn" title="Menu">☰</button>
       <div class="title" id="hTitle">jig</div>
       <div class="where" id="hWhere"></div>
+      <button class="icon-btn" id="renameBtn" title="Rename session">✎</button>
+      <button class="icon-btn" id="forkBtn" title="Fork session">⑂</button>
+      <a class="icon-btn" id="exportBtn" title="Export Markdown" download>⇩</a>
       <div class="pill" id="hUsage">0 turns</div>
       <div class="pill" id="hConn">connecting</div>
     </header>
@@ -162,17 +163,6 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
       </div>
     </div>
   </main>
-</div>
-<div class="modal-bg" id="permModal">
-  <div class="modal">
-    <h3>Approval required</h3>
-    <div style="color:var(--muted);font-size:12px;margin-bottom:8px" id="permTool"></div>
-    <pre id="permInput"></pre>
-    <div class="row">
-      <button class="btn" id="permDeny">Deny</button>
-      <button class="btn primary" id="permAllow">Allow once</button>
-    </div>
-  </div>
 </div>
 <div class="modal-bg" id="rewindModal">
   <div class="modal">
@@ -245,9 +235,9 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
   let streamThink = null;  // {inner, raw}
   let lastAssistantWrap = null;
   let toolCards = new Map();
-  let pendingPerm = null;
   let pendingRewindTarget = null;
   let toastTimer = null;
+  let sessionSearchTimer = null;
 
   function toast(msg) {
     const el = $('toast'); el.textContent = msg; el.classList.add('show');
@@ -269,9 +259,14 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     $('sendBtn').disabled = state.running;
     for (const b of document.querySelectorAll('.rewind-btn')) b.disabled = state.running;
     $('prompt').placeholder = state.running ? 'Agent is working… (Stop to cancel)' : 'Describe a task…  (Enter to send, Shift+Enter for a new line)';
+    const exp = $('exportBtn');
+    if (exp) {
+      exp.hidden = !s;
+      if (s) exp.href = `/api/sessions/${encodeURIComponent(s.id)}/export${TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''}`;
+    }
     if (s) {
       $('modelSel').value = s.model || '';
-      $('modeSel').value = s.mode || 'auto';
+      $('modeSel').value = s.mode === 'yolo' ? 'yolo' : 'auto';
     }
   }
   function fmtTok(n) { n = n || 0; return n >= 1000000 ? (n/1e6).toFixed(1)+'M' : n >= 1000 ? (n/1000).toFixed(1)+'k' : String(n); }
@@ -288,9 +283,32 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     }
   }
   async function loadSessions() {
-    const data = await api('/api/sessions');
+    const qEl = $('sessionSearch');
+    const q = qEl ? qEl.value.trim() : '';
+    const data = await api('/api/sessions' + (q ? '?q=' + encodeURIComponent(q) : ''));
     state.sessions = (data.sessions || []).sort((a,b) => (b.running ? 1 : 0) - (a.running ? 1 : 0) || (b.updated_ns || 0) - (a.updated_ns || 0));
     renderSessions();
+  }
+  async function renameSession() {
+    if (!state.current) return;
+    const title = window.prompt('Session title', state.current.title || '');
+    if (title === null) return;
+    try {
+      const r = await api(`/api/sessions/${encodeURIComponent(state.current.id)}/title`, { method: 'POST', body: JSON.stringify({ title }) });
+      state.current.title = r.title;
+      updateHeader();
+      await loadSessions();
+      toast('Renamed session');
+    } catch (err) { toast('Rename failed: ' + err.message); }
+  }
+  async function forkSession() {
+    if (!state.current) return;
+    try {
+      const d = await api(`/api/sessions/${encodeURIComponent(state.current.id)}/fork`, { method: 'POST', body: '{}' });
+      await loadSessions();
+      await selectSession(d.id);
+      toast('Forked session');
+    } catch (err) { toast('Fork failed: ' + err.message); }
   }
   async function loadModels() {
     const data = await api('/api/models');
@@ -434,7 +452,7 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
     scrollBottom(true);
   }
   function renderEmpty() {
-    $('messages').innerHTML = `<div class="empty"><h1>What should jig build?</h1><div>Ask for a bug fix, a feature, a refactor, or an investigation. Tool calls and diffs stream live here.</div>
+    $('messages').innerHTML = `<div class="empty"><h1>What should jig build?</h1><div>Request a bug fix, a feature, a refactor, or an investigation. Tool calls and diffs stream live here.</div>
       <div class="cards">
         <div class="card" data-p="Explore this repository and summarize its architecture."><b>Explore a repo</b><span>Summarize structure, entry points and tests</span></div>
         <div class="card" data-p="Run the test suite, find the first failure, and fix it without modifying tests."><b>Fix failing tests</b><span>Run tests, diagnose, patch, verify</span></div>
@@ -535,23 +553,8 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
         n.textContent = e.message; scrollBottom();
         break;
       }
-      case 'permission': {
-        pendingPerm = e;
-        $('permTool').textContent = `Tool: ${e.tool}`;
-        $('permInput').textContent = JSON.stringify(e.input, null, 2);
-        $('permModal').classList.add('show');
-        break;
-      }
     }
   }
-  async function answerPermission(allow) {
-    if (!pendingPerm || !state.current) return;
-    const id = pendingPerm.id; pendingPerm = null; $('permModal').classList.remove('show');
-    try { await api(`/api/sessions/${encodeURIComponent(state.current.id)}/permission`, { method: 'POST', body: JSON.stringify({ id, allow }) }); }
-    catch (err) { toast('Permission answer failed: ' + err.message); }
-  }
-  $('permAllow').onclick = () => answerPermission(true);
-  $('permDeny').onclick = () => answerPermission(false);
   $('rewindClose').onclick = () => { $('rewindModal').classList.remove('show'); };
   $('rewindRetry').onclick = () => {
     const target = pendingRewindTarget;
@@ -607,6 +610,9 @@ header .where { font-family: var(--mono); font-size: 11px; color: var(--muted); 
   bind('sendBtn', 'click', sendPrompt);
   bind('stopBtn', 'click', stopTurn);
   bind('menuBtn', 'click', () => $('sidebar').classList.toggle('open'));
+  bind('renameBtn', 'click', renameSession);
+  bind('forkBtn', 'click', forkSession);
+  bind('sessionSearch', 'input', () => { clearTimeout(sessionSearchTimer); sessionSearchTimer = setTimeout(() => { loadSessions().catch((err) => toast('Search failed: ' + err.message)); }, 150); });
   bind('prompt', 'keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendPrompt(); } });
   bind('prompt', 'input', () => { const t = $('prompt'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 180) + 'px'; });
   bind('modelSel', 'change', async (e) => {

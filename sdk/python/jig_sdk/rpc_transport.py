@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import os
 import queue
@@ -16,11 +15,8 @@ from .errors import JigProcessError
 from .types import (
     AgentEnd,
     AgentEvent,
-    AsyncPermissionCallback,
     ImageAttachment,
-    PermissionCallback,
     PermissionMode,
-    PermissionRequest,
     RunResult,
     SpawnOptions,
     TextDelta,
@@ -146,7 +142,6 @@ class RpcSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: PermissionCallback | None = None,
     ) -> Iterator[AgentEvent]:
         if self._proc is None:
             self.start()
@@ -170,9 +165,6 @@ class RpcSession:
                     break
                 if isinstance(item, BaseException):
                     raise item
-                if isinstance(item, PermissionRequest) and on_permission is not None:
-                    allow = bool(on_permission(item))
-                    self.answer_permission(item.id, allow)
                 yield item
                 if isinstance(item, AgentEnd):
                     break
@@ -190,12 +182,11 @@ class RpcSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: PermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        for ev in self.stream(prompt, images=images, on_permission=on_permission):
+        for ev in self.stream(prompt, images=images):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -215,10 +206,6 @@ class RpcSession:
         if not res.thinking and think_parts:
             res.thinking = "".join(think_parts)
         return res
-
-    def answer_permission(self, perm_id: int, allow: bool) -> bool:
-        res = self.call("permission", {"id": perm_id, "allow": bool(allow)})
-        return bool(res.get("ok", False))
 
     def cancel(self) -> None:
         self.call("cancel", {})
@@ -393,7 +380,6 @@ class AsyncRpcSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: AsyncPermissionCallback | None = None,
     ) -> AsyncIterator[AgentEvent]:
         if self._proc is None:
             await self.start()
@@ -416,10 +402,6 @@ class AsyncRpcSession:
                     break
                 if isinstance(item, BaseException):
                     raise item
-                if isinstance(item, PermissionRequest) and on_permission is not None:
-                    decision = on_permission(item)
-                    allow = bool(await decision) if inspect.isawaitable(decision) else bool(decision)
-                    await self.answer_permission(item.id, allow)
                 yield item
                 if isinstance(item, AgentEnd):
                     break
@@ -437,12 +419,11 @@ class AsyncRpcSession:
         prompt: str,
         *,
         images: Sequence[ImageAttachment] = (),
-        on_permission: AsyncPermissionCallback | None = None,
     ) -> RunResult:
         res = RunResult()
         text_parts: list[str] = []
         think_parts: list[str] = []
-        async for ev in self.stream(prompt, images=images, on_permission=on_permission):
+        async for ev in self.stream(prompt, images=images):
             res.events.append(ev)
             if isinstance(ev, TextDelta):
                 text_parts.append(ev.text)
@@ -462,10 +443,6 @@ class AsyncRpcSession:
         if not res.thinking and think_parts:
             res.thinking = "".join(think_parts)
         return res
-
-    async def answer_permission(self, perm_id: int, allow: bool) -> bool:
-        res = await self.call("permission", {"id": perm_id, "allow": bool(allow)})
-        return bool(res.get("ok", False))
 
     async def cancel(self) -> None:
         await self.call("cancel", {})

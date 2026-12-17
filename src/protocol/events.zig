@@ -84,10 +84,6 @@ pub fn agentEnd(
     });
 }
 
-pub fn permission(a: Allocator, id: u64, tool: []const u8, input: json.Value) Allocator.Error!json.Value {
-    return json.object(a, .{ .type = "permission", .id = id, .tool = tool, .input = input });
-}
-
 pub fn resync(a: Allocator, last_seq: u64) Allocator.Error!json.Value {
     return json.object(a, .{ .type = "resync", .lastSeq = last_seq });
 }
@@ -124,10 +120,6 @@ test "shared event schema keeps transport field names stable" {
 
     const ae_err = try agentEnd(a, "error", "boom", "", 1, 0, 0, 0);
     try std.testing.expectEqualStrings("boom", json.str(ae_err, "error"));
-
-    const p = try permission(a, 7, "bash", try json.object(a, .{ .command = "ls" }));
-    try std.testing.expectEqual(@as(i64, 7), p.object.get("id").?.integer);
-    try std.testing.expectEqualStrings("bash", json.str(p, "tool"));
 
     const r = try resync(a, 42);
     try std.testing.expectEqual(@as(i64, 42), r.object.get("lastSeq").?.integer);

@@ -3,7 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const version = b.option([]const u8, "version", "Version stamped into the binary (default: 0.2.0)") orelse "0.2.0";
+    const version = b.option([]const u8, "version", "Version stamped into the binary (default: 0.3.0)") orelse "0.3.0";
     const sanitize_thread = b.option(bool, "sanitize-thread", "Build the binary and tests with ThreadSanitizer") orelse false;
     const fuzz_target = b.option([]const u8, "fuzz-target", "Run only the fuzz test whose name contains this string");
     const test_filter = b.option([]const u8, "test-filter", "Run only unit tests whose name contains this string");

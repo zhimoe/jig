@@ -34,6 +34,7 @@ pub const providers = struct {
     pub const provider = @import("provider/provider.zig");
     pub const completions = @import("provider/completions.zig");
     pub const anthropic = @import("provider/anthropic.zig");
+    pub const responses = @import("provider/responses.zig");
 };
 
 pub const coding = struct {
@@ -47,13 +48,16 @@ pub const coding = struct {
     pub const hooks = @import("coding/hooks.zig");
     pub const audit = @import("coding/audit.zig");
     pub const prompt = @import("coding/prompt.zig");
+    pub const lsp = @import("coding/lsp.zig");
+    pub const plugins = @import("coding/plugins.zig");
+    pub const browser = @import("coding/browser.zig");
+    pub const codemode = @import("coding/codemode.zig");
 };
 
 pub const runtime = struct {
     pub const agent = @import("agent/agent.zig");
     pub const session = @import("agent/session.zig");
     pub const observer = @import("agent/observer.zig");
-    pub const approval = @import("agent/approval.zig");
     pub const host = @import("agent/host.zig");
 };
 
@@ -73,6 +77,7 @@ test {
     _ = providers.provider;
     _ = providers.completions;
     _ = providers.anthropic;
+    _ = providers.responses;
     _ = coding.regex;
     _ = coding.search;
     _ = coding.sandbox;
@@ -83,10 +88,13 @@ test {
     _ = coding.hooks;
     _ = coding.audit;
     _ = coding.prompt;
+    _ = coding.lsp;
+    _ = coding.plugins;
+    _ = coding.browser;
+    _ = coding.codemode;
     _ = runtime.agent;
     _ = runtime.session;
     _ = runtime.observer;
-    _ = runtime.approval;
     _ = runtime.host;
     _ = sdk;
 }

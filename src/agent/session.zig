@@ -1469,6 +1469,73 @@ pub fn rewindResultJson(a: Allocator, res: RewindResult, message_count: usize) A
 }
 
 /// Lists sessions under `<agent_dir>/sessions`, newest first.
+/// Renders canonical conversation messages as a portable Markdown transcript.
+pub fn exportMarkdown(a: Allocator, messages: []const json.Value) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "# jig session\n\n");
+    for (messages) |m| {
+        const role = json.str(m, "role");
+        if (std.mem.eql(u8, role, "user")) {
+            var has_text = false;
+            var body: std.ArrayList(u8) = .empty;
+            for (json.arr(m, "content")) |b| {
+                const bt = json.str(b, "type");
+                if (std.mem.eql(u8, bt, "text")) {
+                    const txt = std.mem.trim(u8, json.str(b, "text"), " \t\r\n");
+                    if (txt.len == 0) continue;
+                    if (has_text) try body.appendSlice(a, "\n\n");
+                    try body.appendSlice(a, txt);
+                    has_text = true;
+                } else if (std.mem.eql(u8, bt, "image")) {
+                    const mt = if (json.str(b, "media_type").len > 0) json.str(b, "media_type") else "image";
+                    if (has_text) try body.appendSlice(a, "\n\n");
+                    try body.print(a, "_[image attachment: {s}]_", .{mt});
+                    has_text = true;
+                }
+            }
+            if (has_text) {
+                try out.appendSlice(a, "## User\n\n");
+                try out.appendSlice(a, body.items);
+                try out.appendSlice(a, "\n\n");
+            }
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            var body: std.ArrayList(u8) = .empty;
+            for (json.arr(m, "content")) |b| {
+                const bt = json.str(b, "type");
+                if (std.mem.eql(u8, bt, "text")) {
+                    const txt = std.mem.trim(u8, json.str(b, "text"), " \t\r\n");
+                    if (txt.len == 0) continue;
+                    if (body.items.len > 0) try body.appendSlice(a, "\n\n");
+                    try body.appendSlice(a, txt);
+                } else if (std.mem.eql(u8, bt, "tool_use")) {
+                    const name = json.str(b, "name");
+                    const input = json.get(b, "input") orelse json.emptyObject();
+                    const summary = if (json.str(input, "path").len > 0)
+                        json.str(input, "path")
+                    else if (json.str(input, "command").len > 0)
+                        util.firstLine(json.str(input, "command"), 120)
+                    else if (json.str(input, "focus").len > 0)
+                        json.str(input, "focus")
+                    else
+                        "";
+                    if (body.items.len > 0) try body.appendSlice(a, "\n\n");
+                    if (summary.len > 0) {
+                        try body.print(a, "- tool `{s}`: `{s}`", .{ name, summary });
+                    } else {
+                        try body.print(a, "- tool `{s}`", .{name});
+                    }
+                }
+            }
+            if (body.items.len > 0) {
+                try out.appendSlice(a, "## Assistant\n\n");
+                try out.appendSlice(a, body.items);
+                try out.appendSlice(a, "\n\n");
+            }
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
 pub fn list(a: Allocator, io: Io, agent_dir: []const u8) []Info {
     var out: std.ArrayList(Info) = .empty;
     const dir_path = util.join(a, &.{ agent_dir, "sessions" }) catch return out.items;
@@ -1496,6 +1563,126 @@ pub fn list(a: Allocator, io: Io, agent_dir: []const u8) []Info {
         }
     }.gt);
     return out.items;
+}
+
+pub const SearchHit = struct {
+    info: Info,
+    snippet: []const u8 = "",
+};
+
+fn indexOfIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.toLower(haystack[i]) == std.ascii.toLower(needle[0])) {
+            var j: usize = 1;
+            while (j < needle.len and std.ascii.toLower(haystack[i + j]) == std.ascii.toLower(needle[j])) : (j += 1) {}
+            if (j == needle.len) return i;
+        }
+    }
+    return null;
+}
+
+fn messageSnippet(a: Allocator, msgs: []const json.Value, needle: []const u8) ?[]const u8 {
+    for (msgs) |m| {
+        for (json.arr(m, "content")) |b| {
+            for ([_][]const u8{ "text", "thinking", "content" }) |field| {
+                const t = json.str(b, field);
+                if (t.len == 0) continue;
+                const idx = indexOfIgnoreCase(t, needle) orelse continue;
+                var start = if (idx > 48) idx - 48 else 0;
+                while (start < idx and util.isContinuation(t[start])) start += 1;
+                var end = @min(t.len, idx + needle.len + 80);
+                while (end < t.len and util.isContinuation(t[end])) end += 1;
+                var out: std.ArrayList(u8) = .empty;
+                if (start > 0) out.appendSlice(a, "…") catch return null;
+                out.appendSlice(a, t[start..end]) catch return null;
+                if (end < t.len) out.appendSlice(a, "…") catch return null;
+                const s = out.toOwnedSlice(a) catch return null;
+                for (s) |*ch| {
+                    if (ch.* == '\n' or ch.* == '\r' or ch.* == '\t') ch.* = ' ';
+                }
+                return s;
+            }
+        }
+    }
+    return null;
+}
+
+/// Searches saved sessions by title, cwd, model, and message text (ASCII
+/// case-insensitive). Returns newest matches first (up to 100).
+pub fn search(a: Allocator, io: Io, agent_dir: []const u8, query: []const u8) []SearchHit {
+    var out: std.ArrayList(SearchHit) = .empty;
+    const dir_path = util.join(a, &.{ agent_dir, "sessions" }) catch return out.items;
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return out.items;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (out.items.len >= 100) break;
+        if (e.kind != .file) continue;
+        if (!std.mem.endsWith(u8, e.name, ".json")) continue;
+        const full = util.join(a, &.{ dir_path, e.name }) catch continue;
+        const raw = util.readFile(a, io, full, max_snapshot_read) orelse continue;
+        const v = json.parse(a, raw) catch continue;
+        if (!json.isObject(v)) continue;
+        const id = json.str(v, "id");
+        const title = json.strOr(v, "title", "untitled");
+        const cwd = json.str(v, "cwd");
+        const model = json.str(v, "model");
+        var match = query.len == 0 or indexOfIgnoreCase(title, query) != null or indexOfIgnoreCase(id, query) != null or indexOfIgnoreCase(cwd, query) != null or indexOfIgnoreCase(model, query) != null;
+        var snippet: []const u8 = "";
+        if (!match) {
+            if (messageSnippet(a, json.arr(v, "messages"), query)) |sn| {
+                match = true;
+                snippet = sn;
+            }
+        } else if (query.len > 0) {
+            snippet = util.firstLine(title, 160);
+        }
+        if (!match) continue;
+        out.append(a, .{
+            .info = .{
+                .id = id,
+                .title = title,
+                .cwd = cwd,
+                .model = model,
+                .updated_ns = json.int(v, "updated_ns"),
+                .message_count = json.arr(v, "messages").len,
+            },
+            .snippet = snippet,
+        }) catch {};
+    }
+    std.mem.sort(SearchHit, out.items, {}, struct {
+        fn gt(_: void, x: SearchHit, y: SearchHit) bool {
+            return x.info.updated_ns > y.info.updated_ns;
+        }
+    }.gt);
+    return out.items;
+}
+
+/// Updates the title of a saved session file atomically.
+pub fn rename(a: Allocator, io: Io, agent_dir: []const u8, id: []const u8, title: []const u8) !void {
+    if (id.len == 0 or std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return error.InvalidSession;
+    for (id) |c| if (c == '/' or c == '\\' or c == 0) return error.InvalidSession;
+    const file = try util.join(a, &.{ agent_dir, "sessions", try a.print("{s}.json", .{id}) });
+    const raw = util.readFile(a, io, file, max_snapshot_read) orelse return error.SessionNotFound;
+    var root = json.parse(a, raw) catch return error.InvalidSession;
+    if (!json.isObject(root)) return error.InvalidSession;
+    try json.put(a, &root, "title", .{ .string = title });
+    const text = try json.stringify(a, root);
+    const tmp = try a.print("{s}.tmp", .{file});
+    const dir = util.dirname(file);
+    Io.Dir.cwd().createDirPath(io, dir) catch {};
+    const f = try Io.Dir.cwd().createFile(io, tmp, .{ .truncate = true });
+    defer f.close(io);
+    try f.writeStreamingAll(io, text);
+    Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), file, io) catch |e| {
+        if (builtin.target.os.tag == .windows) {
+            Io.Dir.cwd().deleteFile(io, file) catch {};
+            Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), file, io) catch return e;
+        } else return e;
+    };
 }
 
 pub fn latestForCwd(a: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8) ?[]const u8 {

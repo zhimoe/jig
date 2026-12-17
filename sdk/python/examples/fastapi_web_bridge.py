@@ -3,7 +3,7 @@
 Start the remote jig agent daemon (e.g. on a worker host or inside a sandbox container):
 
     JIG_SERVE_TOKEN=dev-secret jig serve --host 0.0.0.0 --port 4096 \
-        --workspace-root /srv/workspaces --permission ask
+        --workspace-root /srv/workspaces --permission auto
 
 Then start this Python Web backend:
 
@@ -33,18 +33,13 @@ client = AsyncJigClient.connect(JIG_URL, token=JIG_TOKEN)
 
 class CreateSessionBody(BaseModel):
     cwd: str | None = None
-    mode: str | None = "ask"
+    mode: str | None = "auto"
     effort: str | None = "high"
     system_prompt: str | None = None
 
 
 class PromptBody(BaseModel):
     text: str
-
-
-class ApprovalBody(BaseModel):
-    id: int
-    allow: bool
 
 
 @app.post("/sessions")
@@ -65,7 +60,7 @@ async def create_session(body: CreateSessionBody) -> dict:
 
 @app.post("/sessions/{session_id}/stream")
 async def stream_turn(session_id: str, body: PromptBody) -> StreamingResponse:
-    """Streams jig agent events to the browser as SSE while keeping approvals interactive."""
+    """Streams jig agent events to the browser as SSE."""
     try:
         session = await client.get_session(session_id)
     except JigHttpError as exc:
@@ -76,14 +71,6 @@ async def stream_turn(session_id: str, body: PromptBody) -> StreamingResponse:
             yield f"data: {json.dumps(asdict(ev), ensure_ascii=False)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-
-@app.post("/sessions/{session_id}/approve")
-async def approve_tool(session_id: str, body: ApprovalBody) -> dict:
-    """Forwards a browser user's Approve/Deny click to the waiting tool execution."""
-    session = await client.get_session(session_id)
-    ok = await session.answer_permission(body.id, body.allow)
-    return {"ok": ok}
 
 
 @app.post("/sessions/{session_id}/cancel")

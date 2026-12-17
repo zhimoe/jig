@@ -10,8 +10,9 @@
  * another thread to stop an active turn.
  *
  * Event strings are valid only for the duration of the callback and are
- * never NULL (unused fields are ""). Approval callbacks run on the prompt
- * thread; without one, `ask`-mode tool calls are denied.
+ * never NULL (unused fields are ""). Permission modes are `auto` (safe
+ * autonomous, no prompts) and `yolo` (full access with hard safety denials);
+ * interactive approvals do not exist.
  */
 #ifndef JIG_H
 #define JIG_H
@@ -51,23 +52,20 @@ struct jig_event {
 };
 
 typedef void (*jig_event_cb)(void *user, const struct jig_event *event);
-/* Synchronous permission decision for ask-mode tools. Return non-zero to allow. */
-typedef int (*jig_permission_cb)(void *user, const char *tool, const char *input_json);
 
 const char *jig_version(void);
 
 /* options_json keys (all optional):
  *   cwd, agent_dir, provider, model, base_url, api_key,
- *   mode (ask|auto|plan|yolo, default auto), effort, sandbox, goal,
- *   max_turns (default 80), system_prompt,
+ *   mode (auto|yolo, default auto), effort, sandbox, sandbox_net (on|off|auto), goal,
+ *   max_turns (default 80), max_cost (USD budget, 0 = off), system_prompt,
  *   persist_session (bool), resume_session_id,
- *   mcp, skills, context_files, project_hooks, subagents, web_tools (bool).
+ *   mcp, skills, context_files, project_hooks, subagents, web_tools,
+ *   browser_tools, codemode (bool).
  * On failure returns NULL and, when err_out != NULL, stores a malloc'd message. */
 jig_client *jig_open(const char *options_json, char **err_out);
 void jig_close(jig_client *client);
 void jig_free(void *ptr);
-
-void jig_set_approval(jig_client *client, jig_permission_cb cb, void *user);
 
 /* Runs one turn and returns a malloc'd JSON result:
  *   {"stop_reason","error","final_text","steps","tokens_in","tokens_out",
@@ -82,7 +80,7 @@ void jig_cancel(jig_client *client);
 /* -> {"model":{"provider","id","ref"},"mode","messages","session_id",
  *      "vision","usage":{...},"skills","mcp_servers"} or NULL */
 char *jig_status(jig_client *client);
-/* Returns 0 on success, -1 for an invalid mode. */
+/* Returns 0 on success, -1 for an invalid mode (only auto and yolo exist). */
 int jig_set_mode(jig_client *client, const char *mode);
 /* -> {"compacted":bool,"messages":N} or NULL */
 char *jig_compact(jig_client *client);

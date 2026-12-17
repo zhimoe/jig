@@ -1,4 +1,4 @@
-.PHONY: build release test test-core lib e2e e2e-sdk c-abi-smoke fmt check arch arch-ratchet mutation cross fuzz tsan bench clean
+.PHONY: build release test test-core lib e2e e2e-sdk ts-sdk c-abi-smoke fmt check arch arch-ratchet mutation cross fuzz tsan bench compare clean
 
 E2E_BIN ?= zig-out-safe/bin/jig
 FUZZ_ITERS ?= 10000
@@ -29,6 +29,10 @@ e2e:
 
 e2e-sdk: e2e
 	JIG_BIN=$(CURDIR)/$(E2E_BIN) python3 -m unittest discover -s sdk/python/tests -v
+
+ts-sdk:
+	zig build -Doptimize=ReleaseFast
+	cd sdk/typescript && JIG_BIN=$(CURDIR)/zig-out/bin/jig node --test test/*.test.ts
 
 c-abi-smoke:
 	$(CC) -std=c11 -I zig-out-safe/include tests/c_abi_smoke.c -L zig-out-safe/lib -ljig -Wl,-rpath,$(CURDIR)/zig-out-safe/lib -o /tmp/jig-c-abi-smoke
@@ -63,6 +67,10 @@ tsan:
 
 bench:
 	./scripts/bench.sh
+
+compare:
+	python3 scripts/compare.py zig-out/bin/jig --runs 20
+	python3 scripts/compare_tasks.py zig-out/bin/jig --runs 5
 
 clean:
 	rm -rf zig-out zig-out-safe .zig-cache

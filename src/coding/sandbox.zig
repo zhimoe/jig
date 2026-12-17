@@ -13,10 +13,38 @@ const os_tag = builtin.target.os.tag;
 
 pub const Mode = enum { off, read_only, workspace_write };
 
+/// Network policy for sandboxed shell commands. `auto` keeps the historical
+/// default: `read-only` denies outbound network, `workspace-write` allows it.
+pub const Net = enum { auto, on, off };
+
 pub fn parseMode(s: []const u8) Mode {
     if (std.mem.eql(u8, s, "read-only") or std.mem.eql(u8, s, "read_only")) return .read_only;
     if (std.mem.eql(u8, s, "workspace-write") or std.mem.eql(u8, s, "workspace_write")) return .workspace_write;
     return .off;
+}
+
+pub fn parseNet(s: []const u8) Net {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (std.mem.eql(u8, t, "on") or std.mem.eql(u8, t, "true") or std.mem.eql(u8, t, "1")) return .on;
+    if (std.mem.eql(u8, t, "off") or std.mem.eql(u8, t, "false") or std.mem.eql(u8, t, "0")) return .off;
+    return .auto;
+}
+
+pub fn networkEnabled(mode: Mode, policy: Net) bool {
+    return switch (policy) {
+        .on => true,
+        .off => false,
+        .auto => mode != .read_only,
+    };
+}
+
+/// Effective sandbox mode for a permission mode when the user did not pass
+/// `--sandbox`. `auto` defaults to OS-enforced `workspace-write` wherever a
+/// backend exists; `yolo` defaults to off; an explicit flag always wins.
+pub fn defaultForMode(mode: []const u8, explicit: []const u8) []const u8 {
+    if (explicit.len > 0) return explicit;
+    if (std.mem.eql(u8, mode, "auto") and available()) return "workspace-write";
+    return "off";
 }
 
 pub const Policy = struct {
@@ -47,17 +75,17 @@ pub fn describe(buf: []u8) []const u8 {
 
 /// Wraps `argv` in the sandbox helper for `mode`. On platforms without a
 /// backend the command runs unchanged (use --sandbox require? not offered).
-pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe: []const u8, cwd: []const u8, mode: Mode, argv: []const []const u8) Allocator.Error![]const []const u8 {
+pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe: []const u8, cwd: []const u8, mode: Mode, net_policy: Net, argv: []const []const u8) Allocator.Error![]const []const u8 {
     if (mode == .off or self_exe.len == 0) return argv;
     var roots: std.ArrayList([]const u8) = .empty;
     // Canonicalize roots: Seatbelt matches resolved paths (/private/var vs /var),
     // and trailing slashes in $TMPDIR break `(subpath ...)`.
     const tmp = util.canonicalPath(a, io, env, cwd, util.tempDir(env)) catch util.tempDir(env);
     try roots.append(a, tmp);
-    var net = true;
+    const net = networkEnabled(mode, net_policy);
     switch (mode) {
         .off => return argv,
-        .read_only => net = false,
+        .read_only => {},
         .workspace_write => {
             const real_cwd = util.canonicalPath(a, io, env, cwd, cwd) catch cwd;
             try roots.append(a, real_cwd);
@@ -245,3 +273,18 @@ const seatbelt = struct {
         return execArgv(a, io, argv.items);
     }
 };
+
+test "sandbox network policy defaults and overrides" {
+    try std.testing.expectEqual(Net.auto, parseNet(""));
+    try std.testing.expectEqual(Net.on, parseNet("on"));
+    try std.testing.expectEqual(Net.on, parseNet("true"));
+    try std.testing.expectEqual(Net.off, parseNet("off"));
+    try std.testing.expectEqual(Net.off, parseNet("0"));
+    try std.testing.expect(!networkEnabled(.read_only, .auto));
+    try std.testing.expect(networkEnabled(.workspace_write, .auto));
+    try std.testing.expect(!networkEnabled(.workspace_write, .off));
+    try std.testing.expect(networkEnabled(.read_only, .on));
+    try std.testing.expectEqual(Mode.read_only, parseMode("read-only"));
+    try std.testing.expectEqual(Mode.workspace_write, parseMode("workspace-write"));
+    try std.testing.expectEqual(Mode.off, parseMode("bogus"));
+}

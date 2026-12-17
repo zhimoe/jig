@@ -22,7 +22,6 @@ const version = @import("build_options").version;
 const gpa = std.heap.c_allocator;
 
 const EventCb = *const fn (user: ?*anyopaque, event: *const CEvent) callconv(.c) void;
-const PermissionCb = *const fn (user: ?*anyopaque, tool: [*:0]const u8, input_json: [*:0]const u8) callconv(.c) c_int;
 
 /// struct jig_event (include/jig.h)
 const CEvent = extern struct {
@@ -50,8 +49,6 @@ const Handle = struct {
     /// because Agent.settings keeps borrowed slices (e.g. effort).
     arena: std.heap.ArenaAllocator,
     client: ?*sdk.Client = null,
-    approval_cb: ?PermissionCb = null,
-    approval_user: ?*anyopaque = null,
     event_cb: ?EventCb = null,
     event_user: ?*anyopaque = null,
 };
@@ -145,8 +142,10 @@ fn open(h: *Handle, options_json: ?[*:0]const u8, err_out: ?*?[*:0]u8) !void {
         .mode = if (json.str(v, "mode").len > 0) json.str(v, "mode") else "auto",
         .effort = if (effort.len > 0) effort else "high",
         .sandbox = json.str(v, "sandbox"),
+        .sandbox_net = json.str(v, "sandbox_net"),
         .goal = json.str(v, "goal"),
         .max_turns = if (max_turns_raw > 0) @intCast(@min(max_turns_raw, 500)) else 80,
+        .max_cost = @max(json.float(v, "max_cost"), 0),
         .persist_session = json.boolOr(v, "persist_session", false),
         .resume_session_id = json.str(v, "resume_session_id"),
         .no_mcp = !json.boolOr(v, "mcp", false),
@@ -155,9 +154,15 @@ fn open(h: *Handle, options_json: ?[*:0]const u8, err_out: ?*?[*:0]u8) !void {
         .allow_project_hooks = json.boolOr(v, "project_hooks", false),
         .subagents = json.boolOr(v, "subagents", false),
         .web_tools = json.boolOr(v, "web_tools", false),
+        .browser_tools = json.boolOr(v, "browser_tools", false),
+        .codemode = json.boolOr(v, "codemode", false),
     };
     const client = sdk.Client.init(gpa, io, &h.env, opts) catch |e| {
-        _ = fail(err_out, if (e == error.OutOfMemory) "out of memory" else @errorName(e));
+        const msg: []const u8 = switch (e) {
+            error.OutOfMemory => "out of memory",
+            error.InvalidPermissionMode => "invalid permission mode: use auto or yolo",
+        };
+        _ = fail(err_out, msg);
         return e;
     };
     errdefer client.deinit();
@@ -181,12 +186,6 @@ export fn jig_close(p: ?*anyopaque) void {
 
 export fn jig_free(p: ?*anyopaque) void {
     std.c.free(p);
-}
-
-export fn jig_set_approval(p: ?*anyopaque, cb: ?PermissionCb, user: ?*anyopaque) void {
-    const h = handle(p) orelse return;
-    h.approval_cb = cb;
-    h.approval_user = user;
 }
 
 fn z(a: Allocator, s: []const u8) [*:0]const u8 {
@@ -227,7 +226,6 @@ fn observerFor(h: *Handle) agent_mod.Observer {
         .on_turn_end = onTurnEnd,
         .on_agent_end = onAgentEnd,
         .on_status = onStatus,
-        .on_permission = onPermission,
     };
 }
 
@@ -323,16 +321,6 @@ fn onStatus(ctx: ?*anyopaque, s: []const u8) void {
     var ev = baseEvent(a, h, 6);
     ev.text = z(a, s);
     emit(h, &ev);
-}
-
-fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
-    const h: *Handle = @ptrCast(@alignCast(ctx.?));
-    const cb = h.approval_cb orelse return false;
-    var tmp: std.heap.ArenaAllocator = .init(gpa);
-    defer tmp.deinit();
-    const a = tmp.allocator();
-    const args = json.stringify(a, input) catch "{}";
-    return cb(h.approval_user, z(a, tool), z(a, args)) != 0;
 }
 
 export fn jig_prompt(p: ?*anyopaque, text: ?[*:0]const u8, cb: ?EventCb, user: ?*anyopaque) ?[*:0]u8 {

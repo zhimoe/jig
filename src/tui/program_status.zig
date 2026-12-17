@@ -11,7 +11,6 @@ pub const Status = enum {
     unreported,
     idle,
     working,
-    wait_permission,
     wait_question,
     wait_auth,
     done,
@@ -33,7 +32,6 @@ pub fn fields(status: Status) Fields {
         .unreported => .{},
         .idle => .{ .state = "idle" },
         .working => .{ .state = "working" },
-        .wait_permission => .{ .state = "blocked", .kind = "permission", .msg = "Waiting for tool approval" },
         .wait_question => .{ .state = "blocked", .kind = "question", .msg = "Waiting for an answer" },
         .wait_auth => .{ .state = "blocked", .kind = "auth", .msg = "Waiting for a credential" },
         .done => .{ .state = "done" },
@@ -90,10 +88,6 @@ test "OSC 7501 sequence encodes state, app, kind, and base64 msg" {
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=jig\x1b\\", (try buildSequence(a, .idle)).?);
-    try std.testing.expectEqualStrings(
-        "\x1b]7501;state=blocked:app=jig:kind=permission:msg=V2FpdGluZyBmb3IgdG9vbCBhcHByb3ZhbA==\x1b\\",
-        (try buildSequence(a, .wait_permission)).?,
-    );
     try std.testing.expectEqualStrings(
         "\x1b]7501;state=error:app=jig:msg=V29yayBmYWlsZWQ=\x1b\\",
         (try buildSequence(a, .failed)).?,

@@ -31,8 +31,10 @@ pub const ClientOptions = struct {
     mode: []const u8 = "auto",
     effort: []const u8 = "high",
     sandbox: []const u8 = "off",
+    sandbox_net: []const u8 = "",
     goal: []const u8 = "",
     max_turns: u32 = 80,
+    max_cost: f64 = 0,
     timeout_ms: u32 = 0,
     connect_timeout_ms: u32 = 30_000,
     idle_timeout_ms: u32 = 90_000,
@@ -45,6 +47,8 @@ pub const ClientOptions = struct {
     allow_project_hooks: bool = false,
     subagents: bool = false,
     web_tools: bool = false,
+    browser_tools: bool = false,
+    codemode: bool = false,
     observer: Observer = .{},
 };
 
@@ -81,11 +85,13 @@ pub const Client = struct {
             .base_url = opts.base_url,
             .mode = opts.mode,
             .sandbox = opts.sandbox,
+            .sandbox_net = opts.sandbox_net,
             .no_mcp = opts.no_mcp,
             .no_skills = opts.no_skills,
             .no_session = !opts.persist_session,
             .no_context_files = opts.no_context_files,
             .max_turns = opts.max_turns,
+            .max_cost = opts.max_cost,
             .timeout_ms = opts.timeout_ms,
             .connect_timeout_ms = opts.connect_timeout_ms,
             .idle_timeout_ms = opts.idle_timeout_ms,
@@ -93,6 +99,8 @@ pub const Client = struct {
             .hook_allow_project = opts.allow_project_hooks,
             .subagents = opts.subagents,
             .web_tools = opts.web_tools,
+            .browser_tools = opts.browser_tools,
+            .codemode = opts.codemode,
         };
         const resolved = try config.resolveModel(a, env, &auth, cfg_file, settings);
 
@@ -100,9 +108,7 @@ pub const Client = struct {
         try child_env.put("AI_AGENT", "jig");
         try child_env.put("JIG_WORKSPACE", cwd);
         try child_env.put("JIG_AGENT_DIR", agent_dir);
-        for ([_][]const u8{ "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROQ_API_KEY", "JIG_API_KEY" }) |k| {
-            _ = child_env.swapRemove(k);
-        }
+        config.stripProviderEnv(&child_env, cfg_file);
 
         self.* = .{
             .gpa = gpa,
@@ -257,8 +263,8 @@ test "sdk client lifecycle, mode, capabilities, and rewind" {
 
     try std.testing.expect(client.supportsVision());
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-5-5", try client.modelRef(a));
-    client.setMode(.plan);
-    try std.testing.expectEqual(Mode.plan, client.agent.mode);
+    client.setMode(.yolo);
+    try std.testing.expectEqual(Mode.yolo, client.agent.mode);
     try std.testing.expect(client.sessionId().len > 0);
 
     // Rewind empty session cleanly.

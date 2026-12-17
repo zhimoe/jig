@@ -10,8 +10,6 @@ from .http_transport import AsyncHttpSession, HttpSession, HttpTransport
 from .rpc_transport import AsyncRpcSession, RpcSession
 from .types import (
     AgentEvent,
-    AsyncPermissionCallback,
-    PermissionCallback,
     RunResult,
     SessionInfo,
     SessionOptions,
@@ -73,8 +71,8 @@ class JigClient:
     def models(self) -> dict[str, Any]:
         return self._transport.models()
 
-    def list_sessions(self) -> list[SessionInfo]:
-        return self._transport.list_sessions()
+    def list_sessions(self, query: str | None = None) -> list[SessionInfo]:
+        return self._transport.list_sessions(query)
 
     def create_session(self, options: SessionOptions | None = None) -> HttpSession:
         info = self._transport.create_session(options)
@@ -147,8 +145,8 @@ class AsyncJigClient:
     async def models(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._transport.models)
 
-    async def list_sessions(self) -> list[SessionInfo]:
-        return await asyncio.to_thread(self._transport.list_sessions)
+    async def list_sessions(self, query: str | None = None) -> list[SessionInfo]:
+        return await asyncio.to_thread(self._transport.list_sessions, query)
 
     async def create_session(self, options: SessionOptions | None = None) -> AsyncHttpSession:
         info = await asyncio.to_thread(self._transport.create_session, options)
@@ -175,19 +173,18 @@ def query(
     token: str | None = None,
     session_options: SessionOptions | None = None,
     spawn_options: SpawnOptions | None = None,
-    on_permission: PermissionCallback | None = None,
 ) -> Iterator[AgentEvent]:
     """One-shot streaming helper supporting either remote `base_url` or local RPC spawn."""
     if base_url is not None:
         client = JigClient.connect(base_url, token=token)
         session = client.create_session(session_options)
         try:
-            yield from session.stream(prompt, on_permission=on_permission)
+            yield from session.stream(prompt)
         finally:
             session.delete()
         return
     with JigClient.spawn(spawn_options) as rpc:
-        yield from rpc.stream(prompt, on_permission=on_permission)
+        yield from rpc.stream(prompt)
 
 
 async def async_query(
@@ -197,20 +194,19 @@ async def async_query(
     token: str | None = None,
     session_options: SessionOptions | None = None,
     spawn_options: SpawnOptions | None = None,
-    on_permission: AsyncPermissionCallback | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Async one-shot streaming helper (remote `jig serve` or local `jig --mode rpc`)."""
     if base_url is not None:
         async with AsyncJigClient.connect(base_url, token=token) as client:
             session = await client.create_session(session_options)
             try:
-                async for ev in session.stream(prompt, on_permission=on_permission):
+                async for ev in session.stream(prompt):
                     yield ev
             finally:
                 await session.delete()
         return
     async with AsyncJigClient.spawn(spawn_options) as rpc:
-        async for ev in rpc.stream(prompt, on_permission=on_permission):
+        async for ev in rpc.stream(prompt):
             yield ev
 
 
@@ -221,15 +217,14 @@ def run_once(
     token: str | None = None,
     session_options: SessionOptions | None = None,
     spawn_options: SpawnOptions | None = None,
-    on_permission: PermissionCallback | None = None,
 ) -> RunResult:
     """Runs a single prompt to completion and returns the aggregated `RunResult`."""
     if base_url is not None:
         client = JigClient.connect(base_url, token=token)
         session = client.create_session(session_options)
         try:
-            return session.run(prompt, on_permission=on_permission)
+            return session.run(prompt)
         finally:
             session.delete()
     with JigClient.spawn(spawn_options) as rpc:
-        return rpc.run(prompt, on_permission=on_permission)
+        return rpc.run(prompt)

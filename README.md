@@ -8,13 +8,14 @@
 interfaces   TUI · Web UI + HTTP/SSE · headless CLI (text/JSON/JSONL) · RPC · ACP
                    │  all drive the same Agent runtime
 runtime      agent loop · canonical JSON messages · compaction · goal verifier
-             sessions + file rewind · sub-agents · background shells · hooks · audit
+             sessions + file rewind · sub-agents (nested/background) · background shells · hooks · audit
                    │
 tools/policy core tools · skills · MCP (direct + deferred) · web_fetch
              permissions · protected paths · OS sandbox · secret redaction · untrusted frames
                    │
-provider     OpenAI Chat Completions (DeepSeek/OpenAI/OpenRouter/Gemini/xAI/Groq)
-             Anthropic Messages · SSE streaming · reasoning · retries · cancellation
+provider     OpenAI Chat Completions (DeepSeek/OpenAI) · Anthropic Messages
+             OpenAI Responses API (custom provider / --wire responses)
+             custom providers · SSE streaming · reasoning · retries · cancellation
 ```
 
 ## Quick start
@@ -30,6 +31,11 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/jig auth check deepseek --json
 ./zig-out/bin/jig auth list
 # When finished, remove the saved credential with jig auth logout deepseek
+
+# custom provider (any OpenAI-compatible, Anthropic Messages, or Responses endpoint)
+./zig-out/bin/jig auth login moonshot --base-url https://api.moonshot.cn/v1 \
+  --model kimi-k2 --api-key "$MOONSHOT_API_KEY" --wire completions
+./zig-out/bin/jig auth login other   # interactive: provider id, base URL, model, format, key
 
 # interactive TUI
 ./zig-out/bin/jig
@@ -47,16 +53,36 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/jig --mode acp          # Agent Client Protocol v1
 ```
 
-Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `credentials.json` (mote-compatible), or provider environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, …). `--agent-dir` (or `JIG_AGENT_DIR`) isolates config, sessions, skills, MCP servers, hooks, and audit logs.
+Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `credentials.json` (mote-compatible), or provider environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, plus configured custom-provider variables). Preset providers are `deepseek`, `openai`, and `anthropic`; custom providers support any base URL, API key, model ID, wire adapter (`completions`, `anthropic`, `responses`), and optional metadata (`context_window`, `max_output`, `reasoning`, `vision`, `env`) under `providers.<name>` in `<agent-dir>/config.json`:
+
+```json
+{
+  "provider": "moonshot",
+  "model": "moonshot/kimi-k2",
+  "providers": {
+    "moonshot": {
+      "base_url": "https://api.moonshot.cn/v1",
+      "model": "kimi-k2",
+      "wire": "completions",
+      "context_window": 128000,
+      "max_output": 16384,
+      "env": "MOONSHOT_API_KEY"
+    }
+  }
+}
+```
+
+`--agent-dir` (or `JIG_AGENT_DIR`) isolates config, sessions, skills, MCP servers, hooks, and audit logs.
 
 ## Highlights
 
-- **Terminal and Web UI** share the Agent runtime. The TUI supports streaming Markdown, collapsible blocks, approvals and session commands. The embedded Web UI provides a session sidebar, live SSE updates, tool cards and approval dialogs.
-- **Credential management**: `jig auth login` (numbered provider picker, hidden API-key input, blank uses the provider env var), `logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL defaults to `config.json`.
-- **Built for accuracy**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, `glob` file search, cancellable `bash`, skills routing, deferred MCP tool discovery, empty-reply nudges, and a goal verifier that checks completion against evidence.
-- **Security in the runtime, not just prompts**: permission modes (`ask`/`auto`/`plan`/`yolo`), protected-path denial, catastrophic-command blocking, untrusted-data framing, secret redaction, hash-chained audit log, API keys stripped from child environments, and an OS sandbox helper (Seatbelt on macOS, Landlock on Linux) that self-confines and re-execs.
-- **Fast and portable**: one native binary (~1.8 MB ReleaseFast, no runtime dependencies), ~3 ms median startup and ~2 MB RSS for `--version`, five cross-compiled targets (macOS/Linux/Windows, arm64/x86_64), and no external Zig packages (`scripts/bench.sh`, `scripts/cross.sh`).
-- **Extensible**: Agent Skills (`SKILL.md`), stdio MCP servers (direct or deferred via `tool_search`), lifecycle hooks (`user_prompt`, `before_tool`, `after_tool`, `stop`), sub-agents (`--subagents`, including git worktree isolation), background shell jobs, and Markdown session export.
+- **Terminal and Web UI** share the Agent runtime. The TUI supports streaming Markdown, collapsible blocks, live step checklist and session commands. The embedded Web UI provides a searchable session sidebar, live SSE updates, tool cards, rename, fork, Markdown export download, and rewind; `jig serve` also exposes `/api/health` and Prometheus `/api/metrics` for cloud monitoring.
+- **Credential management**: `jig auth login` (numbered picker for deepseek/openai/anthropic plus `other` for a custom provider with base URL, model, wire format, and hidden key input; blank uses the provider env var; `--oauth` runs an OAuth 2.0 device-authorization flow or, with `--authorize-url` + `--redirect-uri`, an authorization-code + PKCE (S256) flow; it stores access+refresh tokens and renews expired access tokens automatically on credential load), `logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL plus custom `providers.<name>` settings to `config.json`.
+- **Built for accuracy and speed**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, `glob` file search, bounded ordered parallel execution for multi-file read-only steps and `explore` sub-agents, cancellable `bash`, skills routing, deferred MCP tool discovery, opt-in SSRF-safe `web_fetch`/`web_search`, empty-reply nudges, and a goal verifier that checks completion against evidence.
+- **Safe by default, no ask mode**: exactly two permission modes — `auto` (safe autonomous; denies outside-workspace file writes, privileged commands, protected credential paths, and dangerous shell patterns, and runs shell tools inside the OS `workspace-write` sandbox on macOS/Linux when available) and `yolo` (explicit full access with hard safety denials still enforced). Plus deny-first user/project policy rules, untrusted-data framing, secret redaction, hash-chained audit log, API keys stripped from child environments, and a self-confining Seatbelt/Landlock sandbox helper with `--sandbox-net on|off|auto` network policy.
+- **Fast and portable**: one native binary (~2.4 MB ReleaseFast, no runtime dependencies), ~3 ms median startup and ~2 MB RSS for `--version`, five cross-compiled targets (macOS/Linux/Windows, arm64/x86_64), and no external Zig packages (`scripts/bench.sh`, `scripts/compare.py`, `scripts/compare_tasks.py`; see [performance snapshot](docs/PERFORMANCE.md)).
+- **Python and TypeScript SDKs**: zero-dependency [`jig_sdk`](sdk/python/README.md) (HTTP/SSE, stdio RPC, in-process `libjig` FFI) and zero-dependency [`jig-sdk`](sdk/typescript/README.md) (HTTP/SSE and stdio RPC for Node 22.18+), built on one versioned event contract.
+- **Extensible**: Agent Skills (`SKILL.md`), sandboxed JavaScript orchestration (`--codemode`: `await tool(name, args)` under Node's permission model), JS/TS plugins (`<agent-dir>/plugins` exporting tool handlers), stdio/HTTP MCP servers (direct or deferred via `tool_search`, resources, prompt templates, sampling callbacks, OAuth token grants), config-driven LSP diagnostics after edits, opt-in headless browser automation (`--browser-tools`), lifecycle hooks (`user_prompt`, `before_tool`, `after_tool`, `stop`), sub-agents (`--subagents`, nested up to depth 2, background `task_output`/`task_kill`, git worktree isolation), background shell jobs, and Markdown session export.
 
 ## Commands
 
@@ -65,10 +91,10 @@ jig [options] [prompt...]          TUI on a terminal, or read stdin headlessly
 jig -p "..."                       headless run
 jig serve [--port 4096] [--web]    HTTP API + SSE + Web UI
 jig --mode rpc | --acp             stdio protocols
-jig auth login <provider>          save an API key
+jig auth login <provider>          save an API key or configure a custom provider
 jig doctor                         diagnose config, auth, model, skills, MCP
 jig mcp list | jig skills list     inspect extensions
-jig sessions                       list saved sessions
+jig sessions list|search|rename|export   inspect and manage saved sessions
 jig audit verify [path]            verify the SHA-256 audit hash chain
 jig help <command>                 per-command help (serve, auth, audit, rpc, acp, …)
 jig __sandbox ...                  internal OS sandbox helper
@@ -78,8 +104,9 @@ The interactive TUI opens with a styled startup banner (version, model, mode, sa
 
 ## Development and documentation
 
-Build with Zig 0.17.1. Run `zig build test` for unit tests and `make e2e` for a fresh ReleaseFast build and the offline suite. See the [test matrix](tests/README.md) for prerequisites, selective runs, formatting, API scanning and cross-target checks.
+Build with Zig 0.17.1. Run `zig build test` for unit tests and `make e2e` for a fresh ReleaseSafe build and the offline suite. See the [test matrix](tests/README.md) for prerequisites, selective runs, formatting, API scanning and cross-target checks.
 
 - [Documentation index](docs/README.md) · [演进计划](docs/PLAN.md) · [Feature comparison](docs/FEATURES.md)
 - [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Zig notes](docs/ZIG-0.17.md)
 - [HTTP and SSE](docs/HTTP-API.md) · [RPC and ACP](docs/STDIO.md)
+- [Python SDK](sdk/python/README.md) · [TypeScript SDK](sdk/typescript/README.md)

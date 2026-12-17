@@ -1,6 +1,8 @@
 //! Agent Client Protocol (ACP v1) server over stdio JSON-RPC 2.0.
 //! Runs each session turn on a worker thread so the stdio reader loop stays
-//! responsive to `session/cancel`, permission replies, and busy checks.
+//! responsive to `session/cancel` and busy checks. Permission modes are
+//! `auto` (safe autonomous) and `yolo` (full access with hard denials); there
+//! are no `session/request_permission` round-trips.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -13,25 +15,6 @@ const policy_mod = @import("../coding/policy.zig");
 const session_mod = @import("../agent/session.zig");
 const host_mod = @import("../agent/host.zig");
 const version = @import("build_options").version;
-
-const perm_id_prefix = "jig-perm-";
-
-fn parsePermId(id: json.Value) ?u64 {
-    const s = json.asStr(id) orelse return null;
-    if (!std.mem.startsWith(u8, s, perm_id_prefix)) return null;
-    const pid = std.fmt.parseInt(u64, s[perm_id_prefix.len..], 10) catch return null;
-    if (pid == 0) return null;
-    return pid;
-}
-
-fn parsePermDecision(v: json.Value) bool {
-    const res = json.get(v, "result") orelse return false;
-    const outcome = json.get(res, "outcome") orelse return false;
-    const option = json.str(outcome, "optionId");
-    return std.mem.eql(u8, option, "allow") or
-        std.mem.eql(u8, option, "allow_once") or
-        std.mem.eql(u8, option, "allow_always");
-}
 
 const AcpSession = struct {
     gpa: Allocator,
@@ -53,7 +36,6 @@ const AcpSession = struct {
 
     fn stopTurn(self: *AcpSession) void {
         self.host.stopTurn();
-        self.acp.clearPendingPermsFor(self);
     }
 
     fn deinit(self: *AcpSession) void {
@@ -72,7 +54,6 @@ const AcpSession = struct {
             .on_tool_start = onToolStart,
             .on_tool_end = onToolEnd,
             .on_status = onStatus,
-            .on_permission = onPermission,
         };
     }
 
@@ -138,40 +119,6 @@ const AcpSession = struct {
         }) catch return);
     }
 
-    fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
-        const self: *AcpSession = @ptrCast(@alignCast(ctx.?));
-        if (self.host.cancelRequested()) return false;
-        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const args = json.stringify(a, input) catch "";
-
-        const pid = self.acp.registerPendingPerm(self, tool, args) orelse return false;
-        defer self.acp.unregisterPendingPerm(pid);
-
-        const req_id = a.print("{s}{d}", .{ perm_id_prefix, pid }) catch return false;
-        const payload = json.object(a, .{
-            .jsonrpc = "2.0",
-            .id = req_id,
-            .method = "session/request_permission",
-            .params = .{
-                .sessionId = self.id,
-                .toolCall = .{ .toolCallId = "pending", .title = tool, .rawInput = input },
-                .options = .{
-                    .{ .optionId = "allow", .name = "Allow once", .kind = "allow_once" },
-                    .{ .optionId = "reject", .name = "Reject", .kind = "reject_once" },
-                },
-            },
-        }) catch {
-            self.host.denyPendingPermission();
-            return false;
-        };
-        self.acp.writeLine(a, payload);
-        const allow = self.host.waitPermission();
-        if (self.host.cancelRequested()) return false;
-        return allow;
-    }
-
     fn startPrompt(self: *AcpSession, id: json.Value, text: []const u8, images_in: []const provider.ImageAttachment) enum { started, busy, failed } {
         const id_json = json.stringify(self.gpa, id) catch return .failed;
         defer self.gpa.free(id_json);
@@ -204,58 +151,7 @@ const AcpSession = struct {
 const Acp = struct {
     gpa: Allocator,
     io: Io,
-    mutex: Io.Mutex = .init,
     out_mutex: Io.Mutex = .init,
-    perm_seq: u64 = 1,
-    pending_perms: std.AutoHashMapUnmanaged(u64, *AcpSession) = .empty,
-
-    fn deinit(self: *Acp) void {
-        self.pending_perms.deinit(self.gpa);
-    }
-
-    fn registerPendingPerm(self: *Acp, cs: *AcpSession, tool: []const u8, args: []const u8) ?u64 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (cs.host.cancelRequested()) return null;
-        const pid = self.perm_seq;
-        self.perm_seq += 1;
-        cs.host.armPermission(pid, tool, "", args);
-        self.pending_perms.put(self.gpa, pid, cs) catch {
-            cs.host.denyPendingPermission();
-            return null;
-        };
-        return pid;
-    }
-
-    fn unregisterPendingPerm(self: *Acp, pid: u64) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        _ = self.pending_perms.remove(pid);
-    }
-
-    fn clearPendingPermsFor(self: *Acp, cs: *AcpSession) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var to_remove: std.ArrayList(u64) = .empty;
-        defer to_remove.deinit(self.gpa);
-        var it = self.pending_perms.iterator();
-        while (it.next()) |e| {
-            if (e.value_ptr.* == cs) {
-                to_remove.append(self.gpa, e.key_ptr.*) catch {};
-            }
-        }
-        for (to_remove.items) |pid| _ = self.pending_perms.remove(pid);
-    }
-
-    fn resolvePendingPerm(self: *Acp, pid: u64, allow: bool) bool {
-        self.mutex.lockUncancelable(self.io);
-        const removed = self.pending_perms.fetchRemove(pid);
-        self.mutex.unlock(self.io);
-        if (removed) |kv| {
-            return kv.value.host.resolvePermission(pid, allow);
-        }
-        return false;
-    }
 
     fn writeLine(self: *Acp, a: Allocator, v: json.Value) void {
         const line = json.stringify(a, v) catch return;
@@ -299,7 +195,7 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
 
     var settings = ctx.settings;
     settings.cwd = cwd_copy;
-    settings.mode = "ask";
+    if (policy_mod.parseMode(settings.mode) == null) settings.mode = "auto";
     settings.no_session = false;
     const initial_session = session_mod.Session.init(gpa, ctx.io, ctx.agent_dir, cwd_copy, ctx.model.id, "acp session") catch null;
     const host = host_mod.SessionHost.init(.{
@@ -332,7 +228,6 @@ pub fn run(ctx: anytype) u8 {
     const gpa: Allocator = std.heap.c_allocator;
     const io = ctx.io;
     var acp: Acp = .{ .gpa = gpa, .io = io };
-    defer acp.deinit();
     var sessions: std.StringHashMapUnmanaged(*AcpSession) = .empty;
     defer {
         var it = sessions.iterator();
@@ -359,15 +254,8 @@ pub fn run(ctx: anytype) u8 {
         const id_opt = json.get(v, "id");
         const params = json.get(v, "params") orelse json.emptyObject();
 
-        // Client reply to a server-initiated request (such as session/request_permission).
-        if (method.len == 0) {
-            if (id_opt) |id| {
-                if (parsePermId(id)) |pid| {
-                    _ = acp.resolvePendingPerm(pid, parsePermDecision(v));
-                }
-            }
-            continue;
-        }
+        // JSON-RPC responses from the client (no method) are ignored.
+        if (method.len == 0) continue;
 
         if (std.mem.eql(u8, method, "initialize")) {
             const proto = json.intOr(params, "protocolVersion", 1);
@@ -400,11 +288,9 @@ pub fn run(ctx: anytype) u8 {
             };
             acp.sendResult(ta, id_opt orelse .null, json.object(ta, .{
                 .sessionId = cs.id,
-                .modes = .{ .currentModeId = "ask", .availableModes = .{
-                    .{ .id = "ask", .name = "Ask" },
-                    .{ .id = "auto", .name = "Auto" },
-                    .{ .id = "plan", .name = "Plan" },
-                    .{ .id = "yolo", .name = "YOLO" },
+                .modes = .{ .currentModeId = @tagName(cs.agent.mode), .availableModes = .{
+                    .{ .id = "auto", .name = "Auto (safe autonomous)" },
+                    .{ .id = "yolo", .name = "YOLO (full access)" },
                 } },
             }) catch json.emptyObject());
             continue;
@@ -526,26 +412,4 @@ pub fn run(ctx: anytype) u8 {
         }
     }
     return 0;
-}
-
-test "acp permission id and decision parsers" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    try std.testing.expectEqual(@as(?u64, 1), parsePermId(.{ .string = "jig-perm-1" }));
-    try std.testing.expectEqual(@as(?u64, 42), parsePermId(.{ .string = "jig-perm-42" }));
-    try std.testing.expectEqual(@as(?u64, null), parsePermId(.{ .string = "jig-perm-0" }));
-    try std.testing.expectEqual(@as(?u64, null), parsePermId(.{ .string = "other-1" }));
-    try std.testing.expectEqual(@as(?u64, null), parsePermId(.{ .integer = 1 }));
-
-    const allow_v = try json.parse(a, "{\"jsonrpc\":\"2.0\",\"id\":\"jig-perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow\"}}}");
-    const allow_once_v = try json.parse(a, "{\"jsonrpc\":\"2.0\",\"id\":\"jig-perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}");
-    const reject_v = try json.parse(a, "{\"jsonrpc\":\"2.0\",\"id\":\"jig-perm-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject\"}}}");
-    const err_v = try json.parse(a, "{\"jsonrpc\":\"2.0\",\"id\":\"jig-perm-1\",\"error\":{\"code\":-32000,\"message\":\"cancelled\"}}");
-
-    try std.testing.expect(parsePermDecision(allow_v));
-    try std.testing.expect(parsePermDecision(allow_once_v));
-    try std.testing.expect(!parsePermDecision(reject_v));
-    try std.testing.expect(!parsePermDecision(err_v));
 }

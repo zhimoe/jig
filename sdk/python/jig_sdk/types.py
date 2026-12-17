@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Sequence, Union
+from typing import Any, Literal, Sequence, Union
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGES_PER_PROMPT = 4
@@ -45,11 +45,8 @@ class ImageAttachment:
     def to_dict(self) -> dict[str, str]:
         return {"media_type": self.media_type, "data": self.data}
 
-PermissionMode = Literal["ask", "auto", "plan", "yolo"]
+PermissionMode = Literal["auto", "yolo"]
 ThinkingEffort = Literal["off", "low", "medium", "high"]
-
-PermissionCallback = Callable[["PermissionRequest"], bool]
-AsyncPermissionCallback = Callable[["PermissionRequest"], Union[bool, Awaitable[bool]]]
 
 
 @dataclass(slots=True)
@@ -64,6 +61,7 @@ class SessionOptions:
     system_prompt: str | None = None
     goal: str | None = None
     max_turns: int | None = None
+    max_cost: float | None = None
 
     def to_payload(self) -> dict[str, Any]:
         body: dict[str, Any] = {}
@@ -83,6 +81,8 @@ class SessionOptions:
             body["goal"] = self.goal
         if self.max_turns is not None:
             body["max_turns"] = self.max_turns
+        if self.max_cost is not None:
+            body["max_cost"] = self.max_cost
         return body
 
 
@@ -101,13 +101,17 @@ class SpawnOptions:
     permission: PermissionMode | None = None
     yolo: bool = False
     sandbox: str | None = None
+    sandbox_net: str | None = None
     no_session: bool = False
     no_mcp: bool = False
     no_skills: bool = False
     no_context_files: bool = False
     subagents: bool = False
     web_tools: bool = False
+    browser_tools: bool = False
+    codemode: bool = False
     max_turns: int | None = None
+    max_cost: float | None = None
     goal: str | None = None
     extra_args: list[str] = field(default_factory=list)
     env: dict[str, str] | None = None
@@ -129,9 +133,13 @@ class SpawnOptions:
         if self.yolo:
             argv.append("--yolo")
         elif self.permission:
+            if self.permission not in ("auto", "yolo"):
+                raise ValueError(f"invalid permission mode: {self.permission!r} (use 'auto' or 'yolo')")
             argv += ["--permission", self.permission]
         if self.sandbox:
             argv += ["--sandbox", self.sandbox]
+        if self.sandbox_net:
+            argv += ["--sandbox-net", self.sandbox_net]
         if self.no_session:
             argv.append("--no-session")
         if self.no_mcp:
@@ -144,8 +152,14 @@ class SpawnOptions:
             argv.append("--subagents")
         if self.web_tools:
             argv.append("--web-tools")
+        if self.browser_tools:
+            argv.append("--browser-tools")
+        if self.codemode:
+            argv.append("--codemode")
         if self.max_turns is not None:
             argv += ["--max-turns", str(self.max_turns)]
+        if self.max_cost is not None:
+            argv += ["--max-cost", str(self.max_cost)]
         if self.goal:
             argv += ["--goal", self.goal]
         argv.extend(self.extra_args)
@@ -163,12 +177,14 @@ class SessionInfo:
     mode: str = "auto"
     effort: str = "high"
     running: bool = False
+    queued: bool = False
     messages: int = 0
     updated_ns: int = 0
     last_seq: int = 0
     read_only: bool = False
     pending_rewind_index: int | None = None
     vision: bool = False
+    snippet: str = ""
     raw_messages: list[dict[str, Any]] | None = None
 
     @classmethod
@@ -189,12 +205,14 @@ class SessionInfo:
             mode=str(d.get("mode", "auto")),
             effort=str(d.get("effort", "high")),
             running=bool(d.get("running", False)),
+            queued=bool(d.get("queued", False)),
             messages=msg_count,
             updated_ns=int(d.get("updated_ns", 0)),
             last_seq=int(d.get("last_seq", 0)),
             read_only=bool(d.get("read_only", False)),
             pending_rewind_index=int(pri) if isinstance(pri, int) else None,
             vision=bool(d.get("vision", False)),
+            snippet=str(d.get("snippet", "")),
             raw_messages=raw_msgs,
         )
 
@@ -230,15 +248,6 @@ class ToolEnd:
     is_error: bool = False
     seq: int | None = None
     type: Literal["tool_end"] = "tool_end"
-
-
-@dataclass(slots=True)
-class PermissionRequest:
-    id: int
-    tool: str
-    input: dict[str, Any]
-    seq: int | None = None
-    type: Literal["permission"] = "permission"
 
 
 @dataclass(slots=True)
@@ -291,7 +300,6 @@ AgentEvent = Union[
     ThinkingDelta,
     ToolStart,
     ToolEnd,
-    PermissionRequest,
     TurnEnd,
     AgentEnd,
     StatusEvent,
@@ -336,14 +344,6 @@ def parse_event(data: dict[str, Any], seq: int | None = None) -> AgentEvent:
             tool_name=str(data.get("toolName", "")),
             content=str(data.get("content", "")),
             is_error=bool(data.get("isError", False)),
-            seq=seq,
-        )
-    if t == "permission":
-        inp = data.get("input")
-        return PermissionRequest(
-            id=int(data.get("id", 0)),
-            tool=str(data.get("tool", "")),
-            input=inp if isinstance(inp, dict) else {},
             seq=seq,
         )
     if t == "turn_end":

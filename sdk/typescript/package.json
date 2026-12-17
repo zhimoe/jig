@@ -1,0 +1,15 @@
+{
+  "name": "jig-sdk",
+  "version": "0.3.0",
+  "description": "Zero-dependency TypeScript SDK for jig (remote HTTP/SSE server and stdio JSONL RPC)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  }
+}

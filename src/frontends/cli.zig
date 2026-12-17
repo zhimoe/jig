@@ -4,13 +4,14 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const builtin = @import("builtin");
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const config = @import("../provider/config.zig");
 const provider_mod = @import("../provider/provider.zig");
+const http_mod = @import("../provider/http.zig");
 const agent_mod = @import("../agent/agent.zig");
 const observer_mod = @import("../agent/observer.zig");
+const policy_mod = @import("../coding/policy.zig");
 const skills_mod = @import("../coding/skills.zig");
 const mcp_mod = @import("../coding/mcp.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
@@ -37,8 +38,8 @@ pub const help_text =
     \\  -p, --print <text>        Prompt (also accepted as positional arguments)
     \\      --image <path>        Attach an image file (PNG/JPEG/GIF/WebP, max 5 MiB, repeatable up to 4)
     \\  -m, --model <ref>         Model as provider/model or a known model name
-    \\      --provider <name>     deepseek, openai, anthropic, openrouter, gemini,
-    \\                            xai, groq
+    \\      --provider <name>     deepseek, openai, anthropic, or a custom provider
+    \\      --wire <wire>         completions | anthropic | responses (wire adapter override)
     \\      --thinking <level>    off, minimal, low, medium, high, xhigh, max (default high)
     \\                            alias: --effort
     \\      --agent-dir <dir>     Config, auth, skills, MCP, sessions and audit directory
@@ -48,25 +49,31 @@ pub const help_text =
     \\      --output-schema <f>   Validate final JSON output against a JSON Schema subset
     \\      --output-file <f>     Write final text (or JSON) to a file
     \\      --max-turns <n>       Maximum model steps per turn (default 100)
-    \\      --max-cost <usd>      Exit non-zero if the run's cost exceeds this budget
+    \\      --max-cost <usd>      Stop the run before further tool calls when cost exceeds this budget; exit non-zero
     \\      --timeout <sec>       Overall run timeout in seconds
     \\      --goal <condition>    Verify the final answer against a condition before finishing
     \\      --api-key <key>       Override provider API key
     \\      --base-url <url>      Override provider base URL
-    \\      --list-models         List built-in models and exit
+    \\      --list-models         List built-in and custom provider models and exit
     \\
     \\Safety and tools:
-    \\      --permission <mode>   ask | auto | plan | yolo (default auto)
-    \\                            alias: --approval
-    \\      --yolo                Skip approval prompts (still blocks catastrophic commands)
-    \\                            alias: --full-access
-    \\      --sandbox <mode>      off | read-only | workspace-write (default off)
+    \\      --permission <mode>   auto | yolo (default auto)
+    \\                            auto: safe autonomous (denies outside-workspace writes,
+    \\                            privileged commands, protected paths, dangerous commands)
+    \\                            yolo: full access, hard safety denials still apply
+    \\      --yolo                Full-access yolo mode (alias: --full-access)
+    \\      --sandbox <mode>      off | read-only | workspace-write
+    \\      --sandbox-net <mode>  on | off | auto (default: read-only blocks network, workspace-write allows it)
+    \\                            default: workspace-write in auto when an OS backend exists, off in yolo
     \\      --no-mcp              Do not load MCP servers from mcp.json (alias: --no-extensions)
     \\      --no-skills           Do not load skills
+    \\      --no-plugins          Do not load JS/TS plugins from <agent-dir>/plugins
     \\      --no-context-files    Do not load AGENTS.md / .jig/AGENTS.md into the prompt
     \\      --no-prompt-templates Accepted for Pi CLI compatibility (no prompt templates)
     \\      --subagents           Enable the `task` sub-agent tool (explore/worker, worktree isolation)
-    \\      --web-tools           Enable web_fetch (SSRF-safe HTTP fetch)
+    \\      --web-tools           Enable web_fetch + web_search (SSRF-safe; JIG_SEARCH_URL overrides search endpoint)
+    \\      --browser-tools       Enable the browser tool (headless Chrome CDP; JIG_CHROME / JIG_CDP_WS)
+    \\      --codemode            Enable the sandboxed JavaScript `codemode` orchestration tool (Node 22.18+)
     \\      --allow-project-hooks Allow .jig/hooks.json in the workspace
     \\
     \\Sessions:
@@ -88,8 +95,7 @@ pub const help_text =
     \\  JIG_WORKSPACE_ROOT        Default workspace confinement root for `jig serve`
     \\  JIG_SHELL                 Shell used by the bash tool
     \\  JIG_API_KEY               Fallback API key for custom providers
-    \\  DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY,
-    \\  GEMINI_API_KEY, XAI_API_KEY, GROQ_API_KEY
+    \\  DEEPSEEK_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY
     \\
     \\Run `jig help <command>` for per-command help: serve, auth, doctor, mcp,
     \\skills, sessions, audit, rpc, acp.
@@ -109,9 +115,10 @@ pub const serve_help =
     \\                        (uses JIG_SERVE_TOKEN if set, otherwise generates one and prints it)
     \\  --workspace-root <d>  Confine session cwd values inside directory (or JIG_WORKSPACE_ROOT)
     \\  --agent-dir <dir>     Agent dir for sessions, auth, skills, MCP, audit
-    \\  --provider <name>, -m/--model <ref>, --thinking <level>, --base-url <url>, --api-key <key>
-    \\  --permission <mode>, --yolo, --sandbox <mode>, --no-mcp, --no-skills, --no-context-files
-    \\  --subagents, --web-tools, --allow-project-hooks, --max-turns <n>, --goal <condition>
+    \\  --provider <name>, -m/--model <ref>, --thinking <level>, --base-url <url>, --api-key <key>, --wire <wire>
+    \\  --permission <mode>, --yolo, --sandbox <mode>, --sandbox-net <on|off|auto>, --no-mcp, --no-skills, --no-plugins,
+    \\  --web-tools, --browser-tools, --no-context-files
+    \\  --subagents, --web-tools, --browser-tools, --codemode, --allow-project-hooks, --max-turns <n>, --goal <condition>
     \\
     \\Routes:
     \\  GET    /                              Web UI (when --web)
@@ -124,7 +131,7 @@ pub const serve_help =
     \\  POST   /api/sessions/:id/prompt       submit a prompt
     \\  POST   /api/sessions/:id/cancel       cancel the active turn
     \\  GET    /api/sessions/:id/events       SSE event stream (?after=N replay)
-    \\  POST   /api/sessions/:id/{mode,model,thinking,permission,compact,rewind,fork}
+    \\  POST   /api/sessions/:id/{mode,model,thinking,compact,rewind,fork}
     \\
     \\Non-loopback binds require a bearer token. See docs/HTTP-API.md.
     \\
@@ -134,20 +141,48 @@ pub const auth_help =
     \\jig auth — manage provider API credentials (<agent-dir>/auth.json)
     \\
     \\Usage:
-    \\  jig auth login [provider] [--api-key KEY] [--model REF] [--base-url URL]
-    \\                            [--thinking LEVEL] [--agent-dir DIR]
+    \\  jig auth login [provider] [--api-key KEY] [--oauth --device-url URL --token-url URL
+    \\                            --client-id ID [--client-secret SECRET] [--scope SCOPE]]
+    \\  jig auth login [provider] --oauth --authorize-url URL --redirect-uri URL
+    \\                            --token-url URL --client-id ID [--client-secret SECRET]
+    \\                            [--scope SCOPE]
+    \\                            [--model REF] [--base-url URL] [--thinking LEVEL] [--agent-dir DIR]
     \\  jig auth logout <provider> [--agent-dir DIR]
     \\  jig auth check [provider] [--json] [--agent-dir DIR]
     \\  jig auth status [--json] [--agent-dir DIR]
     \\  jig auth list [--agent-dir DIR]
     \\  jig login ...                     Alias for `jig auth login`
     \\
-    \\Providers: deepseek, openai, anthropic, openrouter, gemini, xai, groq
+    \\Preset providers: deepseek, openai, anthropic
+    \\
+    \\Custom providers (any OpenAI-compatible, Anthropic Messages, or OpenAI
+    \\Responses endpoint):
+    \\  jig auth login <name> --base-url URL --model MODEL --api-key KEY [--wire WIRE]
+    \\  jig auth login other   # interactive: provider id, base URL, model, format, key
+    \\`--wire` is completions (default), anthropic, or responses. Login stores
+    \\the key and base URL in auth.json (0600) and the provider definition
+    \\(base_url, model, wire) under `providers.<name>` in config.json. You can
+    \\also edit config.json directly:
+    \\  {"provider":"myp","model":"myp/my-model","providers":{"myp":{
+    \\    "base_url":"https://api.example.com/v1","model":"my-model",
+    \\    "wire":"completions","context_window":128000,"max_output":16384,
+    \\    "reasoning":true,"vision":false,"env":"MYP_API_KEY"}}}
     \\
     \\Interactive login (no provider or --api-key): choose from a numbered
     \\provider list (default: deepseek), then enter the API key without echo.
     \\Pressing Enter on the key prompt uses the provider's environment variable.
     \\`--api-key '$ENV_VAR'` expands an environment variable.
+    \\
+    \\`--oauth` runs the OAuth 2.0 device authorization grant (endpoints may also
+    \\come from JIG_OAUTH_DEVICE_URL, JIG_OAUTH_TOKEN_URL, JIG_OAUTH_CLIENT_ID,
+    \\JIG_OAUTH_CLIENT_SECRET, and JIG_OAUTH_SCOPE). When `--authorize-url` (or
+    \\JIG_OAUTH_AUTHORIZE_URL) is provided, jig uses the authorization-code flow
+    \\with PKCE (S256): it prints the authorization URL, reads the pasted redirect
+    \\URL or code from stdin, verifies `state`, and exchanges the code at
+    \\`--token-url` with `--redirect-uri` (or JIG_OAUTH_REDIRECT_URI). Access and
+    \\refresh tokens are stored in auth.json (0600), and expired access tokens are
+    \\refreshed automatically with the refresh_token grant when credentials load; it
+    \\works with Bearer-token (OpenAI-compatible) providers.
     \\
     \\Login saves the key to <agent-dir>/auth.json (mode 0600) and the active
     \\provider, default model, thinking level, and base URL to
@@ -166,7 +201,7 @@ pub const doctor_help =
     \\status, installed skills, configured MCP servers, sandbox and permission
     \\modes, and the audit hash-chain status.
     \\Honors: --agent-dir, --provider, -m/--model, --thinking, --permission,
-    \\--yolo, --sandbox, --no-mcp, --no-skills, --no-context-files.
+    \\--yolo, --sandbox, --no-mcp, --no-skills, --no-plugins, --no-context-files.
     \\
 ;
 
@@ -195,9 +230,14 @@ pub const sessions_help =
     \\jig sessions — inspect saved sessions
     \\
     \\Usage: jig sessions list [--agent-dir DIR]
+    \\       jig sessions search <query> [--agent-dir DIR]
+    \\       jig sessions rename <id> <new title...> [--agent-dir DIR]
+    \\       jig sessions export <id> [--agent-dir DIR]
     \\
     \\Sessions live in <agent-dir>/sessions/<id>.json and can be resumed
     \\with `jig --resume <id>`, `jig -c`, or the TUI `/resume` command.
+    \\`search` matches titles, cwd, model, and message text (case-insensitive).
+    \\`export` writes a Markdown transcript of the saved session to stdout.
     \\Use the TUI `/rewind` or `POST /api/sessions/:id/rewind` to restore files.
     \\
 ;
@@ -220,7 +260,7 @@ pub const rpc_help =
     \\Usage: jig --mode rpc [--agent-dir DIR] [options]
     \\
     \\Speaks one JSON object per line. Requests: initialize, prompt, cancel,
-    \\permission, status, set_mode, compact, new_session, shutdown.
+    \\status, set_mode, compact, new_session, shutdown.
     \\"type":"ack" acknowledges input; events stream as JSONL.
     \\
 ;
@@ -232,7 +272,7 @@ pub const acp_help =
     \\
     \\Methods: initialize, session/new, session/load, session/prompt,
     \\session/cancel, session/set_mode. Emits session/update notifications
-    \\and permission requests for editor integrations.
+    \\for editor integrations. Only auto and yolo permission modes exist.
     \\
 ;
 
@@ -267,9 +307,11 @@ const Options = struct {
     json_single: bool = false,
     yolo: bool = false,
     permission: []const u8 = "",
-    sandbox: []const u8 = "off",
+    sandbox: []const u8 = "",
+    sandbox_net: []const u8 = "",
     no_mcp: bool = false,
     no_skills: bool = false,
+    no_plugins: bool = false,
     no_session: bool = false,
     no_context_files: bool = false,
     no_prompt_templates: bool = false,
@@ -278,6 +320,15 @@ const Options = struct {
     max_cost: f64 = 0,
     api_key: []const u8 = "",
     base_url: []const u8 = "",
+    wire: ?config.Wire = null,
+    oauth: bool = false,
+    oauth_device_url: []const u8 = "",
+    oauth_authorize_url: []const u8 = "",
+    oauth_redirect_uri: []const u8 = "",
+    oauth_token_url: []const u8 = "",
+    oauth_client_id: []const u8 = "",
+    oauth_client_secret: []const u8 = "",
+    oauth_scope: []const u8 = "",
     output_schema: []const u8 = "",
     output_file: []const u8 = "",
     serve_port: u16 = 4096,
@@ -292,6 +343,8 @@ const Options = struct {
     goal: []const u8 = "",
     subagents: bool = false,
     web_tools: bool = false,
+    browser_tools: bool = false,
+    codemode: bool = false,
     allow_project_hooks: bool = false,
 };
 
@@ -409,12 +462,20 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
                 o.yolo = true;
                 continue;
             }
-            if (std.mem.eql(u8, name, "--permission") or std.mem.eql(u8, name, "--approval")) {
-                o.permission = argValue(args, &i, inline_val) orelse return .{ .err = "option --permission requires a value" };
+            if (std.mem.eql(u8, name, "--permission")) {
+                const v = argValue(args, &i, inline_val) orelse return .{ .err = "option --permission requires a value" };
+                if (policy_mod.parseMode(v) == null) return .{ .err = "invalid permission mode: use auto or yolo (ask and plan modes were removed)" };
+                o.permission = v;
                 continue;
             }
             if (std.mem.eql(u8, name, "--sandbox")) {
                 o.sandbox = argValue(args, &i, inline_val) orelse return .{ .err = "option --sandbox requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--sandbox-net")) {
+                const v = argValue(args, &i, inline_val) orelse return .{ .err = "option --sandbox-net requires a value" };
+                if (!std.mem.eql(u8, v, "on") and !std.mem.eql(u8, v, "off") and !std.mem.eql(u8, v, "auto")) return .{ .err = "option --sandbox-net must be on, off, or auto" };
+                o.sandbox_net = v;
                 continue;
             }
             if (std.mem.eql(u8, name, "--no-mcp") or std.mem.eql(u8, name, "--no-extensions")) {
@@ -423,6 +484,10 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
             }
             if (std.mem.eql(u8, name, "--no-skills")) {
                 o.no_skills = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--no-plugins")) {
+                o.no_plugins = true;
                 continue;
             }
             if (std.mem.eql(u8, name, "--no-session")) {
@@ -458,6 +523,43 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
             }
             if (std.mem.eql(u8, name, "--base-url")) {
                 o.base_url = argValue(args, &i, inline_val) orelse return .{ .err = "option --base-url requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--wire")) {
+                const v = argValue(args, &i, inline_val) orelse return .{ .err = "option --wire requires a value" };
+                o.wire = config.parseWire(v) orelse return .{ .err = "invalid --wire value: use completions, anthropic, or responses" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--oauth")) {
+                o.oauth = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--device-url")) {
+                o.oauth_device_url = argValue(args, &i, inline_val) orelse return .{ .err = "option --device-url requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--authorize-url")) {
+                o.oauth_authorize_url = argValue(args, &i, inline_val) orelse return .{ .err = "option --authorize-url requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--redirect-uri")) {
+                o.oauth_redirect_uri = argValue(args, &i, inline_val) orelse return .{ .err = "option --redirect-uri requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--token-url")) {
+                o.oauth_token_url = argValue(args, &i, inline_val) orelse return .{ .err = "option --token-url requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--client-id")) {
+                o.oauth_client_id = argValue(args, &i, inline_val) orelse return .{ .err = "option --client-id requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--client-secret")) {
+                o.oauth_client_secret = argValue(args, &i, inline_val) orelse return .{ .err = "option --client-secret requires a value" };
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--scope")) {
+                o.oauth_scope = argValue(args, &i, inline_val) orelse return .{ .err = "option --scope requires a value" };
                 continue;
             }
             if (std.mem.eql(u8, name, "--output-schema")) {
@@ -518,6 +620,14 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
                 o.web_tools = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "--browser-tools")) {
+                o.browser_tools = true;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--codemode")) {
+                o.codemode = true;
+                continue;
+            }
             if (std.mem.eql(u8, name, "--allow-project-hooks")) {
                 o.allow_project_hooks = true;
                 continue;
@@ -575,15 +685,21 @@ fn buildSettings(o: Options, agent_dir: []const u8, cwd: []const u8) config.Sett
         .max_tokens = 0,
         .api_key = o.api_key,
         .base_url = o.base_url,
+        .wire = o.wire,
         .mode = mode,
-        .sandbox = o.sandbox,
+        .sandbox = sandbox_mod.defaultForMode(mode, o.sandbox),
+        .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
         .no_skills = o.no_skills,
+        .no_plugins = o.no_plugins,
         .no_session = o.no_session,
         .no_context_files = o.no_context_files,
         .max_turns = o.max_turns,
+        .max_cost = o.max_cost,
         .subagents = o.subagents,
         .web_tools = o.web_tools,
+        .browser_tools = o.browser_tools,
+        .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,
         .timeout_ms = if (o.timeout_sec > 0 and o.timeout_sec < 86_400) o.timeout_sec * 1000 else 0,
     };
@@ -601,7 +717,7 @@ fn readStdin(a: Allocator, io: Io, limit: usize) []const u8 {
     return out.items;
 }
 
-fn buildChildEnv(a: Allocator, base: *const std.process.Environ.Map, agent_dir: []const u8, cwd: []const u8) !std.process.Environ.Map {
+fn buildChildEnv(a: Allocator, base: *const std.process.Environ.Map, cfg: config.ConfigFile, agent_dir: []const u8, cwd: []const u8) !std.process.Environ.Map {
     var env = try base.clone(a);
     try env.put("AI_AGENT", "jig");
     try env.put("JIG_WORKSPACE", cwd);
@@ -609,8 +725,7 @@ fn buildChildEnv(a: Allocator, base: *const std.process.Environ.Map, agent_dir: 
     try env.put("PAGER", "cat");
     try env.put("GIT_PAGER", "cat");
     // Never hand provider secrets to shell children.
-    const secret_names = [_][]const u8{ "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROQ_API_KEY", "JIG_API_KEY" };
-    for (secret_names) |n| _ = env.swapRemove(n);
+    config.stripProviderEnv(&env, cfg);
     return env;
 }
 
@@ -637,7 +752,7 @@ pub fn initContext(o: Options, gpa: Allocator, io: Io, env: *const std.process.E
     errdefer auth.deinit();
     const settings = buildSettings(o, agent_dir, cwd);
     const resolved = try config.resolveModel(a, env, &auth, cfg_file, settings);
-    const child_env = try buildChildEnv(a, env, agent_dir, cwd);
+    const child_env = try buildChildEnv(a, env, cfg_file, agent_dir, cwd);
     return .{
         .gpa = gpa,
         .io = io,
@@ -886,8 +1001,13 @@ fn expandKey(env: *const std.process.Environ.Map, raw_in: []const u8) []const u8
     return raw;
 }
 
-fn presetEnvName(provider: []const u8) []const u8 {
-    if (config.preset(provider)) |p| return p.env;
+fn providerEnvName(cfg: config.ConfigFile, provider: []const u8) []const u8 {
+    if (config.preset(provider)) |p| {
+        if (p.env.len > 0) return p.env;
+    }
+    if (cfg.providers.get(provider)) |c| {
+        if (c.env.len > 0) return c.env;
+    }
     return "";
 }
 
@@ -900,7 +1020,7 @@ fn promptProvider(a: Allocator, io: Io) []const u8 {
         out.print(a, "  {d}) {s}{s} (default model: {s})\n", .{ idx + 1, p.name, name_pad, p.default_model }) catch {};
     }
     const other_idx = config.presets.len + 1;
-    out.print(a, "  {d}) {s} (custom OpenAI-compatible endpoint)\n", .{ other_idx, "other" }) catch {};
+    out.print(a, "  {d}) {s} (custom provider: base URL, model, API format)\n", .{ other_idx, "other" }) catch {};
     out.print(a, "Choice [1-{d}] (default 1): ", .{other_idx}) catch {};
     promptLine(io, out.items);
     const line = std.mem.trim(u8, term.readLineFromStdin(a, io) orelse "", " \t\r\n");
@@ -913,6 +1033,256 @@ fn promptProvider(a: Allocator, io: Io) []const u8 {
     return lowerDup(a, line);
 }
 
+fn promptWire(a: Allocator, io: Io) config.Wire {
+    promptLine(io, "API format [1] OpenAI-compatible (default) [2] Anthropic Messages [3] OpenAI Responses: ");
+    const line = std.mem.trim(u8, term.readLineFromStdin(a, io) orelse "", " \t\r\n");
+    if (std.mem.eql(u8, line, "2") or std.ascii.eqlIgnoreCase(line, "anthropic") or std.ascii.eqlIgnoreCase(line, "messages")) return .anthropic;
+    if (std.mem.eql(u8, line, "3") or std.ascii.eqlIgnoreCase(line, "responses")) return .responses;
+    return .completions;
+}
+
+fn qualifyModelRef(a: Allocator, provider: []const u8, model_ref: []const u8) []const u8 {
+    if (model_ref.len == 0) return "";
+    if (std.mem.startsWith(u8, model_ref, provider) and model_ref.len > provider.len and model_ref[provider.len] == '/') return model_ref;
+    return a.print("{s}/{s}", .{ provider, model_ref }) catch model_ref;
+}
+
+fn oauthFormEncode(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    const hex = "0123456789ABCDEF";
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~') {
+            try out.append(a, c);
+        } else if (c == ' ') {
+            try out.append(a, '+');
+        } else {
+            try out.append(a, '%');
+            try out.append(a, hex[c >> 4]);
+            try out.append(a, hex[c & 0x0f]);
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn oauthPostJson(a: Allocator, io: Io, env: *const std.process.Environ.Map, url: []const u8, form: []const u8) ?json.Value {
+    var http = http_mod.Http.init(io, std.heap.c_allocator);
+    defer http.deinit();
+    http.loadEnvProxies(env);
+    const fetched = http.fetch(a, .POST, url, &.{
+        .{ .name = "accept", .value = "application/json" },
+        .{ .name = "content-type", .value = "application/x-www-form-urlencoded" },
+    }, form, 1 << 20);
+    if (fetched.err.len > 0) {
+        eprint(io, "oauth: request to {s} failed: {s}\n", .{ url, fetched.err });
+        return null;
+    }
+    return json.parse(a, fetched.body) catch {
+        eprint(io, "oauth: {s} returned invalid JSON (HTTP {d})\n", .{ url, fetched.status });
+        return null;
+    };
+}
+
+fn oauthPercentDecode(a: Allocator, s: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            const h = std.fmt.charToDigit(s[i + 1], 16) catch {
+                out.append(a, s[i]) catch {};
+                continue;
+            };
+            const l = std.fmt.charToDigit(s[i + 2], 16) catch {
+                out.append(a, s[i]) catch {};
+                continue;
+            };
+            out.append(a, @intCast(h * 16 + l)) catch {};
+            i += 2;
+        } else if (s[i] == '+') {
+            out.append(a, ' ') catch {};
+        } else {
+            out.append(a, s[i]) catch {};
+        }
+    }
+    return out.toOwnedSlice(a) catch "";
+}
+
+fn oauthQueryParam(a: Allocator, input: []const u8, name: []const u8) ?[]const u8 {
+    var s = input;
+    if (std.mem.findScalar(u8, s, '?')) |q| s = s[q + 1 ..];
+    if (std.mem.findScalar(u8, s, '#')) |h| s = s[0..h];
+    var it = std.mem.splitScalar(u8, s, '&');
+    while (it.next()) |kv| {
+        const eq = std.mem.findScalar(u8, kv, '=') orelse continue;
+        if (std.mem.eql(u8, kv[0..eq], name)) return oauthPercentDecode(a, kv[eq + 1 ..]);
+    }
+    return null;
+}
+
+fn oauthPkceLogin(a: Allocator, io: Io, env: *const std.process.Environ.Map, o: Options, provider: []const u8) ?config.OAuthCredentials {
+    _ = provider;
+    const authorize_url = if (o.oauth_authorize_url.len > 0) o.oauth_authorize_url else util.trimSpace(util.getenv(env, "JIG_OAUTH_AUTHORIZE_URL"));
+    const token_url = if (o.oauth_token_url.len > 0) o.oauth_token_url else util.trimSpace(util.getenv(env, "JIG_OAUTH_TOKEN_URL"));
+    const client_id = if (o.oauth_client_id.len > 0) o.oauth_client_id else util.trimSpace(util.getenv(env, "JIG_OAUTH_CLIENT_ID"));
+    const client_secret = if (o.oauth_client_secret.len > 0) o.oauth_client_secret else util.trimSpace(util.getenv(env, "JIG_OAUTH_CLIENT_SECRET"));
+    const redirect_uri = if (o.oauth_redirect_uri.len > 0) o.oauth_redirect_uri else util.trimSpace(util.getenv(env, "JIG_OAUTH_REDIRECT_URI"));
+    const scope = if (o.oauth_scope.len > 0) o.oauth_scope else util.trimSpace(util.getenv(env, "JIG_OAUTH_SCOPE"));
+    if (authorize_url.len == 0 or token_url.len == 0 or client_id.len == 0 or redirect_uri.len == 0) {
+        eprint(io, "error: --authorize-url requires --token-url, --client-id, and --redirect-uri (or JIG_OAUTH_* env vars)\n", .{});
+        return null;
+    }
+    var verifier_rand: [32]u8 = undefined;
+    io.random(&verifier_rand);
+    var verifier_buf: [64]u8 = undefined;
+    const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &verifier_rand);
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update(verifier);
+    var digest: [32]u8 = undefined;
+    sha.final(&digest);
+    var challenge_buf: [64]u8 = undefined;
+    const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
+    var state_rand: [16]u8 = undefined;
+    io.random(&state_rand);
+    const state = a.print("{s}", .{std.fmt.bytesToHex(state_rand, .lower)}) catch return null;
+    const enc_cid = oauthFormEncode(a, client_id) catch return null;
+    const enc_redirect = oauthFormEncode(a, redirect_uri) catch return null;
+    const enc_state = oauthFormEncode(a, state) catch return null;
+    const enc_challenge = oauthFormEncode(a, challenge) catch return null;
+    var url: std.ArrayList(u8) = .empty;
+    url.appendSlice(a, authorize_url) catch return null;
+    url.append(a, if (std.mem.findScalar(u8, authorize_url, '?') != null) '&' else '?') catch return null;
+    url.print(a, "response_type=code&client_id={s}&redirect_uri={s}&state={s}&code_challenge={s}&code_challenge_method=S256", .{ enc_cid, enc_redirect, enc_state, enc_challenge }) catch return null;
+    if (scope.len > 0) url.print(a, "&scope={s}", .{oauthFormEncode(a, scope) catch return null}) catch return null;
+    eprint(io, "oauth: open {s}\n", .{url.items});
+    eprint(io, "oauth: paste the full redirect URL (or just the code): ", .{});
+    const pasted = std.mem.trim(u8, term.readLineFromStdin(a, io) orelse "", " \t\r\n");
+    if (pasted.len == 0) {
+        eprint(io, "\noauth: no redirect URL or code received\n", .{});
+        return null;
+    }
+    if (oauthQueryParam(a, pasted, "error")) |err| {
+        eprint(io, "\noauth: authorization failed ({s})\n", .{err});
+        return null;
+    }
+    if (oauthQueryParam(a, pasted, "state")) |state_in| {
+        if (!std.mem.eql(u8, state_in, state)) {
+            eprint(io, "\noauth: state mismatch; aborting\n", .{});
+            return null;
+        }
+    }
+    const code_raw = oauthQueryParam(a, pasted, "code") orelse pasted;
+    if (code_raw.len == 0) {
+        eprint(io, "\noauth: missing authorization code\n", .{});
+        return null;
+    }
+    var form: std.ArrayList(u8) = .empty;
+    form.print(a, "grant_type=authorization_code&code={s}&redirect_uri={s}&client_id={s}&code_verifier={s}", .{
+        oauthFormEncode(a, code_raw) catch return null,
+        enc_redirect,
+        enc_cid,
+        oauthFormEncode(a, verifier) catch return null,
+    }) catch return null;
+    if (client_secret.len > 0) form.print(a, "&client_secret={s}", .{oauthFormEncode(a, client_secret) catch return null}) catch return null;
+    const body = oauthPostJson(a, io, env, token_url, form.items) orelse return null;
+    const token = json.str(body, "access_token");
+    if (token.len == 0) {
+        const err = json.str(body, "error");
+        eprint(io, "\noauth: token exchange failed ({s})\n", .{if (err.len > 0) err else "missing access_token"});
+        return null;
+    }
+    const expires_in = json.intOr(body, "expires_in", 0);
+    const now_ms = @divTrunc(util.nowNs(io), 1_000_000);
+    const refresh_raw = json.str(body, "refresh_token");
+    return .{
+        .access_token = a.dupe(u8, token) catch return null,
+        .refresh_token = a.dupe(u8, refresh_raw) catch "",
+        .expires_at_ms = if (expires_in > 0) now_ms + expires_in * 1000 else 0,
+        .token_url = token_url,
+        .client_id = client_id,
+        .client_secret = client_secret,
+        .scope = scope,
+    };
+}
+
+fn oauthDeviceLogin(a: Allocator, io: Io, env: *const std.process.Environ.Map, o: Options, provider: []const u8) ?config.OAuthCredentials {
+    _ = provider;
+    const device_url_raw = if (o.oauth_device_url.len > 0) o.oauth_device_url else util.trimSpace(util.getenv(env, "JIG_OAUTH_DEVICE_URL"));
+    const token_url_raw = if (o.oauth_token_url.len > 0) o.oauth_token_url else util.trimSpace(util.getenv(env, "JIG_OAUTH_TOKEN_URL"));
+    const client_id_raw = if (o.oauth_client_id.len > 0) o.oauth_client_id else util.trimSpace(util.getenv(env, "JIG_OAUTH_CLIENT_ID"));
+    const client_secret_raw = if (o.oauth_client_secret.len > 0) o.oauth_client_secret else util.trimSpace(util.getenv(env, "JIG_OAUTH_CLIENT_SECRET"));
+    const scope_raw = if (o.oauth_scope.len > 0) o.oauth_scope else util.trimSpace(util.getenv(env, "JIG_OAUTH_SCOPE"));
+    if (device_url_raw.len == 0 or token_url_raw.len == 0 or client_id_raw.len == 0) {
+        eprint(io, "error: --oauth requires --device-url, --token-url, and --client-id (or JIG_OAUTH_* env vars)\n", .{});
+        return null;
+    }
+    const cid = oauthFormEncode(a, client_id_raw) catch return null;
+    var form: std.ArrayList(u8) = .empty;
+    form.print(a, "client_id={s}", .{cid}) catch return null;
+    if (client_secret_raw.len > 0) form.print(a, "&client_secret={s}", .{oauthFormEncode(a, client_secret_raw) catch return null}) catch return null;
+    if (scope_raw.len > 0) form.print(a, "&scope={s}", .{oauthFormEncode(a, scope_raw) catch return null}) catch return null;
+    const device = oauthPostJson(a, io, env, device_url_raw, form.items) orelse return null;
+    const device_code = json.str(device, "device_code");
+    if (device_code.len == 0) {
+        const err = json.str(device, "error");
+        eprint(io, "oauth: device authorization failed ({s})\n", .{if (err.len > 0) err else "missing device_code"});
+        return null;
+    }
+    const user_code = json.str(device, "user_code");
+    const verify_uri = json.str(device, "verification_uri");
+    const complete_uri = json.str(device, "verification_uri_complete");
+    if (complete_uri.len > 0) {
+        eprint(io, "oauth: open {s}\n", .{complete_uri});
+    } else if (verify_uri.len > 0) {
+        eprint(io, "oauth: open {s} and enter code {s}\n", .{ verify_uri, user_code });
+    } else if (user_code.len > 0) {
+        eprint(io, "oauth: enter code {s}\n", .{user_code});
+    }
+    const expires_raw = json.intOr(device, "expires_in", 900);
+    const expires_sec: i64 = std.math.clamp(expires_raw, 1, 3600);
+    const interval_raw = json.intOr(device, "interval", 5);
+    var interval_ms: i64 = std.math.clamp(interval_raw, 0, 60) * 1000;
+    if (interval_ms < 100) interval_ms = 100;
+    const deadline = util.monoMs(io) + expires_sec * 1000;
+    const dc_enc = oauthFormEncode(a, device_code) catch return null;
+    while (util.monoMs(io) < deadline) {
+        const poll_form = if (client_secret_raw.len > 0)
+            (a.print("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={s}&client_id={s}&client_secret={s}", .{ dc_enc, cid, oauthFormEncode(a, client_secret_raw) catch return null }) catch return null)
+        else
+            (a.print("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&device_code={s}&client_id={s}", .{ dc_enc, cid }) catch return null);
+        if (oauthPostJson(a, io, env, token_url_raw, poll_form)) |body| {
+            const token = json.str(body, "access_token");
+            if (token.len > 0) {
+                const expires_in = json.intOr(body, "expires_in", 0);
+                const now_ms = @divTrunc(util.nowNs(io), 1_000_000);
+                const refresh_raw = json.str(body, "refresh_token");
+                return .{
+                    .access_token = a.dupe(u8, token) catch return null,
+                    .refresh_token = a.dupe(u8, refresh_raw) catch "",
+                    .expires_at_ms = if (expires_in > 0) now_ms + expires_in * 1000 else 0,
+                    .token_url = token_url_raw,
+                    .client_id = client_id_raw,
+                    .client_secret = client_secret_raw,
+                    .scope = scope_raw,
+                };
+            }
+            const err = json.str(body, "error");
+            if (std.mem.eql(u8, err, "authorization_pending")) {
+                Io.sleep(io, Io.Duration.fromMilliseconds(interval_ms), .awake) catch {};
+                continue;
+            }
+            if (std.mem.eql(u8, err, "slow_down")) {
+                interval_ms += 1000;
+                Io.sleep(io, Io.Duration.fromMilliseconds(interval_ms), .awake) catch {};
+                continue;
+            }
+            eprint(io, "oauth: token request failed ({s})\n", .{if (err.len > 0) err else "missing access_token"});
+            return null;
+        }
+        return null;
+    }
+    eprint(io, "oauth: device authorization timed out\n", .{});
+    return null;
+}
+
 fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir: []const u8, provider_in: []const u8) u8 {
     const tty = isTty();
     var provider = lowerDup(a, std.mem.trim(u8, provider_in, " \t\r\n"));
@@ -920,69 +1290,105 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
         provider = if (tty) promptProvider(a, io) else "deepseek";
     }
     if (provider.len == 0) return 2;
-    if (std.mem.eql(u8, provider, "other")) {
+    if (std.mem.eql(u8, provider, "other") or (std.mem.eql(u8, provider, "custom") and tty)) {
         if (!tty) {
             eprint(io, "error: 'other' requires an interactive terminal; pass a provider name instead\n", .{});
             return 2;
         }
-        const name = promptReadLine(a, io, "Provider name (e.g. moonshot): ", false);
+        const name = promptReadLine(a, io, "Provider ID (e.g. moonshot): ", false);
         if (name.len == 0) return 2;
         provider = lowerDup(a, name);
     }
+    const cfg_file = config.loadConfigFile(a, io, agent_dir);
     const preset = config.preset(provider);
-    var base_url = std.mem.trim(u8, o.base_url, " \t\r\n");
-    var model_ref = std.mem.trim(u8, o.model, " \t\r\n");
+    const custom_cfg = cfg_file.providers.get(provider);
+    var base_url = util.trimSpace(o.base_url);
+    var model_ref = util.trimSpace(o.model);
+    var wire: ?config.Wire = o.wire;
+    if (custom_cfg) |c| {
+        if (base_url.len == 0) base_url = c.base_url;
+        if (model_ref.len == 0) model_ref = c.model;
+        if (wire == null) wire = c.wire;
+    }
+    if (base_url.len == 0 and std.ascii.eqlIgnoreCase(cfg_file.provider, provider)) base_url = cfg_file.base_url;
     if (preset == null and tty) {
-        if (base_url.len == 0) base_url = promptReadLine(a, io, "Base URL (e.g. https://api.example.com/v1): ", false);
-        if (model_ref.len == 0) model_ref = promptReadLine(a, io, "Model ID: ", false);
+        if (base_url.len == 0) {
+            base_url = promptReadLine(a, io, "Base URL (e.g. https://api.example.com/v1): ", false);
+            if (base_url.len == 0) {
+                eprint(io, "error: base URL is required for custom provider '{s}' (pass --base-url)\n", .{provider});
+                return 2;
+            }
+        }
+        if (model_ref.len == 0) {
+            model_ref = promptReadLine(a, io, "Model ID: ", false);
+            if (model_ref.len == 0) {
+                eprint(io, "error: model id is required for custom provider '{s}' (pass --model)\n", .{provider});
+                return 2;
+            }
+        }
+    }
+    if (preset == null and wire == null) {
+        wire = if (tty) promptWire(a, io) else .completions;
     }
     if (model_ref.len == 0) {
         if (preset) |p| {
-            if (provider.len == 0) {
-                if (tty) {
-                    provider = promptReadLine(a, io, "Provider ID: ", false);
-                    if (provider.len == 0) return 2;
-                }
-            }
-            model_ref = a.print("{s}/{s}", .{ provider, p.default_model }) catch provider;
+            model_ref = qualifyModelRef(a, provider, p.default_model);
         }
     }
+    if (preset == null and base_url.len == 0) {
+        eprint(io, "error: base URL is required for custom provider '{s}' (pass --base-url)\n", .{provider});
+        return 2;
+    }
 
-    const env_name = if (preset) |p| p.env else "";
+    var env_name: []const u8 = if (preset) |p| p.env else "";
+    if (custom_cfg) |c| {
+        if (c.env.len > 0) env_name = c.env;
+    }
     const env_key = if (env_name.len > 0) util.trimSpace(util.getenv(env, env_name)) else "";
     var key = expandKey(env, o.api_key);
     var save_key = key.len > 0;
     var used_env = false;
-    if (key.len == 0 and tty) {
-        const prompt = if (env_key.len > 0)
-            a.print("Enter {s} API key (Enter to use {s}): ", .{ provider, env_name }) catch "Enter API key: "
+    var oauth_creds: ?config.OAuthCredentials = null;
+    if (o.oauth) {
+        const authorize_url = if (o.oauth_authorize_url.len > 0) o.oauth_authorize_url else util.trimSpace(util.getenv(env, "JIG_OAUTH_AUTHORIZE_URL"));
+        oauth_creds = if (authorize_url.len > 0)
+            (oauthPkceLogin(a, io, env, o, provider) orelse return 1)
         else
-            a.print("Enter {s} API key: ", .{provider}) catch "Enter API key: ";
-        const entered = promptReadLine(a, io, prompt, true);
-        if (entered.len > 0) {
-            key = entered;
-            save_key = true;
-        } else if (env_key.len > 0) {
-            key = env_key;
-            used_env = true;
-            save_key = false;
-        }
-    } else if (key.len == 0 and !tty) {
-        const stdin_tty = stdinIsTty();
-        if (!stdin_tty) {
-            const piped = std.mem.trim(u8, term.readLineFromStdin(a, io) orelse "", " \t\r\n");
-            if (piped.len > 0) {
-                key = piped;
+            (oauthDeviceLogin(a, io, env, o, provider) orelse return 1);
+        key = oauth_creds.?.access_token;
+        save_key = true;
+    } else {
+        if (key.len == 0 and tty) {
+            const prompt = if (env_key.len > 0)
+                a.print("Enter {s} API key (Enter to use {s}): ", .{ provider, env_name }) catch "Enter API key: "
+            else
+                a.print("Enter {s} API key: ", .{provider}) catch "Enter API key: ";
+            const entered = promptReadLine(a, io, prompt, true);
+            if (entered.len > 0) {
+                key = entered;
                 save_key = true;
+            } else if (env_key.len > 0) {
+                key = env_key;
+                used_env = true;
+                save_key = false;
             }
+        } else if (key.len == 0 and !tty) {
+            const stdin_tty = stdinIsTty();
+            if (!stdin_tty) {
+                const piped = std.mem.trim(u8, term.readLineFromStdin(a, io) orelse "", " \t\r\n");
+                if (piped.len > 0) {
+                    key = piped;
+                    save_key = true;
+                }
+            }
+            if (key.len == 0 and env_key.len > 0) {
+                key = env_key;
+                used_env = true;
+                save_key = false;
+            }
+        } else if (key.len > 0 and env_name.len > 0 and std.mem.eql(u8, key, env_key) and o.api_key.len == 0) {
+            // Piped key equals env; still save it when explicitly supplied on stdin.
         }
-        if (key.len == 0 and env_key.len > 0) {
-            key = env_key;
-            used_env = true;
-            save_key = false;
-        }
-    } else if (key.len > 0 and env_name.len > 0 and std.mem.eql(u8, key, env_key) and o.api_key.len == 0) {
-        // Piped key equals env; still save it when explicitly supplied on stdin.
     }
     if (key.len == 0) {
         eprint(io, "error: no API key supplied. Pass --api-key or set {s}.\n", .{if (env_name.len > 0) env_name else "JIG_API_KEY"});
@@ -992,14 +1398,25 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
         eprint(io, "error: model id is required for custom provider '{s}' (pass --model)\n", .{provider});
         return 2;
     }
+    model_ref = qualifyModelRef(a, provider, model_ref);
 
     if (save_key) {
-        config.saveApiKeyWithBase(a, io, agent_dir, provider, key, base_url) catch |e| {
-            eprint(io, "error: cannot save credentials: {s}\n", .{@errorName(e)});
-            return 1;
-        };
+        if (oauth_creds) |*creds| {
+            creds.base_url = base_url;
+            config.saveOAuthCredentials(a, io, agent_dir, provider, creds.*) catch |e| {
+                eprint(io, "error: cannot save credentials: {s}\n", .{@errorName(e)});
+                return 1;
+            };
+        } else {
+            config.saveApiKeyWithBase(a, io, agent_dir, provider, key, base_url) catch |e| {
+                eprint(io, "error: cannot save credentials: {s}\n", .{@errorName(e)});
+                return 1;
+            };
+        }
     }
-    config.saveLoginConfig(a, io, agent_dir, provider, model_ref, std.mem.trim(u8, o.thinking, " \t\r\n"), base_url) catch |e| {
+    const save_wire: ?config.Wire = if (preset == null) (wire orelse .completions) else wire;
+    const effort = std.mem.trim(u8, o.thinking, " \t\r\n");
+    config.saveLoginConfig(a, io, agent_dir, provider, model_ref, effort, base_url, save_wire) catch |e| {
         eprint(io, "error: cannot write config: {s}\n", .{@errorName(e)});
         return 1;
     };
@@ -1007,7 +1424,10 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
     var out: std.ArrayList(u8) = .empty;
     const auth_path = util.join(a, &.{ agent_dir, "auth.json" }) catch "";
     const cfg_path = util.join(a, &.{ agent_dir, "config.json" }) catch "";
-    if (save_key) {
+    if (save_key and o.oauth) {
+        const has_refresh = oauth_creds != null and oauth_creds.?.refresh_token.len > 0;
+        out.print(a, "✓ Saved {s} OAuth {s}token to {s} (0600)\n", .{ provider, if (has_refresh) "access+refresh " else "access ", auth_path }) catch {};
+    } else if (save_key) {
         out.print(a, "✓ Saved {s} API key to {s} (0600)\n", .{ provider, auth_path }) catch {};
     } else if (used_env) {
         out.print(a, "✓ Using {s} from environment ({s}); no key written to disk\n", .{ provider, env_name }) catch {};
@@ -1015,14 +1435,13 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
         out.print(a, "✓ {s} configured\n", .{provider}) catch {};
     }
     out.print(a, "  Active provider: {s} | Model: {s}", .{ provider, model_ref }) catch {};
-    const effort = std.mem.trim(u8, o.thinking, " \t\r\n");
     if (effort.len > 0) out.print(a, " | Thinking: {s}", .{effort}) catch {};
     if (base_url.len > 0) out.print(a, " | Base URL: {s}", .{base_url}) catch {};
+    if (save_wire) |w| out.print(a, " | Wire: {s}", .{config.wireName(w)}) catch {};
     out.print(a, "\n  Config: {s}\n", .{cfg_path}) catch {};
     stdout(io, out.items);
     return 0;
 }
-
 fn authLogout(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir: []const u8, provider_in: []const u8) u8 {
     const provider = lowerDup(a, std.mem.trim(u8, provider_in, " \t\r\n"));
     if (provider.len == 0) {
@@ -1050,15 +1469,18 @@ const CredStatus = struct {
     ready: bool,
 };
 
-fn credentialSource(a: Allocator, env: *const std.process.Environ.Map, provider: []const u8, key: []const u8, flag_key: []const u8) []const u8 {
+fn credentialSource(a: Allocator, env: *const std.process.Environ.Map, cfg: config.ConfigFile, provider: []const u8, key: []const u8, flag_key: []const u8) []const u8 {
     if (key.len == 0) return "missing";
     if (flag_key.len > 0 and std.mem.eql(u8, flag_key, key)) return "flag";
-    if (config.preset(provider)) |p| {
-        if (p.env.len > 0) {
-            const ev = util.trimSpace(util.getenv(env, p.env));
-            if (ev.len > 0 and std.mem.eql(u8, ev, key)) return a.print("environment ({s})", .{p.env}) catch "environment";
-        }
+    const env_name = providerEnvName(cfg, provider);
+    if (env_name.len > 0) {
+        const ev = util.trimSpace(util.getenv(env, env_name));
+        if (ev.len > 0 and std.mem.eql(u8, ev, key)) return a.print("environment ({s})", .{env_name}) catch "environment";
     }
+    if (cfg.providers.get(provider)) |c| {
+        if (c.api_key.len > 0 and std.mem.eql(u8, c.api_key, key)) return "config.json";
+    }
+    if ((cfg.provider.len == 0 or std.ascii.eqlIgnoreCase(cfg.provider, provider)) and cfg.api_key.len > 0 and std.mem.eql(u8, cfg.api_key, key)) return "config.json";
     const jig = util.trimSpace(util.getenv(env, "JIG_API_KEY"));
     if (jig.len > 0 and std.mem.eql(u8, jig, key)) return "environment (JIG_API_KEY)";
     return "auth.json";
@@ -1070,17 +1492,25 @@ fn isLocalUrl(url: []const u8) bool {
 
 fn providerCred(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir: []const u8, provider_in: []const u8, flag_key: []const u8, flag_base: []const u8) CredStatus {
     const provider = lowerDup(a, std.mem.trim(u8, provider_in, " \t\r\n"));
+    const cfg_file = config.loadConfigFile(a, io, agent_dir);
     var auth = config.loadAuth(a, io, env, agent_dir);
     defer auth.deinit();
     const entry = auth.get(provider);
     const preset = config.preset(provider);
-    const env_key = if (preset) |p| util.trimSpace(util.getenv(env, p.env)) else "";
+    const custom = cfg_file.providers.get(provider);
+    const env_name = providerEnvName(cfg_file, provider);
+    const env_key = if (env_name.len > 0) util.trimSpace(util.getenv(env, env_name)) else "";
     const jig_key = util.trimSpace(util.getenv(env, "JIG_API_KEY"));
     var key: []const u8 = "";
     if (flag_key.len > 0) {
         key = flag_key;
     } else if (entry) |e| {
         if (e.api_key.len > 0) key = a.dupe(u8, e.api_key) catch "";
+    }
+    if (key.len == 0) {
+        if (custom) |c| {
+            if (c.api_key.len > 0) key = c.api_key;
+        }
     }
     if (key.len == 0 and env_key.len > 0) key = env_key;
     if (key.len == 0 and jig_key.len > 0) key = jig_key;
@@ -1090,10 +1520,17 @@ fn providerCred(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent
     } else if (entry) |e| {
         if (e.base_url.len > 0) base_url = a.dupe(u8, e.base_url) catch "";
     }
+    const active_top = cfg_file.provider.len == 0 or std.ascii.eqlIgnoreCase(cfg_file.provider, provider);
+    if (base_url.len == 0 and active_top and cfg_file.base_url.len > 0) base_url = cfg_file.base_url;
+    if (base_url.len == 0) {
+        if (custom) |c| {
+            if (c.base_url.len > 0) base_url = c.base_url;
+        }
+    }
     if (base_url.len == 0) {
         if (preset) |p| base_url = p.base_url;
     }
-    const source = credentialSource(a, env, provider, key, flag_key);
+    const source = credentialSource(a, env, cfg_file, provider, key, flag_key);
     const ready = key.len > 0 or isLocalUrl(base_url);
     return .{ .provider = provider, .key = key, .base_url = base_url, .source = source, .ready = ready };
 }
@@ -1115,13 +1552,14 @@ fn cmdAuthCheck(o: Options, a: Allocator, io: Io, env: *const std.process.Enviro
             .effort = if (o.thinking.len > 0) o.thinking else "high",
             .api_key = o.api_key,
             .base_url = o.base_url,
+            .wire = o.wire,
         };
         const resolved = config.resolveModel(a, env, &auth, cfg_file, settings) catch {
             eprint(io, "error: cannot resolve model\n", .{});
             return 1;
         };
         const provider = resolved.model.provider;
-        const source = credentialSource(a, env, provider, resolved.model.api_key, o.api_key);
+        const source = credentialSource(a, env, cfg_file, provider, resolved.model.api_key, o.api_key);
         status = .{
             .provider = provider,
             .key = resolved.model.api_key,
@@ -1160,13 +1598,14 @@ fn cmdAuthStatus(o: Options, a: Allocator, io: Io, env: *const std.process.Envir
         .effort = if (o.thinking.len > 0) o.thinking else "high",
         .api_key = o.api_key,
         .base_url = o.base_url,
+        .wire = o.wire,
     };
     const resolved = config.resolveModel(a, env, &auth, cfg_file, settings) catch {
         eprint(io, "error: cannot resolve model\n", .{});
         return 1;
     };
     const provider = resolved.model.provider;
-    const source = credentialSource(a, env, provider, resolved.model.api_key, o.api_key);
+    const source = credentialSource(a, env, cfg_file, provider, resolved.model.api_key, o.api_key);
     const ready = !resolved.auth_missing;
     const path = util.join(a, &.{ agent_dir, "auth.json" }) catch "";
     if (o.json_single) {
@@ -1194,12 +1633,22 @@ fn cmdAuthStatus(o: Options, a: Allocator, io: Io, env: *const std.process.Envir
 }
 
 fn authList(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir: []const u8) u8 {
+    const cfg_file = config.loadConfigFile(a, io, agent_dir);
     var auth = config.loadAuth(a, io, env, agent_dir);
     defer auth.deinit();
     var names: std.ArrayList([]const u8) = .empty;
     var it = auth.entries.iterator();
     while (it.next()) |e| {
         if (e.value_ptr.api_key.len > 0 or e.value_ptr.base_url.len > 0) names.append(a, e.key_ptr.*) catch {};
+    }
+    // Custom providers defined only in config.json (key or env name).
+    var pit = cfg_file.providers.iterator();
+    while (pit.next()) |e| {
+        if (auth.entries.contains(e.key_ptr.*)) continue;
+        const c = e.value_ptr.*;
+        const has_env = c.env.len > 0 and util.trimSpace(util.getenv(env, c.env)).len > 0;
+        if (c.api_key.len == 0 and !has_env) continue;
+        names.append(a, e.key_ptr.*) catch {};
     }
     std.mem.sort([]const u8, names.items, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {
@@ -1211,10 +1660,21 @@ fn authList(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir
         out.appendSlice(a, "No credentials configured. Run `jig auth login <provider>`.\n") catch {};
     }
     for (names.items) |name| {
-        const entry = auth.get(name) orelse continue;
-        const source = credentialSource(a, env, name, entry.api_key, "");
-        out.print(a, "{s}\t{s}\t{s}", .{ name, maskKey(a, entry.api_key), source }) catch {};
-        if (entry.base_url.len > 0) out.print(a, "\tbase_url={s}", .{entry.base_url}) catch {};
+        var key: []const u8 = "";
+        var base_url: []const u8 = "";
+        if (auth.get(name)) |entry| {
+            key = entry.api_key;
+            base_url = entry.base_url;
+        }
+        if (cfg_file.providers.get(name)) |c| {
+            if (key.len == 0) {
+                if (c.api_key.len > 0) key = c.api_key else if (c.env.len > 0) key = util.trimSpace(util.getenv(env, c.env));
+            }
+            if (base_url.len == 0) base_url = c.base_url;
+        }
+        const source = credentialSource(a, env, cfg_file, name, key, "");
+        out.print(a, "{s}\t{s}\t{s}", .{ name, maskKey(a, key), source }) catch {};
+        if (base_url.len > 0) out.print(a, "\tbase_url={s}", .{base_url}) catch {};
         out.append(a, '\n') catch {};
     }
     stdout(io, out.items);
@@ -1261,7 +1721,7 @@ fn cmdDoctor(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ
     var out: std.ArrayList(u8) = .empty;
     out.print(a, "jig {s} doctor\n", .{version}) catch {};
     out.print(a, "cwd: {s}\nagent dir: {s}\nmodel: {s}/{s} ({s})\n", .{ ctx.cwd, ctx.agent_dir, ctx.model.provider, ctx.model.id, @tagName(ctx.model.wire) }) catch {};
-    out.print(a, "base url: {s}\napi key: {s}\ncredential source: {s}\n", .{ ctx.model.base_url, if (ctx.model.api_key.len > 0) "configured" else "missing", credentialSource(a, env, ctx.model.provider, ctx.model.api_key, o.api_key) }) catch {};
+    out.print(a, "base url: {s}\napi key: {s}\ncredential source: {s}\n", .{ ctx.model.base_url, if (ctx.model.api_key.len > 0) "configured" else "missing", credentialSource(a, env, ctx.cfg_file, ctx.model.provider, ctx.model.api_key, o.api_key) }) catch {};
     if (ctx.auth_missing) out.appendSlice(a, "warning: no API key for this provider\n") catch {};
     var sk = skills_mod.Registry.init(gpa);
     defer sk.deinit();
@@ -1280,7 +1740,9 @@ fn cmdDoctor(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ
             } else |_| {}
         }
     }
-    out.print(a, "sandbox mode: {s}\npermission mode: {s}\n", .{ o.sandbox, ctx.settings.mode }) catch {};
+    const sbox_net_raw = if (ctx.settings.sandbox_net.len > 0) ctx.settings.sandbox_net else util.trimSpace(util.getenv(ctx.env, "JIG_SANDBOX_NET"));
+    const sbox_net_on = sandbox_mod.networkEnabled(sandbox_mod.parseMode(ctx.settings.sandbox), sandbox_mod.parseNet(sbox_net_raw));
+    out.print(a, "sandbox mode: {s}\npermission mode: {s}\nsandbox network: {s}\n", .{ ctx.settings.sandbox, ctx.settings.mode, if (sbox_net_on) "on" else "off" }) catch {};
     const audit_path = util.join(a, &.{ ctx.agent_dir, "audit", "audit.log" }) catch "";
     if (audit_path.len > 0) {
         if (util.readFile(a, io, audit_path, 64 << 20)) |raw| {
@@ -1370,37 +1832,124 @@ fn cmdSkills(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ
     return 0;
 }
 
+fn joinArgs(a: Allocator, args: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (args, 0..) |arg, i| {
+        if (i > 0) out.append(a, ' ') catch {};
+        out.appendSlice(a, arg) catch {};
+    }
+    return out.items;
+}
+
 fn cmdSessions(o: Options, gpa: Allocator, io: Io, env: *const std.process.Environ.Map) u8 {
     const a = gpa;
     const agent_dir = config.resolveAgentDir(a, io, env, o.agent_dir) catch return 1;
-    const dir_path = util.join(a, &.{ agent_dir, "sessions" }) catch return 1;
-    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch {
-        eprint(io, "No saved sessions.\n", .{});
+    const sub = o.sub_args.items;
+    const action = if (sub.len > 0) sub[0] else "list";
+    if (std.mem.eql(u8, action, "list")) {
+        const infos = session_mod.list(a, io, agent_dir);
+        if (infos.len == 0) {
+            eprint(io, "No saved sessions.\n", .{});
+            return 0;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (infos) |inf| {
+            out.print(a, "{s}\t{s}\t{d} msgs\tmodel={s}\tcwd={s}\n", .{ inf.id, inf.title, inf.message_count, inf.model, inf.cwd }) catch {};
+        }
+        stdout(io, out.items);
         return 0;
-    };
-    defer dir.close(io);
-    var out: std.ArrayList(u8) = .empty;
-    var it = dir.iterate();
-    while (it.next(io) catch null) |e| {
-        if (e.kind != .file) continue;
-        out.print(a, "{s}\n", .{e.name}) catch {};
     }
-    if (out.items.len == 0) out.appendSlice(a, "No saved sessions.\n") catch {};
-    stdout(io, out.items);
-    return 0;
+    if (std.mem.eql(u8, action, "search")) {
+        if (sub.len < 2) {
+            eprint(io, "error: sessions search requires a query\n", .{});
+            return 2;
+        }
+        const query = joinArgs(a, sub[1..]);
+        const hits = session_mod.search(a, io, agent_dir, query);
+        if (hits.len == 0) {
+            eprint(io, "No matching sessions.\n", .{});
+            return 0;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        for (hits) |hit| {
+            out.print(a, "{s}\t{s}\t{d} msgs\tmodel={s}\tcwd={s}\n", .{ hit.info.id, hit.info.title, hit.info.message_count, hit.info.model, hit.info.cwd }) catch {};
+            if (hit.snippet.len > 0) out.print(a, "  {s}\n", .{hit.snippet}) catch {};
+        }
+        stdout(io, out.items);
+        return 0;
+    }
+    if (std.mem.eql(u8, action, "rename")) {
+        if (sub.len < 3) {
+            eprint(io, "error: sessions rename requires <id> <new title>\n", .{});
+            return 2;
+        }
+        const title = joinArgs(a, sub[2..]);
+        session_mod.rename(a, io, agent_dir, sub[1], title) catch |e| {
+            eprint(io, "error: cannot rename session: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "Renamed {s} to {s}\n", .{ sub[1], title }) catch {};
+        stdout(io, out.items);
+        return 0;
+    }
+    if (std.mem.eql(u8, action, "export")) {
+        if (sub.len < 2) {
+            eprint(io, "error: sessions export requires <id>\n", .{});
+            return 2;
+        }
+        const sess = session_mod.Session.load(gpa, io, agent_dir, sub[1]) catch |e| {
+            eprint(io, "error: cannot load session: {s}\n", .{@errorName(e)});
+            return 1;
+        };
+        defer sess.deinit();
+        const md = session_mod.exportMarkdown(a, sess.messages.items) catch {
+            eprint(io, "error: out of memory\n", .{});
+            return 1;
+        };
+        stdout(io, md);
+        return 0;
+    }
+    eprint(io, "error: unknown sessions action '{s}' (use list, search, rename, or export)\n", .{action});
+    return 2;
 }
 
-fn cmdListModels(io: Io, gpa: Allocator) u8 {
+fn cmdListModels(io: Io, a: Allocator, env: *const std.process.Environ.Map, o: Options) u8 {
     var out: std.ArrayList(u8) = .empty;
     for (config.presets) |p| {
         if (p.models.len == 0) {
-            out.print(gpa, "{s}/{s} (default wire {s}, base {s})\n", .{ p.name, p.default_model, @tagName(p.wire), p.base_url }) catch {};
+            out.print(a, "{s}/{s} (default wire {s}, base {s})\n", .{ p.name, p.default_model, config.wireName(p.wire), p.base_url }) catch {};
             continue;
         }
         for (p.models) |m| {
             var buf: [64]u8 = undefined;
             const ctx = util.humanTokens(&buf, m.context_window);
-            out.print(gpa, "{s}/{s}\tctx {s}\tmax_out {d}{s}\n", .{ p.name, m.id, ctx, m.max_output, if (m.reasoning) "\treasoning" else "" }) catch {};
+            out.print(a, "{s}/{s}\tctx {s}\tmax_out {d}{s}\n", .{ p.name, m.id, ctx, m.max_output, if (m.reasoning) "\treasoning" else "" }) catch {};
+        }
+    }
+    const agent_dir = config.resolveAgentDir(a, io, env, o.agent_dir) catch "";
+    if (agent_dir.len > 0) {
+        const cfg = config.loadConfigFile(a, io, agent_dir);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = cfg.providers.iterator();
+        while (it.next()) |e| {
+            if (config.preset(e.key_ptr.*) != null) continue;
+            names.append(a, e.key_ptr.*) catch {};
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        for (names.items) |name| {
+            const c = cfg.providers.get(name) orelse continue;
+            const model = if (c.model.len > 0) c.model else "?";
+            out.print(a, "{s}/{s}\tctx {d}\tmax_out {d}\twire {s}\tbase {s}{s}\n", .{
+                name,                                                    model,
+                if (c.context_window > 0) c.context_window else 128_000, if (c.max_output > 0) c.max_output else 16_384,
+                config.wireName(c.wire orelse .completions),             c.base_url,
+                if (c.reasoning orelse true) "\treasoning" else "",
+            }) catch {};
         }
     }
     stdout(io, out.items);
@@ -1414,6 +1963,7 @@ pub fn run(init: std.process.Init) u8 {
     const arena = init.arena.allocator();
     const args = init.minimal.args.toSlice(arena) catch return 1;
     if (args.len > 1 and std.mem.eql(u8, args[1], "__sandbox")) return sandbox_mod.helperMain(arena, io, args[2..]);
+    term.consoleInit();
     const argv = if (args.len > 1) args[1..] else args[0..0];
     const parsed = parseArgs(arena, argv) catch |e| {
         eprint(io, "jig: {s}\n", .{@errorName(e)});
@@ -1436,7 +1986,7 @@ pub fn run(init: std.process.Init) u8 {
             eprint(io, "jig {s}\n", .{version});
             return 0;
         },
-        .list_models => return cmdListModels(io, arena),
+        .list_models => return cmdListModels(io, arena, env, o),
         .auth => return cmdAuth(o, arena, io, env),
         .doctor => return cmdDoctor(o, arena, io, env),
         .mcp => return cmdMcp(o, arena, io, env),
@@ -1458,11 +2008,9 @@ pub fn run(init: std.process.Init) u8 {
 }
 
 fn isTty() bool {
-    if (builtin.target.os.tag == .windows) return false;
-    return std.c.isatty(0) == 1 and std.c.isatty(1) == 1;
+    return term.stdinIsTty() and term.stdoutIsTty();
 }
 
 fn stdinIsTty() bool {
-    if (builtin.target.os.tag == .windows) return false;
-    return std.c.isatty(0) == 1;
+    return term.stdinIsTty();
 }

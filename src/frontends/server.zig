@@ -15,6 +15,7 @@ const config = @import("../provider/config.zig");
 const agent_mod = @import("../agent/agent.zig");
 const provider = @import("../provider/provider.zig");
 const policy_mod = @import("../coding/policy.zig");
+const sandbox_mod = @import("../coding/sandbox.zig");
 const session_mod = @import("../agent/session.zig");
 const host_mod = @import("../agent/host.zig");
 const version = @import("build_options").version;
@@ -95,6 +96,19 @@ const EventLog = struct {
     }
 };
 
+const Metrics = struct {
+    turns: std.atomic.Value(u64) = .init(0),
+    tool_calls: std.atomic.Value(u64) = .init(0),
+    tokens_in: std.atomic.Value(u64) = .init(0),
+    tokens_out: std.atomic.Value(u64) = .init(0),
+    cache_read: std.atomic.Value(u64) = .init(0),
+    cost_micros: std.atomic.Value(u64) = .init(0),
+};
+
+fn addCounter(atom: *std.atomic.Value(u64), v: i64) void {
+    if (v > 0) _ = atom.fetchAdd(@intCast(v), .monotonic);
+}
+
 const Server = struct {
     gpa: Allocator,
     io: Io,
@@ -114,8 +128,9 @@ const Server = struct {
     /// Sessions removed from the map but kept alive until process exit, so
     /// any in-flight SSE readers never touch freed memory.
     retired: std.ArrayList(*LiveSession) = .empty,
-    perm_seq: u64 = 1,
     exposed: bool = false,
+    started_ms: i64 = 0,
+    metrics: Metrics = .{},
 };
 
 const LiveSession = struct {
@@ -142,7 +157,6 @@ const LiveSession = struct {
             .on_turn_end = onTurnEnd,
             .on_agent_end = onAgentEnd,
             .on_status = onStatus,
-            .on_permission = onPermission,
         };
     }
 
@@ -162,6 +176,7 @@ const LiveSession = struct {
     }
     fn onToolStart(ctx: ?*anyopaque, id: []const u8, name: []const u8, input: json.Value) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
+        _ = self.srv.metrics.tool_calls.fetchAdd(1, .monotonic);
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -176,6 +191,14 @@ const LiveSession = struct {
     }
     fn onTurnEnd(ctx: ?*anyopaque, res: *const provider.Response) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
+        _ = self.srv.metrics.turns.fetchAdd(1, .monotonic);
+        addCounter(&self.srv.metrics.tokens_in, res.tokens_in);
+        addCounter(&self.srv.metrics.tokens_out, res.tokens_out);
+        addCounter(&self.srv.metrics.cache_read, res.cache_read);
+        if (res.cost_usd > 0 and std.math.isFinite(res.cost_usd)) {
+            const micros: u64 = @intFromFloat(@round(@min(res.cost_usd, 1e12) * 1_000_000.0));
+            _ = self.srv.metrics.cost_micros.fetchAdd(micros, .monotonic);
+        }
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -195,36 +218,18 @@ const LiveSession = struct {
         const a = tmp.allocator();
         _ = self.log.publish(a, events.status(a, s) catch return);
     }
-    fn onPermission(ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool {
-        const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
-        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const args = json.stringify(a, input) catch "";
-        self.srv.mutex.lockUncancelable(self.io);
-        const pid = self.srv.perm_seq;
-        self.srv.perm_seq += 1;
-        self.srv.mutex.unlock(self.io);
-        self.host.armPermission(pid, tool, "", args);
-        _ = self.log.publish(a, events.permission(a, pid, tool, input) catch {
-            self.host.denyPendingPermission();
-            return false;
-        });
-        return self.host.waitPermission();
-    }
-
     fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
         const self: *LiveSession = @ptrCast(@alignCast(ctx.?));
         self.sess.addChangeWithId(ch, self.agent.messageCount(), self.agent.lastMessageId(), self.agent.lastChangeId());
     }
 
-    fn startPrompt(self: *LiveSession, text: []const u8, images: []const provider.ImageAttachment) bool {
+    fn startPrompt(self: *LiveSession, text: []const u8, images: []const provider.ImageAttachment) host_mod.SubmitOutcome {
         if (self.sess.messages.items.len == 0) {
             const sa = self.sess.arena.allocator();
             const t = util.firstLine(std.mem.trim(u8, text, " \t\r\n"), 72);
             if (t.len > 0) self.sess.title = sa.dupe(u8, t) catch self.sess.title;
         }
-        return self.host.submit(.{ .text = text, .images = images }) == .started;
+        return self.host.submit(.{ .text = text, .images = images });
     }
 
     fn isRunning(self: *LiveSession) bool {
@@ -233,10 +238,6 @@ const LiveSession = struct {
 
     fn stopTurn(self: *LiveSession) void {
         self.host.stopTurn();
-    }
-
-    fn answerPermission(self: *LiveSession, id: u64, allow: bool) bool {
-        return self.host.resolvePermission(id, allow);
     }
 
     fn deinit(self: *LiveSession) void {
@@ -248,14 +249,14 @@ const LiveSession = struct {
     }
 };
 
-fn childEnvBuild(a: Allocator, base: *const std.process.Environ.Map, agent_dir: []const u8, cwd: []const u8) !std.process.Environ.Map {
+fn childEnvBuild(a: Allocator, base: *const std.process.Environ.Map, cfg: config.ConfigFile, agent_dir: []const u8, cwd: []const u8) !std.process.Environ.Map {
     var env = try base.clone(a);
     try env.put("AI_AGENT", "jig");
     try env.put("JIG_WORKSPACE", cwd);
     try env.put("JIG_AGENT_DIR", agent_dir);
     try env.put("PAGER", "cat");
     try env.put("GIT_PAGER", "cat");
-    for ([_][]const u8{ "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "GROQ_API_KEY" }) |n| _ = env.swapRemove(n);
+    config.stripProviderEnv(&env, cfg);
     return env;
 }
 
@@ -268,6 +269,7 @@ const CreateSessionOpts = struct {
     system_prompt: []const u8 = "",
     goal: []const u8 = "",
     max_turns: u32 = 0,
+    max_cost: f64 = 0,
 };
 
 fn trimTrailingSep(p: []const u8) []const u8 {
@@ -314,6 +316,9 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     if (opts.max_turns > 0) {
         settings.max_turns = @min(opts.max_turns, 500);
     }
+    if (opts.max_cost > 0) {
+        settings.max_cost = opts.max_cost;
+    }
 
     var model = srv.base_model;
     if (opts.model.len > 0) {
@@ -346,7 +351,7 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
         .settings = settings,
         .model = model,
         .session = sess,
-        .allow_queue = false,
+        .allow_queue = true,
     }) catch |e| {
         sess.deinit();
         return e;
@@ -383,8 +388,21 @@ fn respond(request: *http.Server.Request, status: u16, ct: []const u8, body: []c
     request.respond(body, .{
         .status = @fromBackingInt(@intCast(status)),
         .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = ct }},
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = ct },
+            .{ .name = "cache-control", .value = "no-store" },
+            .{ .name = "x-content-type-options", .value = "nosniff" },
+            .{ .name = "referrer-policy", .value = "no-referrer" },
+            .{ .name = "x-frame-options", .value = "DENY" },
+        },
     }) catch {};
+}
+
+fn secureEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
 }
 
 fn respondJson(request: *http.Server.Request, a: Allocator, status: u16, v: json.Value) void {
@@ -450,6 +468,47 @@ fn queryParam(query: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+fn percentDecode(a: Allocator, s: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            const h = std.fmt.charToDigit(s[i + 1], 16) catch {
+                out.append(a, s[i]) catch {};
+                continue;
+            };
+            const l = std.fmt.charToDigit(s[i + 2], 16) catch {
+                out.append(a, s[i]) catch {};
+                continue;
+            };
+            out.append(a, @intCast(h * 16 + l)) catch {};
+            i += 2;
+        } else if (s[i] == '+') {
+            out.append(a, ' ') catch {};
+        } else {
+            out.append(a, s[i]) catch {};
+        }
+    }
+    return out.toOwnedSlice(a) catch "";
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var ok = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 fn authorized(srv: *Server, req: Req) bool {
     if (srv.token.len == 0) return true;
     // The Web UI shell and liveness probe are public; every other API route
@@ -457,9 +516,13 @@ fn authorized(srv: *Server, req: Req) bool {
     if (std.mem.eql(u8, req.path, "/api/health") or std.mem.eql(u8, req.path, "/") or std.mem.eql(u8, req.path, "/index.html")) return true;
     if (std.mem.startsWith(u8, req.authorization, "Bearer ")) {
         const tok = req.authorization[7..];
-        if (std.mem.eql(u8, tok, srv.token)) return true;
+        if (secureEql(tok, srv.token)) return true;
     }
-    if (queryParam(req.query, "token")) |t| if (std.mem.eql(u8, t, srv.token)) return true;
+    // Query-string tokens are accepted only for safe read/download requests
+    // (EventSource and export links cannot set Authorization headers).
+    if (req.method == .GET or req.method == .HEAD) {
+        if (queryParam(req.query, "token")) |t| if (secureEql(t, srv.token)) return true;
+    }
     return false;
 }
 
@@ -479,6 +542,7 @@ fn sessionJson(s: *LiveSession, a: Allocator) !json.Value {
         .mode = @tagName(s.agent.mode),
         .effort = s.agent.settings.effort,
         .running = s.isRunning(),
+        .queued = s.host.hasQueued(),
         .messages = s.agent.messages.items.len,
         .updated_ns = s.sess.updated_ns,
         .last_seq = s.log.lastSeq(),
@@ -506,8 +570,12 @@ fn routePrompt(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: 
     }
     if (text.len == 0 and imgs.items.len == 0) return respondErr(request, a, 400, "text is required");
     const after_seq = s.log.lastSeq();
-    if (!s.startPrompt(text, imgs.items)) return respondErr(request, a, 409, "a turn is already running on this session");
-    respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id, .after_seq = after_seq }) catch return);
+    switch (s.startPrompt(text, imgs.items)) {
+        .started => respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id, .after_seq = after_seq }) catch return),
+        .queued => respondJson(request, a, 202, json.object(a, .{ .ok = true, .queued = true, .id = s.id, .after_seq = after_seq }) catch return),
+        .busy => respondErr(request, a, 409, "a turn is running and a follow-up is already queued"),
+        .failed => respondErr(request, a, 500, "cannot start turn"),
+    }
 }
 
 fn routeEvents(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: Allocator, req: Req) void {
@@ -522,6 +590,8 @@ fn routeEvents(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: 
             .{ .name = "content-type", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-cache" },
             .{ .name = "connection", .value = "keep-alive" },
+            .{ .name = "x-content-type-options", .value = "nosniff" },
+            .{ .name = "referrer-policy", .value = "no-referrer" },
         },
     } }) catch return;
     bw.writer.writeAll(": jig event stream\n\n") catch return;
@@ -557,10 +627,87 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
         return respond(request, 200, "text/html; charset=utf-8", web_ui);
     }
     if (std.mem.eql(u8, path, "/api/health")) {
+        var live_count: usize = 0;
+        var running_count: usize = 0;
+        var queued_count: usize = 0;
         srv.mutex.lockUncancelable(srv.io);
-        const live_count = srv.sessions.count();
+        live_count = srv.sessions.count();
+        var hit = srv.sessions.valueIterator();
+        while (hit.next()) |ls_ptr| {
+            const ls = ls_ptr.*;
+            if (ls.isRunning()) running_count += 1;
+            if (ls.host.hasQueued()) queued_count += 1;
+        }
         srv.mutex.unlock(srv.io);
-        return respondJson(request, a, 200, json.object(a, .{ .ok = true, .version = version, .sessions = live_count }) catch return);
+        return respondJson(request, a, 200, json.object(a, .{ .ok = true, .version = version, .sessions = live_count, .running = running_count, .queued = queued_count }) catch return);
+    }
+    if (std.mem.eql(u8, path, "/api/metrics")) {
+        var live_count: usize = 0;
+        var running_count: usize = 0;
+        var queued_count: usize = 0;
+        var retired_count: usize = 0;
+        var events_total: u64 = 0;
+        srv.mutex.lockUncancelable(srv.io);
+        live_count = srv.sessions.count();
+        retired_count = srv.retired.items.len;
+        var mit = srv.sessions.valueIterator();
+        while (mit.next()) |ls_ptr| {
+            const ls = ls_ptr.*;
+            if (ls.isRunning()) running_count += 1;
+            if (ls.host.hasQueued()) queued_count += 1;
+            events_total += ls.log.lastSeq();
+        }
+        srv.mutex.unlock(srv.io);
+        const uptime: i64 = @max(@divTrunc(nowMs(srv.io) - srv.started_ms, 1000), 0);
+        const m_turns = srv.metrics.turns.load(.monotonic);
+        const m_tools = srv.metrics.tool_calls.load(.monotonic);
+        const m_tin = srv.metrics.tokens_in.load(.monotonic);
+        const m_tout = srv.metrics.tokens_out.load(.monotonic);
+        const m_cache = srv.metrics.cache_read.load(.monotonic);
+        const m_cost_usd: f64 = @as(f64, @floatFromInt(srv.metrics.cost_micros.load(.monotonic))) / 1_000_000.0;
+        const text = a.print(
+            \\# HELP jig_info Build information.
+            \\# TYPE jig_info gauge
+            \\jig_info{{version="{s}"}} 1
+            \\# HELP jig_sessions Live sessions.
+            \\# TYPE jig_sessions gauge
+            \\jig_sessions {d}
+            \\# HELP jig_sessions_running Live sessions with a running turn.
+            \\# TYPE jig_sessions_running gauge
+            \\jig_sessions_running {d}
+            \\# HELP jig_sessions_queued Live sessions with a queued follow-up.
+            \\# TYPE jig_sessions_queued gauge
+            \\jig_sessions_queued {d}
+            \\# HELP jig_retired_sessions Sessions retired from the live map.
+            \\# TYPE jig_retired_sessions gauge
+            \\jig_retired_sessions {d}
+            \\# HELP jig_events_total Total SSE events published by live sessions.
+            \\# TYPE jig_events_total counter
+            \\jig_events_total {d}
+            \\# HELP jig_turns_total Total model turns completed.
+            \\# TYPE jig_turns_total counter
+            \\jig_turns_total {d}
+            \\# HELP jig_tool_calls_total Total tool calls started.
+            \\# TYPE jig_tool_calls_total counter
+            \\jig_tool_calls_total {d}
+            \\# HELP jig_tokens_input_total Total input tokens reported by providers.
+            \\# TYPE jig_tokens_input_total counter
+            \\jig_tokens_input_total {d}
+            \\# HELP jig_tokens_output_total Total output tokens reported by providers.
+            \\# TYPE jig_tokens_output_total counter
+            \\jig_tokens_output_total {d}
+            \\# HELP jig_tokens_cache_read_total Total cached input tokens reported by providers.
+            \\# TYPE jig_tokens_cache_read_total counter
+            \\jig_tokens_cache_read_total {d}
+            \\# HELP jig_cost_usd_total Total model cost reported by providers in USD.
+            \\# TYPE jig_cost_usd_total counter
+            \\jig_cost_usd_total {d:.6}
+            \\# HELP jig_uptime_seconds Server uptime in seconds.
+            \\# TYPE jig_uptime_seconds gauge
+            \\jig_uptime_seconds {d}
+            \\
+        , .{ version, live_count, running_count, queued_count, retired_count, events_total, m_turns, m_tools, m_tin, m_tout, m_cache, m_cost_usd, uptime }) catch return respondErr(request, a, 500, "out of memory");
+        return respond(request, 200, "text/plain; version=0.0.4; charset=utf-8", text);
     }
     if (std.mem.eql(u8, path, "/api/models")) {
         var list = json.emptyArray(a);
@@ -585,6 +732,25 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                 json.push(&list, item) catch continue;
             }
         }
+        var cit = srv.cfg_file.providers.iterator();
+        while (cit.next()) |e| {
+            const name = e.key_ptr.*;
+            if (config.preset(name) != null) continue;
+            const c = e.value_ptr.*;
+            const model_id = if (c.model.len > 0) c.model else "default";
+            const ref = a.print("{s}/{s}", .{ name, model_id }) catch continue;
+            const has_env = c.env.len > 0 and util.trimSpace(util.getenv(srv.env, c.env)).len > 0;
+            const item = json.object(a, .{
+                .ref = ref,
+                .provider = name,
+                .id = model_id,
+                .context_window = if (c.context_window > 0) c.context_window else 128_000,
+                .max_output = if (c.max_output > 0) c.max_output else 16_384,
+                .reasoning = c.reasoning orelse true,
+                .configured = srv.auth_store.get(name) != null or c.api_key.len > 0 or has_env,
+            }) catch continue;
+            json.push(&list, item) catch continue;
+        }
         return respondJson(request, a, 200, json.object(a, .{
             .current = .{ .provider = srv.base_model.provider, .id = srv.base_model.id, .ref = srv.base_model.ref(a) catch "" },
             .models = list,
@@ -592,12 +758,31 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
     }
     if (std.mem.eql(u8, path, "/api/sessions")) {
         if (req.method == .GET) {
+            const q_raw = queryParam(req.query, "q") orelse "";
+            const q = if (q_raw.len > 0) percentDecode(a, q_raw) else "";
+            var snippets: std.StringHashMapUnmanaged([]const u8) = .empty;
+            if (q.len > 0) {
+                for (session_mod.search(a, srv.io, srv.agent_dir, q)) |hit| {
+                    snippets.put(a, hit.info.id, hit.snippet) catch {};
+                }
+            }
             var list = json.emptyArray(a);
             // Live sessions first.
             srv.mutex.lockUncancelable(srv.io);
             var it = srv.sessions.iterator();
             while (it.next()) |e| {
-                json.push(&list, sessionJson(e.value_ptr.*, a) catch continue) catch continue;
+                const ls = e.value_ptr.*;
+                if (q.len > 0) {
+                    const matched = snippets.contains(ls.id) or containsIgnoreCase(ls.id, q) or containsIgnoreCase(ls.sess.title, q) or containsIgnoreCase(ls.cwd, q);
+                    if (!matched) continue;
+                }
+                var item = sessionJson(ls, a) catch continue;
+                if (q.len > 0) {
+                    if (snippets.get(ls.id)) |sn| if (sn.len > 0) {
+                        item.object.put(a, "snippet", .{ .string = sn }) catch {};
+                    };
+                }
+                json.push(&list, item) catch continue;
             }
             srv.mutex.unlock(srv.io);
             // Saved sessions not live.
@@ -610,7 +795,8 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                     }
                 }
                 if (live) continue;
-                json.push(&list, json.object(a, .{
+                if (q.len > 0 and !snippets.contains(inf.id)) continue;
+                var item = json.object(a, .{
                     .id = inf.id,
                     .title = inf.title,
                     .cwd = inf.cwd,
@@ -618,13 +804,21 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                     .running = false,
                     .messages = inf.message_count,
                     .updated_ns = inf.updated_ns,
-                }) catch continue) catch continue;
+                }) catch continue;
+                if (q.len > 0) {
+                    if (snippets.get(inf.id)) |sn| if (sn.len > 0) {
+                        item.object.put(a, "snippet", .{ .string = sn }) catch {};
+                    };
+                }
+                json.push(&list, item) catch continue;
             }
             return respondJson(request, a, 200, json.object(a, .{ .sessions = list }) catch return);
         }
         if (req.method == .POST) {
             const v = if (req.body.len > 0) (json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON")) else json.emptyObject();
             const mt_raw = json.intOr(v, "max_turns", 0);
+            const mc_raw = json.float(v, "max_cost");
+            if (mc_raw < 0 or std.math.isNan(mc_raw) or std.math.isInf(mc_raw)) return respondErr(request, a, 400, "max_cost must be a non-negative number");
             const eff = blk: {
                 const e = json.str(v, "effort");
                 break :blk if (e.len > 0) e else json.str(v, "thinking");
@@ -638,6 +832,7 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                 .system_prompt = json.str(v, "system_prompt"),
                 .goal = json.str(v, "goal"),
                 .max_turns = if (mt_raw > 0) @intCast(@min(mt_raw, 500)) else 0,
+                .max_cost = mc_raw,
             }) catch |e| switch (e) {
                 error.WorkspaceForbidden => return respondErr(request, a, 403, "cwd outside workspace root"),
                 error.InvalidMode => return respondErr(request, a, 400, "invalid permission mode"),
@@ -662,7 +857,7 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
         const action = if (slash) |i| rest[i + 1 ..] else "";
         const s = findLive(srv, sid) orelse {
             // A saved session can be opened by prompting/reading: auto-load it.
-            if ((req.method == .POST or req.method == .GET) and (std.mem.eql(u8, action, "prompt") or std.mem.eql(u8, action, "events") or action.len == 0)) {
+            if ((req.method == .POST or req.method == .GET) and (std.mem.eql(u8, action, "prompt") or std.mem.eql(u8, action, "events") or std.mem.eql(u8, action, "export") or std.mem.eql(u8, action, "title") or action.len == 0)) {
                 const loaded = createLiveSession(srv, .{ .session_id = sid }) catch return respondErr(request, a, 404, "session not found");
                 srv.mutex.lockUncancelable(srv.io);
                 srv.sessions.put(srv.gpa, loaded.id, loaded) catch {
@@ -707,12 +902,20 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             s.stopTurn();
             return respondJson(request, a, 200, json.object(a, .{ .ok = true }) catch return);
         }
-        if (std.mem.eql(u8, action, "permission")) {
+        if (std.mem.eql(u8, action, "export")) {
+            if (req.method != .GET) return respondErr(request, a, 405, "GET required");
+            const md = session_mod.exportMarkdown(a, s.agent.messages.items) catch return respondErr(request, a, 500, "out of memory");
+            return respond(request, 200, "text/markdown; charset=utf-8", md);
+        }
+        if (std.mem.eql(u8, action, "title")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
-            const allow = json.boolOr(v, "allow", false);
-            const id: u64 = @intCast(@max(json.intOr(v, "id", 0), 0));
-            const ok = s.answerPermission(id, allow);
-            return respondJson(request, a, 200, json.object(a, .{ .ok = ok }) catch return);
+            const raw_title = std.mem.trim(u8, json.str(v, "title"), " \t\r\n");
+            if (raw_title.len == 0) return respondErr(request, a, 400, "title is required");
+            if (raw_title.len > 200) return respondErr(request, a, 400, "title is too long (max 200 bytes)");
+            s.sess.title = s.arena.allocator().dupe(u8, raw_title) catch return respondErr(request, a, 500, "out of memory");
+            s.sess.save() catch {};
+            return respondJson(request, a, 200, json.object(a, .{ .ok = true, .title = s.sess.title }) catch return);
         }
         if (std.mem.eql(u8, action, "mode")) {
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
@@ -863,8 +1066,10 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .effort = if (o.thinking.len > 0) o.thinking else "high",
         .api_key = o.api_key,
         .base_url = o.base_url,
+        .wire = o.wire,
         .mode = mode_str,
-        .sandbox = o.sandbox,
+        .sandbox = sandbox_mod.defaultForMode(mode_str, o.sandbox),
+        .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
         .no_skills = o.no_skills,
         .no_session = false,
@@ -872,6 +1077,8 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .max_turns = o.max_turns,
         .subagents = o.subagents,
         .web_tools = o.web_tools,
+        .browser_tools = o.browser_tools,
+        .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,
     };
     const resolved = config.resolveModel(a, env, &auth, cfg_file, settings) catch return 1;
@@ -880,7 +1087,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         return 1;
     }
     const child_env = a.create(std.process.Environ.Map) catch return 1;
-    child_env.* = childEnvBuild(a, env, agent_dir, cwd) catch return 1;
+    child_env.* = childEnvBuild(a, env, cfg_file, agent_dir, cwd) catch return 1;
 
     const raw_ws_root = if (o.serve_workspace_root.len > 0) o.serve_workspace_root else util.trimSpace(util.getenv(env, "JIG_WORKSPACE_ROOT"));
     const ws_root = if (raw_ws_root.len > 0)
@@ -901,6 +1108,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .child_env = child_env,
         .auth_store = auth,
         .cfg_file = cfg_file,
+        .started_ms = nowMs(io),
     };
     const host_in: []const u8 = o.serve_host;
     const exposed = host_in.len > 0 and !isLoopbackHost(host_in);
@@ -934,7 +1142,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     else
         std.mem.print(&msg_buf, "jig serve listening on http://{s}:{d}/\n", .{ shown_host, port }) catch "jig serve listening\n";
     _ = std.Io.File.stdout().writeStreamingAll(io, msg) catch {};
-    _ = std.Io.File.stdout().writeStreamingAll(io, "API: GET /api/health · /api/models · /api/sessions · POST /api/sessions/:id/prompt · GET /api/sessions/:id/events (SSE)\n") catch {};
+    _ = std.Io.File.stdout().writeStreamingAll(io, "API: GET /api/health · /api/metrics · /api/models · /api/sessions · POST /api/sessions/:id/prompt · GET /api/sessions/:id/events (SSE)\n") catch {};
 
     while (true) {
         const stream = listener.accept(io) catch |e| switch (e) {

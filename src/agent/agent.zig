@@ -18,10 +18,15 @@ const sandbox_mod = @import("../coding/sandbox.zig");
 const audit_mod = @import("../coding/audit.zig");
 const redact_mod = @import("../support/redact.zig");
 const hooks_mod = @import("../coding/hooks.zig");
+const lsp_mod = @import("../coding/lsp.zig");
+const plugins_mod = @import("../coding/plugins.zig");
+const browser_mod = @import("../coding/browser.zig");
+const codemode_mod = @import("../coding/codemode.zig");
 const platform = @import("../support/platform.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
 
 const eql = std.mem.eql;
+const max_subagent_depth: u8 = 2;
 
 pub const Observer = struct {
     ctx: ?*anyopaque = null,
@@ -36,8 +41,6 @@ pub const Observer = struct {
     on_steps: ?*const fn (ctx: ?*anyopaque, steps: json.Value) void = null,
     /// Called after a successful update_focus tool call with the raw focus phrase.
     on_focus: ?*const fn (ctx: ?*anyopaque, focus: []const u8) void = null,
-    /// Interactive approval: return true to allow an `ask` decision.
-    on_permission: ?*const fn (ctx: ?*anyopaque, tool: []const u8, input: json.Value) bool = null,
 
     fn text(self: Observer, s: []const u8) void {
         if (self.on_text) |f| f(self.ctx, s);
@@ -103,13 +106,21 @@ pub const Agent = struct {
     goal: []const u8 = "",
     self_exe: []const u8 = "",
     sandbox_mode: sandbox_mod.Mode = .off,
+    sandbox_net: sandbox_mod.Net = .auto,
     depth: u8 = 0,
     audit: ?*audit_mod.Log = null,
     hooks: hooks_mod.Hooks,
     policy_rules: policy_mod.RuleSet,
+    lsp: lsp_mod.Manager,
+    plugins: plugins_mod.Manager,
+    browser: browser_mod.Manager,
+    codemode: codemode_mod.Manager,
     bg_jobs: std.StringHashMapUnmanaged(BgJob) = .empty,
     bg_seq: u32 = 0,
     bg_started: bool = false,
+    bg_tasks: std.StringHashMapUnmanaged(BgTask) = .empty,
+    bg_task_seq: u32 = 0,
+    bg_tasks_started: bool = false,
     mode: policy_mod.Mode = .auto,
     usage_in: i64 = 0,
     usage_out: i64 = 0,
@@ -143,6 +154,7 @@ pub const Agent = struct {
         const aa = arena.allocator();
         const cwd = try util.canonicalPath(aa, opts.io, opts.env, opts.cwd, opts.cwd);
         const agent_dir = try aa.dupe(u8, opts.agent_dir);
+        const session_id = util.newId(aa, opts.io, "s") catch "s";
         self.* = .{
             .gpa = opts.gpa,
             .io = opts.io,
@@ -157,19 +169,29 @@ pub const Agent = struct {
             .mcp = mcp.Manager.init(opts.gpa, opts.io),
             .http = http_mod.Http.init(opts.io, opts.gpa),
             .cancel = cancel,
-            .session_id = util.newId(aa, opts.io, "s") catch "s",
+            .session_id = session_id,
             .hooks = hooks_mod.Hooks.init(opts.gpa),
             .policy_rules = policy_mod.RuleSet.init(opts.gpa),
+            .lsp = lsp_mod.Manager.init(opts.gpa, opts.io),
+            .plugins = plugins_mod.Manager.init(opts.gpa, opts.io),
+            .browser = browser_mod.Manager.init(opts.gpa, opts.io),
+            .codemode = codemode_mod.Manager.init(opts.gpa, opts.io),
         };
         errdefer {
             self.mcp.deinit();
             self.skills.deinit();
             self.hooks.deinit();
             self.policy_rules.deinit();
+            self.lsp.deinit();
+            self.plugins.deinit();
+            self.browser.deinit();
+            self.codemode.deinit();
         }
         const aa2 = self.arena.allocator();
-        self.mode = policy_mod.parseMode(opts.settings.mode) orelse .auto;
+        self.mode = policy_mod.parseMode(opts.settings.mode) orelse return error.InvalidPermissionMode;
         self.sandbox_mode = sandbox_mod.parseMode(opts.settings.sandbox);
+        const net_raw = if (opts.settings.sandbox_net.len > 0) opts.settings.sandbox_net else util.trimSpace(util.getenv(opts.env, "JIG_SANDBOX_NET"));
+        self.sandbox_net = sandbox_mod.parseNet(net_raw);
         self.http.loadEnvProxies(opts.env);
         if (std.fmt.parseInt(u32, util.trimSpace(util.getenv(opts.env, "JIG_CONNECT_TIMEOUT_MS")), 10)) |v| {
             self.settings.connect_timeout_ms = v;
@@ -190,6 +212,10 @@ pub const Agent = struct {
         if (!opts.settings.no_skills) self.skills.load(opts.io, agent_dir, cwd);
         self.hooks.loadWithTrust(opts.io, opts.env, agent_dir, cwd, opts.settings.hook_allow_project);
         self.policy_rules.load(opts.io, agent_dir, cwd, self.hooks.project_trust_status == .trusted or opts.settings.hook_allow_project);
+        self.lsp.load(opts.io, agent_dir);
+        if (!opts.settings.no_plugins) self.plugins.load(opts.env, opts.child_env, agent_dir, cwd);
+        self.mcp.sampler_ctx = self;
+        self.mcp.sampler = mcpSampling;
         if (!opts.settings.no_mcp) {
             self.mcp.load(opts.io, aa2, agent_dir, cwd);
             self.mcp.connectDirect(self.mcp.arena.allocator(), cwd, opts.child_env);
@@ -221,12 +247,28 @@ pub const Agent = struct {
             }
             self.bg_jobs.deinit(self.gpa);
         }
+        {
+            var it_t = self.bg_tasks.iterator();
+            while (it_t.next()) |e| e.value_ptr.state.cancel.cancel();
+            var it_t2 = self.bg_tasks.iterator();
+            while (it_t2.next()) |e| {
+                const bt = e.value_ptr;
+                if (bt.thread) |th| th.join();
+                bt.state.arena.deinit();
+                self.gpa.destroy(bt.state);
+            }
+            self.bg_tasks.deinit(self.gpa);
+        }
         if (self.audit) |au| au.deinit();
         self.mcp.deinit();
         self.http.deinit();
         self.skills.deinit();
         self.hooks.deinit();
         self.policy_rules.deinit();
+        self.lsp.deinit();
+        self.plugins.deinit();
+        self.browser.deinit();
+        self.codemode.deinit();
         self.arena.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -333,15 +375,38 @@ pub const Agent = struct {
         }
         const mt = try self.mcp.toolSchemas(a);
         try list.appendSlice(a, mt);
-        if (self.settings.subagents and self.depth == 0) {
+        if (self.mcp.hasResources()) {
+            try list.appendSlice(a, try mcp.Manager.resourceSchemas(a));
+        }
+        if (self.mcp.hasPrompts()) {
+            try list.appendSlice(a, try mcp.Manager.promptSchemas(a));
+        }
+        if (self.settings.subagents and self.depth < max_subagent_depth) {
             try list.append(a, json.parse(a, task_schema) catch return error.OutOfMemory);
         }
         if (self.bg_started) {
             try list.append(a, json.parse(a, bg_output_schema) catch return error.OutOfMemory);
             try list.append(a, json.parse(a, bg_kill_schema) catch return error.OutOfMemory);
         }
+        if (self.bg_tasks_started) {
+            try list.append(a, json.parse(a, task_output_schema) catch return error.OutOfMemory);
+            try list.append(a, json.parse(a, task_kill_schema) catch return error.OutOfMemory);
+        }
         if (self.settings.web_tools) {
             try list.append(a, json.parse(a, web_fetch_schema) catch return error.OutOfMemory);
+            try list.append(a, json.parse(a, web_search_schema) catch return error.OutOfMemory);
+        }
+        if (self.lsp.hasServers()) {
+            try list.append(a, json.parse(a, lsp_diagnostics_schema) catch return error.OutOfMemory);
+        }
+        if (self.plugins.hasTools()) {
+            try list.appendSlice(a, try self.plugins.toolSchemas(a));
+        }
+        if (self.settings.browser_tools) {
+            try list.append(a, json.parse(a, browser_schema) catch return error.OutOfMemory);
+        }
+        if (self.settings.codemode) {
+            try list.append(a, json.parse(a, codemode_schema) catch return error.OutOfMemory);
         }
         if (self.extra_tools) |f| {
             const extra = try f(self.extra_ctx, a);
@@ -366,19 +431,10 @@ pub const Agent = struct {
     const AuthDecision = struct {
         allowed: bool,
         verdict: policy_mod.Verdict,
-        interactive_denied: bool = false,
-        non_interactive: bool = false,
     };
 
     fn authorize(self: *Agent, a: Allocator, name: []const u8, input: json.Value) AuthDecision {
-        if (eql(u8, name, "task") and self.settings.subagents and self.depth == 0) {
-            if (self.mode == .plan) {
-                const prof = json.str(input, "profile");
-                if (eql(u8, prof, "explore")) {
-                    return .{ .allowed = true, .verdict = .{ .decision = .allow, .source = .mode, .reason = "plan mode allows explore sub-agent" } };
-                }
-                return .{ .allowed = false, .verdict = .{ .decision = .deny, .source = .mode, .reason = "plan mode only allows explore sub-agents" } };
-            }
+        if (eql(u8, name, "task") and self.settings.subagents and self.depth < max_subagent_depth and !self.settings.read_only) {
             return .{ .allowed = true, .verdict = .{ .decision = .allow, .source = .mode, .reason = "sub-agent task allowed" } };
         }
         const v = policy_mod.evaluate(a, .{
@@ -390,18 +446,9 @@ pub const Agent = struct {
             .tool = name,
             .input = input,
             .rules = &self.policy_rules,
+            .read_only = self.settings.read_only,
         });
-        switch (v.decision) {
-            .allow => return .{ .allowed = true, .verdict = v },
-            .deny => return .{ .allowed = false, .verdict = v },
-            .ask => {
-                if (self.observer.on_permission) |f| {
-                    const ok = f(self.observer.ctx, name, input);
-                    return .{ .allowed = ok, .verdict = v, .interactive_denied = !ok };
-                }
-                return .{ .allowed = false, .verdict = v, .non_interactive = true };
-            },
-        }
+        return .{ .allowed = v.decision == .allow, .verdict = v };
     }
 
     pub const ToolOutcome = struct { content: []const u8, is_error: bool = false, trusted: bool = false };
@@ -413,8 +460,205 @@ pub const Agent = struct {
         done: bool = false,
     };
 
+    const BgTaskResult = struct {
+        final_text: []const u8 = "",
+        err: []const u8 = "",
+        steps: u32 = 0,
+        tokens_in: i64 = 0,
+        tokens_out: i64 = 0,
+        cost_usd: f64 = 0,
+    };
+
+    const BgTaskState = struct {
+        gpa: Allocator,
+        io: Io,
+        arena: std.heap.ArenaAllocator,
+        mutex: Io.Mutex = .init,
+        done: std.atomic.Value(bool) = .init(false),
+        cancel: Cancel = .{},
+        result: BgTaskResult = .{},
+    };
+
+    const BgTask = struct {
+        id: []const u8,
+        state: *BgTaskState,
+        thread: ?std.Thread = null,
+    };
+
+    const BgTaskCtx = struct {
+        state: *BgTaskState,
+        gpa: Allocator,
+        io: Io,
+        env: *const std.process.Environ.Map,
+        child_env: *const std.process.Environ.Map,
+        cwd: []const u8,
+        agent_dir: []const u8,
+        settings: config.Settings,
+        model: config.Model,
+        mode: []const u8,
+        depth: u8,
+        task: []const u8,
+        profile: []const u8,
+    };
+
+    fn bgTaskThread(ctx: *BgTaskCtx) void {
+        const st = ctx.state;
+        var res: BgTaskResult = .{};
+        {
+            var cs = ctx.settings;
+            cs.subagents = ctx.depth + 1 < max_subagent_depth;
+            cs.max_turns = @min(ctx.settings.max_turns, 30);
+            cs.no_session = true;
+            cs.mode = ctx.mode;
+            cs.read_only = eql(u8, ctx.profile, "explore");
+            if (Agent.init(.{
+                .gpa = ctx.gpa,
+                .io = ctx.io,
+                .env = ctx.env,
+                .child_env = ctx.child_env,
+                .cwd = ctx.cwd,
+                .agent_dir = ctx.agent_dir,
+                .settings = cs,
+                .model = ctx.model,
+            }, &st.cancel)) |child| {
+                defer child.deinit();
+                child.depth = ctx.depth + 1;
+                const r = child.runTurn(ctx.task);
+                const ra = st.arena.allocator();
+                res.final_text = ra.dupe(u8, r.final_text) catch "";
+                res.err = ra.dupe(u8, r.err) catch "";
+                res.steps = r.steps;
+                res.tokens_in = r.tokens_in;
+                res.tokens_out = r.tokens_out;
+                res.cost_usd = r.cost_usd;
+            } else |e| {
+                const ra = st.arena.allocator();
+                res.err = ra.print("cannot start sub-agent: {s}", .{@errorName(e)}) catch "cannot start sub-agent";
+            }
+        }
+        st.mutex.lockUncancelable(st.io);
+        st.result = res;
+        st.mutex.unlock(st.io);
+        st.done.store(true, .release);
+    }
+
+    fn startBackgroundTask(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const task = json.str(input, "task");
+        if (task.len == 0) return .{ .content = "task is required", .is_error = true };
+        const profile = if (json.str(input, "profile").len > 0) json.str(input, "profile") else "general";
+        if (eql(u8, json.str(input, "isolation"), "worktree")) {
+            return .{ .content = "worktree isolation is not supported for run_in_background tasks; run the worktree step separately or use foreground task", .is_error = true };
+        }
+        self.bg_task_seq += 1;
+        const id = a.print("task{d}", .{self.bg_task_seq}) catch return .{ .content = "out of memory", .is_error = true };
+        const st = self.gpa.create(BgTaskState) catch return .{ .content = "out of memory", .is_error = true };
+        st.* = .{ .gpa = self.gpa, .io = self.io, .arena = .init(self.gpa) };
+        const cleanup = struct {
+            fn fail(gpa: Allocator, state: *BgTaskState) void {
+                state.arena.deinit();
+                gpa.destroy(state);
+            }
+        };
+        const sa = st.arena.allocator();
+        const id_copy = sa.dupe(u8, id) catch {
+            cleanup.fail(self.gpa, st);
+            return .{ .content = "out of memory", .is_error = true };
+        };
+        const task_copy = sa.dupe(u8, task) catch {
+            cleanup.fail(self.gpa, st);
+            return .{ .content = "out of memory", .is_error = true };
+        };
+        const profile_copy = sa.dupe(u8, profile) catch {
+            cleanup.fail(self.gpa, st);
+            return .{ .content = "out of memory", .is_error = true };
+        };
+        const ctx = sa.create(BgTaskCtx) catch {
+            cleanup.fail(self.gpa, st);
+            return .{ .content = "out of memory", .is_error = true };
+        };
+        ctx.* = .{
+            .state = st,
+            .gpa = self.gpa,
+            .io = self.io,
+            .env = self.env,
+            .child_env = self.child_env,
+            .cwd = self.cwd,
+            .agent_dir = self.agent_dir,
+            .settings = self.settings,
+            .model = self.model,
+            .mode = @tagName(self.mode),
+            .depth = self.depth,
+            .task = task_copy,
+            .profile = profile_copy,
+        };
+        const thread = std.Thread.spawn(.{}, bgTaskThread, .{ctx}) catch |e| {
+            cleanup.fail(self.gpa, st);
+            return .{ .content = a.print("cannot start background sub-agent: {s}", .{@errorName(e)}) catch "cannot start background sub-agent", .is_error = true };
+        };
+        self.bg_tasks.put(self.gpa, id_copy, .{ .id = id_copy, .state = st, .thread = thread }) catch {
+            st.cancel.cancel();
+            thread.join();
+            cleanup.fail(self.gpa, st);
+            return .{ .content = "out of memory", .is_error = true };
+        };
+        self.bg_tasks_started = true;
+        return .{ .content = a.print("Started background sub-agent {s} (profile {s}): {s}. Use task_output with id {s} to check progress and task_kill to stop it.", .{ id_copy, profile_copy, util.firstLine(task, 80), id_copy }) catch "started background sub-agent" };
+    }
+
+    fn taskOutput(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const id = json.str(input, "id");
+        if (id.len == 0) return .{ .content = "id is required", .is_error = true };
+        const bt = self.bg_tasks.getPtr(id) orelse return .{ .content = "unknown background sub-agent id", .is_error = true };
+        const st = bt.state;
+        if (!st.done.load(.acquire)) {
+            return .{ .content = a.print("status: running\nbackground sub-agent {s} is still working; call task_output again later.", .{id}) catch "running" };
+        }
+        st.mutex.lockUncancelable(self.io);
+        const res = st.result;
+        const cancelled = st.cancel.requested();
+        st.mutex.unlock(self.io);
+        if (res.err.len > 0) {
+            const status = if (cancelled) "cancelled" else "failed";
+            if (res.final_text.len > 0) {
+                return .{ .content = a.print("status: {s}\nerror: {s}\npartial report:\n{s}", .{ status, res.err, res.final_text }) catch "background sub-agent failed", .is_error = true };
+            }
+            return .{ .content = a.print("status: {s}\nerror: {s}", .{ status, res.err }) catch "background sub-agent failed", .is_error = true };
+        }
+        return .{ .content = a.print("status: done ({d} steps, {d} in / {d} out tokens)\n{s}", .{ res.steps, res.tokens_in, res.tokens_out, res.final_text }) catch "done" };
+    }
+
+    fn taskKill(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const id = json.str(input, "id");
+        if (id.len == 0) return .{ .content = "id is required", .is_error = true };
+        const bt = self.bg_tasks.getPtr(id) orelse return .{ .content = "unknown background sub-agent id", .is_error = true };
+        bt.state.cancel.cancel();
+        if (bt.state.done.load(.acquire)) {
+            return .{ .content = a.print("Background sub-agent {s} had already finished.", .{id}) catch "finished" };
+        }
+        return .{ .content = a.print("Requested cancellation of background sub-agent {s}.", .{id}) catch "cancelled" };
+    }
+
+    const task_output_schema =
+        \\{"name":"task_output","description":"Read the status and final report of a background sub-agent started with task run_in_background.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}
+    ;
+    const task_kill_schema =
+        \\{"name":"task_kill","description":"Cancel a running background sub-agent started with task run_in_background.","input_schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}
+    ;
+
     const web_fetch_schema =
         \\{"name":"web_fetch","description":"Fetch an http(s) URL and return its readable text (HTML is converted to text; other text returned as-is). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","description":"max characters of returned text (default 20000)"}},"required":["url"]}}
+    ;
+    const web_search_schema =
+        \\{"name":"web_search","description":"Search the web and return ranked titles, URLs, and snippets. Uses JIG_SEARCH_URL when configured (a query-parameter prefix such as a self-hosted SearXNG endpoint) and DuckDuckGo HTML otherwise. Blocks private/loopback hosts by default and revalidates redirects.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"number of results (default 5, max 10)"}},"required":["query"]}}
+    ;
+    const lsp_diagnostics_schema =
+        \\{"name":"lsp_diagnostics","description":"Get language-server diagnostics (errors, warnings, hints) for a workspace file. Configured via <agent-dir>/lsp.json; diagnostics are also appended automatically after write/edit for matching files.","input_schema":{"type":"object","properties":{"path":{"type":"string","description":"file path relative to the workspace or absolute"}},"required":["path"]}}
+    ;
+    const codemode_schema =
+        \\{"name":"codemode","description":"Execute JavaScript in a sandboxed Node.js process to orchestrate jig tools in one program. Call `await tool(name, args)` inside the script; every nested tool call still goes through jig policy, hooks, and audit (codemode and task cannot be called recursively). Return a string or {content, isError}; console.log output is appended. Node --permission blocks filesystem and child_process access except the script file.","input_schema":{"type":"object","properties":{"code":{"type":"string","description":"JavaScript program body (top-level await allowed)"},"timeout_ms":{"type":"integer","description":"execution timeout in ms (1000-300000, default 60000)"}},"required":["code"]}}
+    ;
+    const browser_schema =
+        \\{"name":"browser","description":"Drive a headless Chrome browser via the DevTools Protocol. Actions: navigate {url} (http/https), evaluate {expression} (JavaScript, returns JSON/string), text {selector?} (visible page text), screenshot {path?, full_page?} (PNG saved inside workspace or agent tmp), click {selector}, fill {selector, value} (set input value and fire input/change events), wait {selector?, timeout_ms?} (wait for element or page ready), close. Launches a local headless Chrome/Chromium or attaches to JIG_CDP_WS.","input_schema":{"type":"object","properties":{"action":{"type":"string","enum":["navigate","evaluate","text","screenshot","click","fill","wait","close"]},"url":{"type":"string"},"expression":{"type":"string"},"selector":{"type":"string"},"value":{"type":"string"},"timeout_ms":{"type":"integer"},"path":{"type":"string"},"full_page":{"type":"boolean"}},"required":["action"]}}
     ;
 
     fn hostIsPrivate(host_in: []const u8) bool {
@@ -534,6 +778,217 @@ pub const Agent = struct {
         return .{ .content = "too many redirects", .is_error = true };
     }
 
+    fn isUrlUnreserved(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+    }
+
+    fn percentEncode(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+        const hex = "0123456789ABCDEF";
+        var out: std.ArrayList(u8) = .empty;
+        for (s) |c| {
+            if (isUrlUnreserved(c)) {
+                try out.append(a, c);
+            } else {
+                try out.append(a, '%');
+                try out.append(a, hex[c >> 4]);
+                try out.append(a, hex[c & 0x0f]);
+            }
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    fn percentDecode(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < s.len) {
+            if (s[i] == '%' and i + 2 < s.len) {
+                const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
+                    try out.append(a, s[i]);
+                    i += 1;
+                    continue;
+                };
+                const lo = std.fmt.charToDigit(s[i + 2], 16) catch {
+                    try out.append(a, s[i]);
+                    i += 1;
+                    continue;
+                };
+                try out.append(a, hi * 16 + lo);
+                i += 3;
+            } else if (s[i] == '+') {
+                try out.append(a, ' ');
+                i += 1;
+            } else {
+                try out.append(a, s[i]);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    fn htmlAttr(tag: []const u8, name: []const u8) ?[]const u8 {
+        var from: usize = 0;
+        while (std.mem.findPos(u8, tag, from, name)) |idx| {
+            if (idx > 0 and (std.ascii.isAlphanumeric(tag[idx - 1]) or tag[idx - 1] == '-' or tag[idx - 1] == '_')) {
+                from = idx + name.len;
+                continue;
+            }
+            var j = idx + name.len;
+            while (j < tag.len and (tag[j] == ' ' or tag[j] == '\t' or tag[j] == '\n' or tag[j] == '\r')) j += 1;
+            if (j >= tag.len or tag[j] != '=') {
+                from = idx + name.len;
+                continue;
+            }
+            j += 1;
+            while (j < tag.len and (tag[j] == ' ' or tag[j] == '\t' or tag[j] == '\n' or tag[j] == '\r')) j += 1;
+            if (j >= tag.len or (tag[j] != '"' and tag[j] != '\'')) {
+                from = idx + name.len;
+                continue;
+            }
+            const quote = tag[j];
+            const start = j + 1;
+            const end = std.mem.findScalarPos(u8, tag, start, quote) orelse return null;
+            return tag[start..end];
+        }
+        return null;
+    }
+
+    fn resolveSearchHref(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+        if (std.mem.find(u8, raw, "uddg=")) |idx| {
+            var val = raw[idx + 5 ..];
+            if (std.mem.findScalar(u8, val, '&')) |amp| val = val[0..amp];
+            return percentDecode(a, val);
+        }
+        if (std.mem.startsWith(u8, raw, "//")) return a.print("https:{s}", .{raw});
+        return a.dupe(u8, raw);
+    }
+
+    fn sqUrlOrigin(base: []const u8) []const u8 {
+        const sep = std.mem.find(u8, base, "://") orelse return base;
+        const after = base[sep + 3 ..];
+        const cut = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        return base[0 .. sep + 3 + cut];
+    }
+
+    fn urlWithinOrigin(url: []const u8, origin: []const u8) bool {
+        if (origin.len == 0) return false;
+        if (!std.mem.startsWith(u8, url, origin)) return false;
+        if (url.len == origin.len) return true;
+        const c = url[origin.len];
+        return c == '/' or c == '?' or c == '#';
+    }
+
+    fn parseSearchResults(a: Allocator, html: []const u8, max_results: usize, query: []const u8) Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(a, "Search results for \"{s}\":\n", .{query});
+        var count: usize = 0;
+        var cursor: usize = 0;
+        while (count < max_results and cursor < html.len) {
+            const rel = std.ascii.findIgnoreCase(html[cursor..], "result__a") orelse break;
+            const marker_pos = cursor + rel;
+            const before = html[cursor..marker_pos];
+            const tag_start_rel = std.mem.findLast(u8, before, "<a") orelse {
+                cursor = marker_pos + "result__a".len;
+                continue;
+            };
+            const tag_start = cursor + tag_start_rel;
+            const tag_end = std.mem.findScalarPos(u8, html, marker_pos, '>') orelse break;
+            const tag = html[tag_start..tag_end];
+            const href_raw = htmlAttr(tag, "href") orelse {
+                cursor = tag_end + 1;
+                continue;
+            };
+            const title_start = tag_end + 1;
+            const close_rel = std.ascii.findIgnoreCase(html[title_start..], "</a>") orelse break;
+            const title_raw = try htmlToText(a, html[title_start .. title_start + close_rel]);
+            const title = std.mem.trim(u8, title_raw, " \t\r\n");
+            const href = try resolveSearchHref(a, href_raw);
+            var next_pos = title_start + close_rel + "</a>".len;
+            var snippet_trim: []const u8 = "";
+            if (std.ascii.findIgnoreCase(html[next_pos..], "result__snippet")) |srel| {
+                const s_marker = next_pos + srel;
+                if (std.mem.findLast(u8, html[next_pos..s_marker], "<") != null) {
+                    if (std.mem.findScalarPos(u8, html, s_marker, '>')) |s_tag_end| {
+                        const rest = html[s_tag_end + 1 ..];
+                        const div_close = std.ascii.findIgnoreCase(rest, "</div>");
+                        const a_close = std.ascii.findIgnoreCase(rest, "</a>");
+                        var inner_end = rest.len;
+                        if (div_close) |d| inner_end = @min(inner_end, d);
+                        if (a_close) |ac| inner_end = @min(inner_end, ac);
+                        const s_raw = try htmlToText(a, rest[0..inner_end]);
+                        snippet_trim = std.mem.trim(u8, s_raw, " \t\r\n");
+                        next_pos = s_tag_end + 1 + inner_end;
+                    }
+                }
+            }
+            count += 1;
+            try out.print(a, "{d}. {s}\n   {s}\n", .{ count, title, href });
+            if (snippet_trim.len > 0) try out.print(a, "   {s}\n", .{snippet_trim});
+            cursor = if (next_pos > marker_pos + "result__a".len) next_pos else marker_pos + "result__a".len;
+        }
+        if (count == 0) return a.print("No web results found for \"{s}\".", .{query});
+        return out.toOwnedSlice(a);
+    }
+
+    fn webSearch(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const query = std.mem.trim(u8, json.str(input, "query"), " \t\r\n");
+        if (query.len == 0) return .{ .content = "query is required", .is_error = true };
+        const max_results: usize = @intCast(std.math.clamp(json.intOr(input, "max_results", 5), 1, 10));
+        const enc_q = percentEncode(a, query) catch return .{ .content = "out of memory", .is_error = true };
+        const custom_base = util.trimSpace(util.getenv(self.env, "JIG_SEARCH_URL"));
+        var custom_origin: []const u8 = "";
+        var url: []const u8 = undefined;
+        if (custom_base.len > 0) {
+            const base_uri = std.Uri.parse(custom_base) catch return .{ .content = "JIG_SEARCH_URL is not a valid URL", .is_error = true };
+            if (!std.ascii.eqlIgnoreCase(base_uri.scheme, "http") and !std.ascii.eqlIgnoreCase(base_uri.scheme, "https")) {
+                return .{ .content = "JIG_SEARCH_URL must use http or https", .is_error = true };
+            }
+            custom_origin = sqUrlOrigin(custom_base);
+            const sep: []const u8 = if (std.mem.findScalar(u8, custom_base, '?') != null) "" else "?q=";
+            url = a.print("{s}{s}{s}", .{ custom_base, sep, enc_q }) catch return .{ .content = "out of memory", .is_error = true };
+        } else {
+            url = a.print("https://html.duckduckgo.com/html/?q={s}", .{enc_q}) catch return .{ .content = "out of memory", .is_error = true };
+        }
+        var hop: usize = 0;
+        while (hop < 4) : (hop += 1) {
+            const uri = std.Uri.parse(url) catch return .{ .content = "invalid search URL", .is_error = true };
+            if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
+                return .{ .content = "only http and https URLs are allowed", .is_error = true };
+            }
+            var hbuf: [std.Io.net.HostName.max_len]u8 = undefined;
+            const host = std.Io.net.HostName.fromUri(uri, &hbuf) catch return .{ .content = "invalid search URL host", .is_error = true };
+            if (custom_origin.len == 0) {
+                if (hostIsPrivate(host.bytes)) return .{ .content = a.print("refusing to search private/loopback host '{s}'", .{host.bytes}) catch "private host blocked", .is_error = true };
+            } else if (!urlWithinOrigin(url, custom_origin)) {
+                return .{ .content = "refusing to follow redirect outside the configured search origin", .is_error = true };
+            }
+            const fetched = self.http.fetch(a, .GET, url, &.{
+                .{ .name = "accept", .value = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" },
+                .{ .name = "user-agent", .value = "jig/" ++ @import("build_options").version },
+            }, null, 2 << 20);
+            if (fetched.err.len > 0) return .{ .content = a.print("search failed: {s}", .{fetched.err}) catch "search failed", .is_error = true };
+            if (fetched.status >= 300 and fetched.status < 400 and fetched.location.len > 0) {
+                if (fetched.location.len > 4 and std.ascii.startsWithIgnoreCase(fetched.location, "http")) {
+                    url = fetched.location;
+                } else {
+                    const base = std.Uri.parse(url) catch return .{ .content = "invalid search URL", .is_error = true };
+                    var loc_buf: [2048]u8 = undefined;
+                    if (fetched.location.len > loc_buf.len) return .{ .content = "redirect URL too long", .is_error = true };
+                    @memcpy(loc_buf[0..fetched.location.len], fetched.location);
+                    var aux: []u8 = &loc_buf;
+                    const resolved = base.resolveInPlace(fetched.location.len, &aux) catch return .{ .content = "invalid redirect", .is_error = true };
+                    url = a.print("{f}", .{resolved}) catch return .{ .content = "out of memory", .is_error = true };
+                }
+                continue;
+            }
+            if (fetched.status < 200 or fetched.status >= 300) {
+                return .{ .content = a.print("HTTP {d} from search endpoint", .{fetched.status}) catch "HTTP error from search endpoint", .is_error = true };
+            }
+            const body = parseSearchResults(a, fetched.body, max_results, query) catch return .{ .content = "out of memory", .is_error = true };
+            return .{ .content = body };
+        }
+        return .{ .content = "too many redirects from search endpoint", .is_error = true };
+    }
+
     fn shellQuote(a: Allocator, s: []const u8) Allocator.Error![]u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.append(a, '\'');
@@ -558,10 +1013,11 @@ pub const Agent = struct {
         const q_pid = shellQuote(a, pid_path) catch return .{ .content = "out of memory", .is_error = true };
         const q_exit = shellQuote(a, exit_path) catch return .{ .content = "out of memory", .is_error = true };
         const wrapped = a.print("echo $$ > {s}\n( {s}\n )\necho $? > {s}\n", .{ q_pid, cmd, q_exit }) catch return .{ .content = "out of memory", .is_error = true };
-        const argv = platform.shellArgv(a, self.io, self.child_env, wrapped) catch {
+        const raw_argv = platform.shellArgv(a, self.io, self.child_env, wrapped) catch {
             logf.close(self.io);
             return .{ .content = "out of memory", .is_error = true };
         };
+        const argv = sandbox_mod.wrap(a, self.io, self.child_env, self.self_exe, self.cwd, self.sandbox_mode, self.sandbox_net, raw_argv) catch raw_argv;
         var child = std.process.spawn(self.io, .{
             .argv = argv,
             .cwd = .{ .path = self.cwd },
@@ -632,10 +1088,10 @@ pub const Agent = struct {
     ;
 
     const task_schema =
-        \\{"name":"task","description":"Delegate a self-contained subtask to a sub-agent with fresh context. The sub-agent runs autonomously and returns only its final report. Use for parallel exploration or isolated implementation.","input_schema":{"type":"object","properties":{"task":{"type":"string","description":"Clear, self-contained instructions for the sub-agent"},"profile":{"type":"string","enum":["general","explore","worker"],"description":"explore = read-only investigation; worker/general = full tools (default general)"},"isolation":{"type":"string","enum":["none","worktree"],"description":"worktree = run in a separate git worktree off HEAD (default none)"}},"required":["task"]}}
+        \\{"name":"task","description":"Delegate a self-contained subtask to a sub-agent with fresh context. The sub-agent runs autonomously and returns only its final report. Use for parallel exploration or isolated implementation. Sub-agents may delegate further up to depth 2 (read-only explore profiles cannot delegate). Set run_in_background to start it on a background thread and poll with task_output.","input_schema":{"type":"object","properties":{"task":{"type":"string","description":"Clear, self-contained instructions for the sub-agent"},"profile":{"type":"string","enum":["general","explore","worker"],"description":"explore = read-only investigation; worker/general = full tools (default general)"},"isolation":{"type":"string","enum":["none","worktree"],"description":"worktree = run in a separate git worktree off HEAD (default none)"},"run_in_background":{"type":"boolean","description":"start the sub-agent in the background and return its id immediately; use task_output/task_kill"}},"required":["task"]}}
     ;
 
-    fn runSubagent(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+    fn runSubagent(self: *Agent, a: Allocator, input: json.Value, emit_status: bool) ToolOutcome {
         const task = json.str(input, "task");
         if (task.len == 0) return .{ .content = "task is required", .is_error = true };
         const profile = if (json.str(input, "profile").len > 0) json.str(input, "profile") else "general";
@@ -658,15 +1114,11 @@ pub const Agent = struct {
             cwd = wt_path;
         }
         var cs = self.settings;
-        cs.subagents = false;
+        cs.subagents = self.depth + 1 < max_subagent_depth;
         cs.max_turns = @min(self.settings.max_turns, 30);
         cs.no_session = true;
-        cs.mode = if (explore) "plan" else switch (self.mode) {
-            .ask => "auto",
-            .auto => "auto",
-            .plan => "auto",
-            .yolo => "yolo",
-        };
+        cs.mode = @tagName(self.mode);
+        cs.read_only = explore;
         const child = Agent.init(.{
             .gpa = self.gpa,
             .io = self.io,
@@ -679,7 +1131,9 @@ pub const Agent = struct {
         }, self.cancel) catch |e| return .{ .content = a.print("cannot start sub-agent: {s}", .{@errorName(e)}) catch "cannot start sub-agent", .is_error = true };
         defer child.deinit();
         child.depth = self.depth + 1;
-        if (self.observer.on_status) |f| f(self.observer.ctx, a.print("sub-agent ({s}) started: {s}", .{ profile, util.firstLine(task, 80) }) catch "sub-agent started");
+        if (emit_status) {
+            if (self.observer.on_status) |f| f(self.observer.ctx, a.print("sub-agent ({s}) started: {s}", .{ profile, util.firstLine(task, 80) }) catch "sub-agent started");
+        }
         const res = child.runTurn(task);
         var out: std.ArrayList(u8) = .empty;
         if (res.err.len > 0 and res.final_text.len == 0) {
@@ -697,6 +1151,30 @@ pub const Agent = struct {
         return .{ .content = out.items };
     }
 
+    const CodemodeCtx = struct {
+        agent: *Agent,
+    };
+
+    fn codemodeCallback(ctx: ?*anyopaque, a: Allocator, name: []const u8, input: json.Value) codemode_mod.ToolResult {
+        const c: *CodemodeCtx = @ptrCast(@alignCast(ctx.?));
+        if (eql(u8, name, "codemode") or eql(u8, name, "task")) {
+            return .{ .content = a.print("tool '{s}' is not available inside codemode", .{name}) catch "tool unavailable", .is_error = true };
+        }
+        const out = c.agent.callTool(a, name, input);
+        const content = redact_mod.redact(a, out.content, c.agent.env) catch out.content;
+        return .{ .content = content, .is_error = out.is_error };
+    }
+
+    fn runCodemode(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const code = json.str(input, "code");
+        if (code.len == 0) return .{ .content = "code is required", .is_error = true };
+        const raw_timeout = json.intOr(input, "timeout_ms", 60_000);
+        const timeout_ms: u32 = @intCast(std.math.clamp(raw_timeout, 1_000, 300_000));
+        var ctx: CodemodeCtx = .{ .agent = self };
+        const r = self.codemode.run(a, code, self.cwd, self.agent_dir, self.env, self.child_env, &ctx, codemodeCallback, timeout_ms);
+        return .{ .content = r.content, .is_error = r.is_error };
+    }
+
     fn executeTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value) ToolOutcome {
         if (json.get(input, "_parse_error") != null) {
             return .{ .content = "Tool arguments were not valid JSON. Call the tool again with a valid JSON object matching its schema.", .is_error = true };
@@ -705,11 +1183,23 @@ pub const Agent = struct {
             return self.startBackground(a, input);
         }
         if (eql(u8, name, "web_fetch") and self.settings.web_tools) return self.webFetch(a, input);
+        if (eql(u8, name, "web_search") and self.settings.web_tools) return self.webSearch(a, input);
+        if (eql(u8, name, "lsp_diagnostics")) return self.lspDiagnostics(a, input);
+        if (eql(u8, name, "browser") and self.settings.browser_tools) {
+            const r = self.browser.run(a, input, self.cwd, self.agent_dir, self.env, self.child_env);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
+        if (eql(u8, name, "codemode") and self.settings.codemode) {
+            return self.runCodemode(a, input);
+        }
         if (eql(u8, name, "bash_output")) return self.bgOutput(a, input);
         if (eql(u8, name, "bash_kill")) return self.bgKill(a, input);
-        if (eql(u8, name, "task") and self.settings.subagents and self.depth == 0) {
-            return self.runSubagent(a, input);
+        if (eql(u8, name, "task") and self.settings.subagents and self.depth < max_subagent_depth) {
+            if (json.boolOr(input, "run_in_background", false)) return self.startBackgroundTask(a, input);
+            return self.runSubagent(a, input, true);
         }
+        if (eql(u8, name, "task_output")) return self.taskOutput(a, input);
+        if (eql(u8, name, "task_kill")) return self.taskKill(a, input);
         if (eql(u8, name, "skill")) {
             const r = self.skills.loadTool(a, input);
             return .{ .content = r.content, .is_error = r.is_error, .trusted = true };
@@ -721,8 +1211,28 @@ pub const Agent = struct {
             const r = self.mcp.search(a, json.str(input, "query"), self.cwd, self.child_env);
             return .{ .content = r.content, .is_error = r.is_error };
         }
+        if (eql(u8, name, "mcp_list_resources") and self.mcp.hasResources()) {
+            const r = self.mcp.listResources(a, input);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
+        if (eql(u8, name, "mcp_read_resource") and self.mcp.hasResources()) {
+            const r = self.mcp.readResource(a, input);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
+        if (eql(u8, name, "mcp_list_prompts") and self.mcp.hasPrompts()) {
+            const r = self.mcp.listPrompts(a, input);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
+        if (eql(u8, name, "mcp_get_prompt") and self.mcp.hasPrompts()) {
+            const r = self.mcp.getPrompt(a, input);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
         if (self.mcp.hasTool(name)) {
             const r = self.mcp.call(a, name, input);
+            return .{ .content = r.content, .is_error = r.is_error };
+        }
+        if (self.plugins.findTool(name) != null) {
+            const r = self.plugins.call(a, name, input, self.agent_dir, self.cwd, self.child_env);
             return .{ .content = r.content, .is_error = r.is_error };
         }
         const env: tools.Env = .{
@@ -733,6 +1243,7 @@ pub const Agent = struct {
             .cancel = self.cancel,
             .session_id = self.session_id,
             .sandbox = self.sandbox_mode,
+            .sandbox_net = self.sandbox_net,
             .self_exe = self.self_exe,
         };
         if (tools.call(a, env, name, input)) |out| {
@@ -749,16 +1260,19 @@ pub const Agent = struct {
         return .{ .content = a.print("unknown tool: {s}", .{name}) catch "unknown tool", .is_error = true };
     }
 
-    /// Executes one tool call through permission checks and returns its result.
-    pub fn callTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value) ToolOutcome {
-        {
-            const payload = json.object(a, .{ .tool = name, .input = input, .session_id = self.session_id }) catch json.emptyObject();
-            const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "before_tool", name, payload);
-            if (hd.blocked) {
-                if (self.audit) |au| au.record("hook_blocked", name, self.session_id, false, hd.reason);
-                return .{ .content = a.print("Blocked by before_tool hook: {s}", .{util.firstLine(hd.reason, 300)}) catch "Blocked by hook", .is_error = true };
-            }
+    /// Runs the `before_tool` hook and returns an error outcome when it blocks.
+    fn runBeforeTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value) ?ToolOutcome {
+        const payload = json.object(a, .{ .tool = name, .input = input, .session_id = self.session_id }) catch json.emptyObject();
+        const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "before_tool", name, payload);
+        if (hd.blocked) {
+            if (self.audit) |au| au.record("hook_blocked", name, self.session_id, false, hd.reason);
+            return .{ .content = a.print("Blocked by before_tool hook: {s}", .{util.firstLine(hd.reason, 300)}) catch "Blocked by hook", .is_error = true };
         }
+        return null;
+    }
+
+    /// Authorizes a tool call (explainable policy) and records the audit entry.
+    fn authorizeTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value) ?ToolOutcome {
         const auth = self.authorize(a, name, input);
         if (!auth.allowed) {
             const src_name = @tagName(auth.verdict.source);
@@ -768,25 +1282,21 @@ pub const Agent = struct {
             else
                 (a.print("source={s} reason={s} input={s}", .{ src_name, auth.verdict.reason, raw_in }) catch raw_in);
             if (self.audit) |au| au.record("permission_denied", name, self.session_id, false, audit_detail);
-            const suffix: []const u8 = if (auth.non_interactive)
-                " (interactive approval unavailable in non-interactive mode)"
-            else if (auth.interactive_denied)
-                " (denied by user)"
-            else
-                "";
             const msg = if (auth.verdict.rule_id.len > 0)
-                (a.print("Permission denied [{s}:{s}]: {s}{s}", .{ src_name, auth.verdict.rule_id, auth.verdict.reason, suffix }) catch "Permission denied")
+                (a.print("Permission denied [{s}:{s}]: {s}", .{ src_name, auth.verdict.rule_id, auth.verdict.reason }) catch "Permission denied")
             else
-                (a.print("Permission denied [{s}]: {s}{s}", .{ src_name, auth.verdict.reason, suffix }) catch "Permission denied");
+                (a.print("Permission denied [{s}]: {s}", .{ src_name, auth.verdict.reason }) catch "Permission denied");
             return .{ .content = msg, .is_error = true };
         }
         if (self.audit) |au| au.record("tool_call", name, self.session_id, true, json.stringify(a, input) catch "");
-        var out = self.executeTool(a, name, input);
-        {
-            const payload = json.object(a, .{ .tool = name, .input = input, .output = out.content, .is_error = out.is_error, .session_id = self.session_id }) catch json.emptyObject();
-            const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "after_tool", name, payload);
-            if (hd.content) |c| out.content = a.dupe(u8, c) catch out.content;
-        }
+        return null;
+    }
+
+    /// Runs the `after_tool` hook, step/focus notifications, and result audit.
+    fn finishTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value, out: *ToolOutcome) void {
+        const payload = json.object(a, .{ .tool = name, .input = input, .output = out.content, .is_error = out.is_error, .session_id = self.session_id }) catch json.emptyObject();
+        const hd = self.hooks.run(a, self.io, self.child_env, self.cwd, "after_tool", name, payload);
+        if (hd.content) |c| out.content = a.dupe(u8, c) catch out.content;
         if (!out.is_error) {
             if (eql(u8, name, "update_steps")) {
                 if (self.observer.on_steps) |f| f(self.observer.ctx, input);
@@ -795,11 +1305,180 @@ pub const Agent = struct {
             }
         }
         if (self.audit) |au| au.record("tool_result", name, self.session_id, !out.is_error, out.content);
+    }
+
+    fn lspDiagnostics(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        const raw = json.str(input, "path");
+        if (raw.len == 0) return .{ .content = "path is required", .is_error = true };
+        const abs = util.canonicalPath(a, self.io, self.env, self.cwd, raw) catch return .{ .content = "cannot resolve path", .is_error = true };
+        const text = Io.Dir.cwd().readFileAlloc(self.io, abs, a, .limited(4 << 20)) catch |e| {
+            return .{ .content = a.print("cannot read {s}: {s}", .{ raw, @errorName(e) }) catch "cannot read file", .is_error = true };
+        };
+        const res = self.lsp.diagnostics(a, self.cwd, self.child_env, abs, text);
+        if (!res.found) return .{ .content = a.print("No LSP server is configured for {s}. Add one in <agent-dir>/lsp.json.", .{raw}) catch "no LSP server configured", .is_error = true };
+        if (res.is_error) return .{ .content = a.print("LSP error: {s}", .{res.content}) catch "LSP error", .is_error = true };
+        if (res.content.len == 0) return .{ .content = a.print("No diagnostics for {s}.", .{raw}) catch "no diagnostics" };
+        return .{ .content = res.content };
+    }
+
+    fn maybeAppendLspDiagnostics(self: *Agent, a: Allocator, name: []const u8, input: json.Value, out: *ToolOutcome) void {
+        if (out.is_error or !self.lsp.hasServers()) return;
+        if (!eql(u8, name, "write") and !eql(u8, name, "edit")) return;
+        const raw = json.str(input, "path");
+        if (raw.len == 0) return;
+        const abs = util.canonicalPath(a, self.io, self.env, self.cwd, raw) catch return;
+        if (Io.Dir.cwd().readFileAlloc(self.io, abs, a, .limited(4 << 20))) |text| {
+            const res = self.lsp.diagnostics(a, self.cwd, self.child_env, abs, text);
+            if (!res.found) return;
+            if (res.is_error) {
+                out.content = a.print("{s}\n\nLSP diagnostics unavailable: {s}", .{ out.content, res.content }) catch out.content;
+            } else if (res.content.len > 0) {
+                out.content = a.print("{s}\n\nLSP diagnostics:\n{s}", .{ out.content, res.content }) catch out.content;
+            }
+        } else |_| {}
+    }
+
+    /// Executes one tool call through permission checks and returns its result.
+    pub fn callTool(self: *Agent, a: Allocator, name: []const u8, input: json.Value) ToolOutcome {
+        if (self.runBeforeTool(a, name, input)) |blocked| return blocked;
+        if (self.authorizeTool(a, name, input)) |denied| return denied;
+        var out = self.executeTool(a, name, input);
+        self.maybeAppendLspDiagnostics(a, name, input, &out);
+        self.finishTool(a, name, input, &out);
         return out;
     }
 
+    /// Pure read-only tools that may be scheduled concurrently when a model
+    /// emits several of them in one step. Writes, shell, MCP, and hooks stay
+    /// strictly serial.
+    fn isParallelReadTool(name: []const u8) bool {
+        return eql(u8, name, "read") or eql(u8, name, "grep") or eql(u8, name, "glob");
+    }
+
+    /// A tool call that is safe to schedule concurrently with other calls in
+    /// the same step: pure fs reads, or read-only `explore` sub-agents (which
+    /// run in their own isolated Agent and cannot mutate the workspace).
+    fn isParallelJob(self: *const Agent, name: []const u8, input: json.Value) bool {
+        if (isParallelReadTool(name)) return true;
+        if (eql(u8, name, "task") and self.settings.subagents and self.depth < max_subagent_depth and !self.settings.read_only) {
+            const prof = json.str(input, "profile");
+            const iso = json.str(input, "isolation");
+            return eql(u8, prof, "explore") and !eql(u8, iso, "worktree");
+        }
+        return false;
+    }
+
+    const max_parallel_reads: usize = 4;
+
+    const ParallelJobKind = enum { read_tool, explore_task };
+
+    const ReadJob = struct {
+        agent: *Agent = undefined,
+        name: []const u8 = "",
+        input: json.Value = .null,
+        kind: ParallelJobKind = .read_tool,
+        arena: std.heap.ArenaAllocator = undefined,
+        outcome: ?ToolOutcome = null,
+        ready: bool = false,
+
+        fn run(self: *ReadJob) void {
+            const ja = self.arena.allocator();
+            if (self.kind == .explore_task) {
+                self.outcome = self.agent.runSubagent(ja, self.input, false);
+                return;
+            }
+            const env: tools.Env = .{
+                .io = self.agent.io,
+                .env = self.agent.env,
+                .child_env = self.agent.child_env,
+                .cwd = self.agent.cwd,
+                .cancel = self.agent.cancel,
+                .session_id = self.agent.session_id,
+            };
+            if (tools.call(ja, env, self.name, self.input)) |out| {
+                // Only content/error/trusted cross the thread boundary; the
+                // caller copies content out before `arena` is released.
+                self.outcome = .{ .content = out.content, .is_error = out.is_error };
+            } else {
+                self.outcome = .{ .content = ja.print("unknown tool: {s}", .{self.name}) catch "unknown tool", .is_error = true };
+            }
+        }
+    };
+
     fn emitTurnEnd(self: *Agent, resp: *const provider.Response) void {
         if (self.observer.on_turn_end) |f| f(self.observer.ctx, resp);
+    }
+
+    fn mcpSampling(ctx: ?*anyopaque, a: Allocator, params: json.Value) ?[]const u8 {
+        const self: *Agent = @ptrCast(@alignCast(ctx.?));
+        var msgs = json.emptyArray(a);
+        var msg_count: usize = 0;
+        var total_bytes: usize = 0;
+        for (json.arr(params, "messages")) |m| {
+            if (msg_count >= 64) break;
+            const role = if (eql(u8, json.strOr(m, "role", "user"), "assistant")) "assistant" else "user";
+            var content = json.emptyArray(a);
+            const c = json.get(m, "content") orelse json.Value.null;
+            switch (c) {
+                .string => |s| {
+                    if (s.len > 0) {
+                        total_bytes += s.len;
+                        if (total_bytes > 200_000) return null;
+                        json.push(&content, json.object(a, .{ .type = "text", .text = s }) catch return null) catch return null;
+                    }
+                },
+                .object => {
+                    const t = json.str(c, "type");
+                    if (eql(u8, t, "text")) {
+                        const s = json.str(c, "text");
+                        if (s.len > 0) {
+                            total_bytes += s.len;
+                            if (total_bytes > 200_000) return null;
+                            json.push(&content, json.object(a, .{ .type = "text", .text = s }) catch return null) catch return null;
+                        }
+                    } else if (eql(u8, t, "image")) {
+                        total_bytes += 1024;
+                        if (total_bytes > 200_000) return null;
+                        json.push(&content, json.object(a, .{ .type = "text", .text = "[image content omitted]" }) catch return null) catch return null;
+                    }
+                },
+                .array => {
+                    for (json.items(c)) |part| {
+                        if (json.str(part, "type").len == 0 or eql(u8, json.str(part, "type"), "text")) {
+                            const s = json.str(part, "text");
+                            if (s.len == 0) continue;
+                            total_bytes += s.len;
+                            if (total_bytes > 200_000) return null;
+                            json.push(&content, json.object(a, .{ .type = "text", .text = s }) catch return null) catch return null;
+                        }
+                    }
+                },
+                else => {},
+            }
+            const items = json.items(content);
+            if (items.len == 0) continue;
+            json.push(&msgs, json.object(a, .{ .role = role, .content = content }) catch return null) catch return null;
+            msg_count += 1;
+        }
+        if (msg_count == 0) return null;
+        const sys_in = json.str(params, "systemPrompt");
+        const system_prompt = if (sys_in.len > 0) sys_in else "You are a helpful assistant. Answer the MCP server's request concisely.";
+        const req_max = json.intOr(params, "maxTokens", 1024);
+        var max_tok: u32 = @intCast(std.math.clamp(req_max, 1, 16_384));
+        if (self.model.max_output > 0) max_tok = @min(max_tok, self.model.max_output);
+        const req: provider.Request = .{
+            .model = self.model,
+            .system = system_prompt,
+            .messages = msgs.array.items,
+            .tools = &.{},
+            .effort = "off",
+            .max_tokens = max_tok,
+            .cancel = self.cancel,
+            .timeouts = .{ .connect_ms = self.settings.connect_timeout_ms, .idle_ms = self.settings.idle_timeout_ms },
+        };
+        const resp = provider.complete(&self.http, a, req, .{});
+        if (resp.err.len > 0) return null;
+        return textOf(resp, a);
     }
 
     fn textOf(resp: provider.Response, a: Allocator) []const u8 {
@@ -1396,6 +2075,12 @@ pub const Agent = struct {
             self.messages.append(aa, assistant_msg) catch {};
             self.emitTurnEnd(&resp);
 
+            if (self.settings.max_cost > 0 and result.cost_usd > self.settings.max_cost) {
+                result.stop_reason = "budget_exceeded";
+                result.err = aa.print("cost budget exceeded (${d:.4} > ${d:.4})", .{ result.cost_usd, self.settings.max_cost }) catch "cost budget exceeded";
+                break;
+            }
+
             if (!has_tool_use) {
                 if (last_test_failed and test_fail_nudges < 1 and !self.cancel.requested()) {
                     test_fail_nudges += 1;
@@ -1440,38 +2125,142 @@ pub const Agent = struct {
             }
 
             // Execute tool calls in order; collect results into one user message.
+            // Independent read-only batches (read/grep/glob) run with bounded
+            // concurrency: hooks and policy stay serial, each task owns an
+            // arena, and results are copied out in original call order.
             var executed_tool_ids: std.StringHashMapUnmanaged(void) = .empty;
             defer executed_tool_ids.deinit(self.gpa);
             var result_blocks = json.emptyArray(aa);
+            var tool_use_count: usize = 0;
+            var all_parallel_reads = true;
             for (blocks) |b| {
                 if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
-                const id = json.str(b, "id");
-                const name = json.str(b, "name");
-                const input = json.get(b, "input") orelse json.emptyObject();
-                if (self.observer.on_tool_start) |f| f(self.observer.ctx, id, name, input);
-                var outcome: ToolOutcome = undefined;
-                if (id.len > 0 and executed_tool_ids.contains(id)) {
-                    outcome = .{ .content = "Duplicate tool call ID skipped: this tool call already executed in this step.", .is_error = true };
-                } else {
-                    if (id.len > 0) {
-                        executed_tool_ids.put(self.gpa, id, {}) catch {};
+                tool_use_count += 1;
+                const bname = json.str(b, "name");
+                const binput = json.get(b, "input") orelse json.emptyObject();
+                if (!self.isParallelJob(bname, binput)) all_parallel_reads = false;
+            }
+            var ran_parallel = false;
+            if (tool_use_count >= 2 and all_parallel_reads) {
+                if (a.alloc(ReadJob, tool_use_count)) |jobs| {
+                    ran_parallel = true;
+                    var ji: usize = 0;
+                    for (blocks) |b| {
+                        if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+                        const id = json.str(b, "id");
+                        const name = json.str(b, "name");
+                        const input = json.get(b, "input") orelse json.emptyObject();
+                        if (self.observer.on_tool_start) |f| f(self.observer.ctx, id, name, input);
+                        const job = &jobs[ji];
+                        ji += 1;
+                        job.agent = self;
+                        job.name = name;
+                        job.input = input;
+                        job.kind = if (isParallelReadTool(name)) .read_tool else .explore_task;
+                        job.arena = std.heap.ArenaAllocator.init(self.gpa);
+                        job.outcome = null;
+                        job.ready = false;
+                        if (id.len > 0 and executed_tool_ids.contains(id)) {
+                            job.outcome = .{ .content = "Duplicate tool call ID skipped: this tool call already executed in this step.", .is_error = true };
+                            continue;
+                        }
+                        if (id.len > 0) executed_tool_ids.put(self.gpa, id, {}) catch {};
+                        if (self.runBeforeTool(a, name, input)) |blocked| {
+                            job.outcome = blocked;
+                            continue;
+                        }
+                        if (self.authorizeTool(a, name, input)) |denied| {
+                            job.outcome = denied;
+                            continue;
+                        }
+                        job.ready = true;
                     }
-                    outcome = self.callTool(a, name, input);
-                }
-                if (eql(u8, name, "bash")) {
-                    const cmd = json.str(input, "command");
-                    if (isTestCommand(cmd)) {
-                        last_test_failed = outcome.is_error;
-                        last_test_cmd = if (outcome.is_error) (aa.dupe(u8, util.firstLine(cmd, 160)) catch "") else "";
+                    // Execute ready reads in waves of at most max_parallel_reads.
+                    var idx: usize = 0;
+                    while (idx < jobs.len) {
+                        var wave: [max_parallel_reads]*ReadJob = undefined;
+                        var wn: usize = 0;
+                        while (idx < jobs.len and wn < max_parallel_reads) : (idx += 1) {
+                            if (jobs[idx].ready) {
+                                wave[wn] = &jobs[idx];
+                                wn += 1;
+                            }
+                        }
+                        if (wn == 0) break;
+                        if (wn == 1) {
+                            wave[0].run();
+                        } else {
+                            var threads: [max_parallel_reads]?std.Thread = undefined;
+                            for (0..max_parallel_reads) |ti| threads[ti] = null;
+                            for (0..wn) |wi| {
+                                threads[wi] = std.Thread.spawn(.{}, ReadJob.run, .{wave[wi]}) catch null;
+                            }
+                            for (0..wn) |wi| {
+                                if (threads[wi]) |t| t.join() else wave[wi].run();
+                            }
+                        }
                     }
+                    // Finish serially in original call order; copy content out of
+                    // each job arena before releasing it.
+                    ji = 0;
+                    for (blocks) |b| {
+                        if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+                        const id = json.str(b, "id");
+                        const name = json.str(b, "name");
+                        const input = json.get(b, "input") orelse json.emptyObject();
+                        const job = &jobs[ji];
+                        ji += 1;
+                        const raw = job.outcome orelse ToolOutcome{ .content = "out of memory", .is_error = true };
+                        const copied: []const u8 = if (raw.content.len > tools.max_output)
+                            (util.truncateMiddle(a, raw.content, tools.max_output) catch (a.dupe(u8, raw.content) catch "out of memory"))
+                        else
+                            (a.dupe(u8, raw.content) catch "out of memory");
+                        var outcome: ToolOutcome = .{
+                            .content = copied,
+                            .is_error = raw.is_error,
+                            .trusted = raw.trusted,
+                        };
+                        job.arena.deinit();
+                        if (job.ready) self.finishTool(a, name, input, &outcome);
+                        var content = outcome.content;
+                        content = redact_mod.redact(a, content, self.env) catch content;
+                        if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
+                        const for_model = if (outcome.trusted) (aa.dupe(u8, content) catch content) else (taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content);
+                        json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, outcome.is_error) catch continue) catch continue;
+                    }
+                } else |_| {}
+            }
+            if (!ran_parallel) {
+                for (blocks) |b| {
+                    if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+                    const id = json.str(b, "id");
+                    const name = json.str(b, "name");
+                    const input = json.get(b, "input") orelse json.emptyObject();
+                    if (self.observer.on_tool_start) |f| f(self.observer.ctx, id, name, input);
+                    var outcome: ToolOutcome = undefined;
+                    if (id.len > 0 and executed_tool_ids.contains(id)) {
+                        outcome = .{ .content = "Duplicate tool call ID skipped: this tool call already executed in this step.", .is_error = true };
+                    } else {
+                        if (id.len > 0) {
+                            executed_tool_ids.put(self.gpa, id, {}) catch {};
+                        }
+                        outcome = self.callTool(a, name, input);
+                    }
+                    if (eql(u8, name, "bash")) {
+                        const cmd = json.str(input, "command");
+                        if (isTestCommand(cmd)) {
+                            last_test_failed = outcome.is_error;
+                            last_test_cmd = if (outcome.is_error) (aa.dupe(u8, util.firstLine(cmd, 160)) catch "") else "";
+                        }
+                    }
+                    var content = outcome.content;
+                    if (content.len > tools.max_output) content = util.truncateMiddle(a, content, tools.max_output) catch content;
+                    content = redact_mod.redact(a, content, self.env) catch content;
+                    if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
+                    const for_model = if (outcome.trusted) (aa.dupe(u8, content) catch content) else (taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content);
+                    json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, outcome.is_error) catch continue) catch continue;
+                    if (self.cancel.requested()) break;
                 }
-                var content = outcome.content;
-                if (content.len > tools.max_output) content = util.truncateMiddle(a, content, tools.max_output) catch content;
-                content = redact_mod.redact(a, content, self.env) catch content;
-                if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
-                const for_model = if (outcome.trusted) (aa.dupe(u8, content) catch content) else (taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content);
-                json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, outcome.is_error) catch continue) catch continue;
-                if (self.cancel.requested()) break;
             }
             self.appendMessage("user", result_blocks) catch {
                 result.stop_reason = "error";

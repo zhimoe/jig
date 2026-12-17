@@ -61,9 +61,32 @@ fn buildBody(a: Allocator, req: provider.Request) Allocator.Error![]u8 {
         .model = model.id,
         .max_tokens = max_tok,
         .stream = true,
-        .system = .{.{ .type = "text", .text = req.system }},
+        .system = .{.{ .type = "text", .text = req.system, .cache_control = .{ .type = "ephemeral" } }},
     });
-    try body.object.put(a, "messages", try buildMessages(a, req));
+    const msgs = try buildMessages(a, req);
+    // Cache the conversation prefix up to the latest user turn (second breakpoint;
+    // the system block above is the first). Breakpoints are capped at four.
+    var last_user: ?usize = null;
+    for (msgs.array.items, 0..) |m, idx| {
+        if (eql(u8, json.str(m, "role"), "user")) last_user = idx;
+    }
+    if (last_user) |ui| {
+        if (msgs.array.items[ui] == .object) {
+            if (json.get(msgs.array.items[ui], "content")) |c| {
+                if (c == .array and c.array.items.len > 0) {
+                    const last_idx = c.array.items.len - 1;
+                    if (c.array.items[last_idx] == .object) {
+                        json.put(a, &c.array.items[last_idx], "cache_control", .{ .object = blk: {
+                            var o = json.emptyObject();
+                            json.put(a, &o, "type", .{ .string = "ephemeral" }) catch {};
+                            break :blk o.object;
+                        } }) catch {};
+                    }
+                }
+            }
+        }
+    }
+    try body.object.put(a, "messages", msgs);
     if (req.tools.len > 0) {
         var tools = json.emptyArray(a);
         for (req.tools) |t| {
@@ -330,6 +353,7 @@ test "anthropic serializes base64 image block when vision enabled and degrades w
     const b1 = try buildBody(a, .{ .model = m_vis, .system = "s", .messages = msgs.array.items });
     try std.testing.expect(std.mem.find(u8, b1, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.find(u8, b1, "\"media_type\":\"image/png\"") != null);
+    try std.testing.expect(std.mem.find(u8, b1, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
 
     const m_novis: config.Model = .{ .provider = "anthropic", .id = "text-only", .base_url = "https://api.anthropic.com", .wire = .anthropic, .api_key = "k", .vision = false };
     const b2 = try buildBody(a, .{ .model = m_novis, .system = "s", .messages = msgs.array.items });

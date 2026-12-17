@@ -2,10 +2,10 @@
 //!
 //! Owns the kernel objects and concurrency state every long-lived frontend
 //! needs: the Agent, an optional durable Session, the turn worker thread,
-//! cooperative cancellation, the interactive approval gate, and a one-deep
-//! follow-up queue. `server.zig`, `rpc.zig`, and `acp.zig` only translate
-//! protocol requests and stream events; TUI keeps its UI-owned queue because
-//! its worker also drives terminal state.
+//! cooperative cancellation, and a one-deep follow-up queue. `server.zig`,
+//! `rpc.zig`, and `acp.zig` only translate protocol requests and stream
+//! events; TUI keeps its UI-owned queue because its worker also drives
+//! terminal state.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -14,7 +14,6 @@ const config = @import("../provider/config.zig");
 const provider = @import("../provider/provider.zig");
 const agent_mod = @import("agent.zig");
 const session_mod = @import("session.zig");
-const approval_mod = @import("approval.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
 const util = @import("../support/util.zig");
 
@@ -77,7 +76,6 @@ pub const SessionHost = struct {
     /// Owned by the host; frontends may read or replace through `replaceSession`.
     session: ?*session_mod.Session = null,
     cancel: Cancel = .{},
-    gate: approval_mod.Gate = .{},
     mutex: Io.Mutex = .init,
     running: bool = false,
     worker: ?std.Thread = null,
@@ -293,10 +291,15 @@ pub const SessionHost = struct {
         return self.running or self.queued != null;
     }
 
-    /// Cancels an active turn and denies any pending approval request.
+    pub fn hasQueued(self: *SessionHost) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.queued != null;
+    }
+
+    /// Cancels an active turn.
     pub fn stopTurn(self: *SessionHost) void {
         self.cancel.cancel();
-        self.gate.denyPending(self.io);
     }
 
     pub fn joinWorker(self: *SessionHost) void {
@@ -309,30 +312,6 @@ pub const SessionHost = struct {
 
     pub fn cancelRequested(self: *SessionHost) bool {
         return self.cancel.requested();
-    }
-
-    pub fn armPermission(self: *SessionHost, id: u64, tool: []const u8, summary: []const u8, input: []const u8) void {
-        self.gate.arm(self.io, id, tool, summary, input);
-    }
-
-    pub fn waitPermission(self: *SessionHost) bool {
-        return self.gate.waitDecision(self.io, &self.cancel);
-    }
-
-    pub fn resolvePermission(self: *SessionHost, id: u64, allow: bool) bool {
-        return self.gate.resolve(self.io, id, allow);
-    }
-
-    pub fn denyPendingPermission(self: *SessionHost) void {
-        self.gate.denyPending(self.io);
-    }
-
-    pub fn isWaitingPermission(self: *SessionHost) bool {
-        return self.gate.isWaiting(self.io);
-    }
-
-    pub fn snapshotPermission(self: *SessionHost) ?approval_mod.Snapshot {
-        return self.gate.snapshot(self.io);
     }
 };
 
@@ -432,13 +411,7 @@ test "host submits, queues one follow-up, and reports completion order" {
     try std.testing.expectEqualStrings("max_turns", observed.stop_reasons[1][0..observed.reason_lens[1]]);
     host.joinWorker();
     try std.testing.expect(!host.isBusy());
-
-    // Permission gate methods delegate to the host-owned Gate.
-    host.armPermission(5, "write", "a.txt", "{}");
-    try std.testing.expect(host.isWaitingPermission());
-    try std.testing.expect(host.snapshotPermission() != null);
-    try std.testing.expect(host.resolvePermission(5, true));
-    try std.testing.expect(host.waitPermission());
+    try std.testing.expect(!host.cancelRequested());
     host.stopTurn();
     try std.testing.expect(host.cancelRequested());
 }

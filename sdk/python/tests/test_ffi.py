@@ -20,7 +20,6 @@ from jig_sdk import (  # noqa: E402
     AgentEnd,
     FfiClient,
     JigError,
-    PermissionRequest,
     TextDelta,
     ThinkingDelta,
     ToolEnd,
@@ -51,7 +50,7 @@ class TestFfiClient(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def _options(self, ws: Path, ad: Path, mode: str = "ask") -> dict:
+    def _options(self, ws: Path, ad: Path, mode: str = "auto") -> dict:
         return {
             "cwd": str(ws),
             "agent_dir": str(ad),
@@ -67,7 +66,7 @@ class TestFfiClient(unittest.TestCase):
             "context_files": False,
         }
 
-    def test_prompt_events_permission_and_rewind(self) -> None:
+    def test_prompt_events_modes_and_rewind(self) -> None:
         with tempfile.TemporaryDirectory(prefix="jig-ffi-") as d:
             tmp = Path(d)
             ws = tmp / "ws"
@@ -79,7 +78,7 @@ class TestFfiClient(unittest.TestCase):
                 status = client.status()
                 self.assertEqual(status["model"]["provider"], "deepseek")
                 self.assertEqual(status["model"]["id"], "mock-model")
-                self.assertEqual(status["mode"], "ask")
+                self.assertEqual(status["mode"], "auto")
                 self.assertTrue(status["session_id"])
 
                 events = []
@@ -94,30 +93,31 @@ class TestFfiClient(unittest.TestCase):
                 streamed = list(client.stream("say hi"))
                 self.assertEqual("".join(e.text for e in streamed if isinstance(e, TextDelta)), "HELLO_SDK")
 
-                seen: list[PermissionRequest] = []
-
-                def approve(req: PermissionRequest) -> bool:
-                    seen.append(req)
-                    return req.tool == "write"
-
-                res = client.run("write_task", on_permission=approve)
+                # auto mode: workspace writes proceed; outside-workspace writes are denied.
+                res = client.run("write_task")
                 self.assertEqual(res.final_text, "WRITE_OK")
-                self.assertEqual(len(seen), 1)
-                self.assertEqual(seen[0].tool, "write")
                 self.assertTrue(any(isinstance(e, ThinkingDelta) for e in res.events))
                 self.assertTrue(any(isinstance(e, ToolStart) and e.tool_name == "write" for e in res.events))
                 self.assertTrue(any(isinstance(e, ToolEnd) and not e.is_error for e in res.events))
                 self.assertEqual((ws / "sdk_out.txt").read_text(), "from jig sdk\n")
+
+                res = client.run("escape_task")
+                self.assertEqual(res.final_text, "DENIED_OK")
+                self.assertFalse((tmp / "escape.txt").exists())
 
                 compacted = client.compact()
                 self.assertIn("compacted", compacted)
                 dry = client.rewind(0, dry_run=True)
                 self.assertIn("ok", dry)
 
-                (ws / "sdk_out.txt").unlink()
-                res = client.run("write_task", on_permission=lambda req: False)
-                self.assertEqual(res.final_text, "DENIED_OK")
-                self.assertFalse((ws / "sdk_out.txt").exists())
+                # Mode switching: yolo allows outside-workspace writes, legacy modes rejected.
+                self.assertTrue(client.set_mode("yolo"))
+                self.assertFalse(client.set_mode("ask"))
+                self.assertFalse(client.set_mode("plan"))
+                self.assertEqual(client.status()["mode"], "yolo")
+                res = client.run("escape_task")
+                self.assertEqual(res.final_text, "WRITE_OK")
+                self.assertTrue((tmp / "escape.txt").exists())
                 self.assertTrue(client.set_mode("auto"))
                 self.assertEqual(client.status()["mode"], "auto")
                 self.assertGreaterEqual(client.status()["messages"], 4)
@@ -125,9 +125,11 @@ class TestFfiClient(unittest.TestCase):
             with self.assertRaises(JigError):
                 client.status()
 
-    def test_open_rejects_invalid_json(self) -> None:
+    def test_open_rejects_invalid_json_and_modes(self) -> None:
         with self.assertRaises(JigError):
             FfiClient(options_json="{not json", library_path=str(self.lib_path))
+        with self.assertRaises(JigError):
+            FfiClient(options_json='{"mode":"ask"}', library_path=str(self.lib_path))
 
 
 if __name__ == "__main__":

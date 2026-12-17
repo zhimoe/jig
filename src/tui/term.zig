@@ -276,17 +276,20 @@ fn readLineRaw(a: Allocator, io: Io) ?[]u8 {
 
 /// Reads one line from stdin (echo left as configured). Used by interactive prompts.
 pub fn readLineFromStdin(a: Allocator, io: Io) ?[]u8 {
+    if (is_windows and win.stdinIsConsole()) {
+        return win.readLineConsole(a);
+    }
     return readLineRaw(a, io);
 }
 
-/// Reads one line from stdin with terminal echo suppressed on POSIX TTYs.
+/// Reads one line from stdin with terminal echo suppressed on TTYs.
 pub fn readSecretFromStdin(a: Allocator, io: Io) ?[]u8 {
     if (is_windows) {
         if (win.disableEcho()) |saved| {
             defer win.restoreInputMode(saved);
-            return readLineRaw(a, io);
+            return readLineFromStdin(a, io);
         }
-        return readLineRaw(a, io);
+        return readLineFromStdin(a, io);
     }
     if (c.isatty(0) == 1) {
         var saved: c.termios = undefined;
@@ -300,6 +303,19 @@ pub fn readSecretFromStdin(a: Allocator, io: Io) ?[]u8 {
         }
     }
     return readLineRaw(a, io);
+}
+
+/// True when stdin is an interactive console/terminal (Windows console API
+/// or POSIX isatty). Pipes and files return false.
+pub fn stdinIsTty() bool {
+    if (is_windows) return win.stdinIsConsole();
+    return c.isatty(0) == 1;
+}
+
+/// True when stdout is an interactive console/terminal.
+pub fn stdoutIsTty() bool {
+    if (is_windows) return win.stdoutIsConsole();
+    return c.isatty(1) == 1;
 }
 
 /// Stops the process like Ctrl+Z in a shell; returns once it is resumed.
@@ -923,6 +939,52 @@ const win = if (is_windows) struct {
 
     pub fn restoreInputMode(mode: u32) void {
         _ = SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), mode);
+    }
+
+    fn isConsoleHandle(h: HANDLE) bool {
+        if (invalid(h)) return false;
+        var mode: u32 = 0;
+        return GetConsoleMode(h, &mode) != .FALSE;
+    }
+
+    pub fn stdinIsConsole() bool {
+        return isConsoleHandle(GetStdHandle(STD_INPUT_HANDLE));
+    }
+
+    pub fn stdoutIsConsole() bool {
+        return isConsoleHandle(GetStdHandle(STD_OUTPUT_HANDLE));
+    }
+
+    /// Reads one line from the Windows console in cooked mode (ReadConsoleW),
+    /// stripping the line terminator. Returns null on read failure.
+    pub fn readLineConsole(a: Allocator) ?[]u8 {
+        const h = GetStdHandle(STD_INPUT_HANDLE);
+        if (!isConsoleHandle(h)) return null;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        var tmp: [4096]u8 = undefined;
+        while (true) {
+            var w: [1024]u16 = undefined;
+            var got: u32 = 0;
+            if (ReadConsoleW(h, &w, w.len, &got, null) == .FALSE) {
+                if (out.items.len == 0) return null;
+                break;
+            }
+            if (got == 0) break;
+            var stop: usize = got;
+            var done = false;
+            for (w[0..got], 0..) |u, idx| {
+                if (u == '\r' or u == '\n') {
+                    stop = idx;
+                    done = true;
+                    break;
+                }
+            }
+            const len = std.unicode.utf16LeToUtf8(&tmp, w[0..stop]) catch return null;
+            out.appendSlice(a, tmp[0..len]) catch return null;
+            if (done) break;
+        }
+        return out.toOwnedSlice(a) catch null;
     }
     extern "kernel32" fn GetStdHandle(n: u32) callconv(.winapi) HANDLE;
     extern "kernel32" fn SetStdHandle(n: u32, h: HANDLE) callconv(.winapi) BOOL;

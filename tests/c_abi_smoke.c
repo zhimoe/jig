@@ -30,7 +30,30 @@ int main(void) {
         jig_close(client);
         return 3;
     }
-    printf("C ABI smoke ok: jig %s status=%s\n", version, status);
+    /* Mode switching: only auto and yolo are accepted. */
+    if (jig_set_mode(client, "yolo") != 0) {
+        fprintf(stderr, "jig_set_mode(yolo) failed\n");
+        jig_free(status);
+        jig_close(client);
+        return 4;
+    }
+    char *status2 = jig_status(client);
+    if (!status2 || !strstr(status2, "\"mode\":\"yolo\"")) {
+        fprintf(stderr, "jig_status after set_mode unexpected: %s\n", status2 ? status2 : "(null)");
+        jig_free(status2);
+        jig_free(status);
+        jig_close(client);
+        return 5;
+    }
+    if (jig_set_mode(client, "ask") == 0 || jig_set_mode(client, "plan") == 0) {
+        fprintf(stderr, "legacy ask/plan modes were accepted\n");
+        jig_free(status2);
+        jig_free(status);
+        jig_close(client);
+        return 6;
+    }
+    printf("C ABI smoke ok: jig %s status=%s\n", version, status2);
+    jig_free(status2);
     jig_free(status);
     jig_close(client);
     return 0;
