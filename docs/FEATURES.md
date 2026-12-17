@@ -9,7 +9,7 @@ Legend: ✅ available in the comparison snapshot; ◐ partial or opt-in; ❌ not
 
 | Capability | mote | niya | pi | jig |
 | --- | --- | --- | --- | --- |
-| Interactive TUI | ✅ | ✅ | ✅ | ✅ full-screen, Markdown and collapsible blocks (boxed code fences), streaming, tool cards, step checklist, CJK wrapping, fixed queued-prompt panel above the composer, `/resume` session picker with preview/metadata/filter, `/name` rename |
+| Interactive TUI | ✅ | ✅ | ✅ | ✅ full-screen, Markdown and collapsible blocks (boxed code fences), streaming, tool cards, step checklist, CJK wrapping, fixed queued-prompt panel above the composer, `/resume` session picker with preview/metadata/filter, `/name` rename, `/login [provider]` and `/logout` with hidden key input |
 | Headless text output | ✅ | ✅ | ✅ | ✅ `-p` |
 | Single-object JSON result | ✅ | ❌ | ❌ | ✅ `--json` |
 | JSONL event stream | ✅ | ✅ | ✅ | ✅ `--mode json` (Pi-compatible subset) |
@@ -21,9 +21,9 @@ Legend: ✅ available in the comparison snapshot; ◐ partial or opt-in; ❌ not
 | OpenAI-compatible provider | ✅ | ✅ | ✅ | ✅ DeepSeek/OpenAI presets plus custom OpenAI-compatible providers (configurable base URL, key, model, context/max-output, env) |
 | Native OpenAI Responses API | ✅ | ◐ | ✅ | ✅ `--wire responses` or custom provider wire: `/v1/responses` streaming SSE + plain JSON fallback, streamed function-call arguments, reasoning summaries/effort, images |
 | Native Anthropic provider | ✅ | ✅ | ✅ | ✅ Anthropic preset or custom provider with `wire: "anthropic"`: Messages API (streaming + thinking + prompt-caching breakpoints on system and latest user turn) |
-| Subscription OAuth login | ◐ | ✅ | ✅ | ◐ generic OAuth 2.0 device-authorization login and authorization-code + PKCE (S256) login (`jig auth login <provider> --oauth --authorize-url URL --redirect-uri URL`, configurable endpoints, optional `--client-secret`, state verification) with refresh-token renewal on credential load; Bearer-token providers only, no bundled vendor subscription presets |
+| Subscription OAuth login | ◐ | ✅ | ✅ | ◐ generic OAuth 2.0 device-authorization login and authorization-code + PKCE (S256) login (`jig login <provider> --oauth --authorize-url URL --redirect-uri URL`, configurable endpoints, optional `--client-secret`, state verification) with refresh-token renewal on credential load; Bearer-token providers only, no bundled vendor subscription presets |
 | Session resume / fork / compact | ✅ | ✅ | ✅ | ✅ all three, plus saved-session search (`jig sessions search`, `GET /api/sessions?q=`), rename (`jig sessions rename`, `POST /api/sessions/:id/title`), Markdown export (`jig sessions export`, `GET /api/sessions/:id/export`), persisted per-session provider/model/effort/mode/goal restored on resume across CLI/TUI/HTTP/RPC/ACP/SDK, transactional settings write-back, missing-credential history viewing, transcript repair, and TUI `/resume` picker with prompt-preview fallback and metadata |
-| Auth login / logout / check | ✅ | ✅ | ✅ | ✅ interactive `auth login` (3 presets + custom provider setup), `logout`, `check [--json]`, `status`, `list` (masked keys, 0600); custom providers via flags or `providers.<name>` in config.json |
+| Auth login / logout / check | ✅ | ✅ | ✅ | ✅ `jig login [provider]` (`jig auth login` alias kept; interactive TUI `/login [provider]` + `/logout` update the live agent), 3 presets + custom provider setup, stdin-piped key preferred (`--api-key` kept for compatibility), `jig auth logout`, `check [--json]`, `status`, `list` (masked keys, 0600); custom providers via flags or `providers.<name>` in config.json; non-TTY login requires a provider and lists available ones |
 | File-level rewind | ✅ | ✅ | ❌ | ✅ preflight conflict detection, crash-safe recovery journal, Web UI conflict modal |
 | Image input | ✅ | ✅ | ✅ | ✅ `--image`, HTTP/RPC/ACP base64 images (PNG/JPEG/GIF/WebP, 5 MiB cap, vision negotiation + degradation) |
 | Program status (OSC 7501) | ✅ | ✅ | ? | ✅ TUI reports idle/working/blocked/done/error; Rex panes auto-detected, `JIG_PROGRAM_STATUS=1` override |

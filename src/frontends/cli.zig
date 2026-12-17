@@ -25,7 +25,8 @@ pub const help_text =
     \\  jig [options] [prompt...]           Start interactive TUI, or run one prompt
     \\  jig -p "prompt" [options]           One-shot headless run (text output)
     \\  jig serve [options]                 HTTP API + SSE + embedded Web UI
-    \\  jig auth <login|logout|check|status|list>  Manage provider credentials
+    \\  jig login [provider]                Save a provider API key (alias: jig auth login)
+    \\  jig auth <logout|check|status|list>  Manage provider credentials
     \\  jig doctor [options]                Diagnose config, auth, model, skills, MCP, audit
     \\  jig mcp list | jig skills list      Inspect configured MCP servers and skills
     \\  jig sessions list                   List saved sessions
@@ -139,27 +140,34 @@ pub const serve_help =
 ;
 
 pub const auth_help =
-    \\jig auth — manage provider API credentials (<agent-dir>/auth.json)
+    \\jig login — save provider credentials (<agent-dir>/auth.json)
     \\
     \\Usage:
-    \\  jig auth login [provider] [--api-key KEY] [--oauth --device-url URL --token-url URL
-    \\                            --client-id ID [--client-secret SECRET] [--scope SCOPE]]
-    \\  jig auth login [provider] --oauth --authorize-url URL --redirect-uri URL
-    \\                            --token-url URL --client-id ID [--client-secret SECRET]
-    \\                            [--scope SCOPE]
-    \\                            [--model REF] [--base-url URL] [--thinking LEVEL] [--agent-dir DIR]
+    \\  jig login [provider] [--oauth --device-url URL --token-url URL
+    \\                       --client-id ID [--client-secret SECRET] [--scope SCOPE]]
+    \\  jig login [provider] --oauth --authorize-url URL --redirect-uri URL
+    \\                       --token-url URL --client-id ID [--client-secret SECRET]
+    \\                       [--scope SCOPE]
+    \\                       [--model REF] [--base-url URL] [--thinking LEVEL] [--agent-dir DIR]
     \\  jig auth logout <provider> [--agent-dir DIR]
     \\  jig auth check [provider] [--json] [--agent-dir DIR]
     \\  jig auth status [--json] [--agent-dir DIR]
     \\  jig auth list [--agent-dir DIR]
-    \\  jig login ...                     Alias for `jig auth login`
+    \\  jig auth login ...                Alias for `jig login`
     \\
     \\Preset providers: deepseek, openai, anthropic
     \\
+    \\Scripts: pipe the key on stdin so it never appears in shell history or
+    \\process arguments:
+    \\  printenv DEEPSEEK_API_KEY | jig login deepseek
+    \\  printenv OPENAI_API_KEY | jig login openai
+    \\`--api-key KEY` is still accepted for compatibility (`'$ENV_VAR'` expands
+    \\an environment variable), but piped stdin is preferred.
+    \\
     \\Custom providers (any OpenAI-compatible, Anthropic Messages, or OpenAI
     \\Responses endpoint):
-    \\  jig auth login <name> --base-url URL --model MODEL --api-key KEY [--wire WIRE]
-    \\  jig auth login other   # interactive: provider id, base URL, model, format, key
+    \\  jig login <name> --base-url URL --model MODEL [--wire WIRE] < key.txt
+    \\  jig login other   # interactive: provider id, base URL, model, format, key
     \\`--wire` is completions (default), anthropic, or responses. Login stores
     \\the key and base URL in auth.json (0600) and the provider definition
     \\(base_url, model, wire) under `providers.<name>` in config.json. You can
@@ -169,10 +177,10 @@ pub const auth_help =
     \\    "wire":"completions","context_window":128000,"max_output":16384,
     \\    "reasoning":true,"vision":false,"env":"MYP_API_KEY"}}}
     \\
-    \\Interactive login (no provider or --api-key): choose from a numbered
-    \\provider list (default: deepseek), then enter the API key without echo.
-    \\Pressing Enter on the key prompt uses the provider's environment variable.
-    \\`--api-key '$ENV_VAR'` expands an environment variable.
+    \\Interactive login (terminal, no provider or --api-key): choose from a
+    \\numbered provider list (default: deepseek), then enter the API key without
+    \\echo. Pressing Enter on the key prompt uses the provider's environment
+    \\variable. In the TUI, use /login [provider] and /logout.
     \\
     \\`--oauth` runs the OAuth 2.0 device authorization grant (endpoints may also
     \\come from JIG_OAUTH_DEVICE_URL, JIG_OAUTH_TOKEN_URL, JIG_OAUTH_CLIENT_ID,
@@ -187,9 +195,10 @@ pub const auth_help =
     \\
     \\Login saves the key to <agent-dir>/auth.json (mode 0600) and the active
     \\provider, default model, thinking level, and base URL to
-    \\<agent-dir>/config.json. `check` prints ready/not_ready (exit 0/1);
-    \\`status` shows the resolved model and credential source; `list` shows
-    \\stored/environment credentials with keys masked.
+    \\<agent-dir>/config.json. Use /model in the TUI (or -m/--model) to switch
+    \\models later. `check` prints ready/not_ready (exit 0/1); `status` shows
+    \\the resolved model and credential source; `list` shows stored/environment
+    \\credentials with keys masked.
     \\
 ;
 
@@ -1342,9 +1351,36 @@ fn oauthDeviceLogin(a: Allocator, io: Io, env: *const std.process.Environ.Map, o
 
 fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir: []const u8, provider_in: []const u8) u8 {
     const tty = isTty();
+    const cfg_file = config.loadConfigFile(a, io, agent_dir);
     var provider = lowerDup(a, std.mem.trim(u8, provider_in, " \t\r\n"));
     if (provider.len == 0) {
-        provider = if (tty) promptProvider(a, io) else "deepseek";
+        if (!tty) {
+            var choices: std.ArrayList(u8) = .empty;
+            for (config.presets, 0..) |p, idx| {
+                if (idx > 0) choices.appendSlice(a, ", ") catch {};
+                choices.appendSlice(a, p.name) catch {};
+            }
+            var custom_names: std.ArrayList([]const u8) = .empty;
+            var pit = cfg_file.providers.iterator();
+            while (pit.next()) |e| {
+                if (config.preset(e.key_ptr.*) != null) continue;
+                custom_names.append(a, e.key_ptr.*) catch {};
+            }
+            std.mem.sort([]const u8, custom_names.items, {}, struct {
+                fn less(_: void, x: []const u8, y: []const u8) bool {
+                    return std.mem.lessThan(u8, x, y);
+                }
+            }.less);
+            for (custom_names.items) |name| {
+                choices.appendSlice(a, ", ") catch {};
+                choices.appendSlice(a, name) catch {};
+            }
+            eprint(io, "error: provider is required when stdin/stdout is not a terminal\n", .{});
+            eprint(io, "providers: {s}\n", .{choices.items});
+            eprint(io, "usage: jig login <provider> [options] (or run `jig login` interactively)\n", .{});
+            return 2;
+        }
+        provider = promptProvider(a, io);
     }
     if (provider.len == 0) return 2;
     if (std.mem.eql(u8, provider, "other") or (std.mem.eql(u8, provider, "custom") and tty)) {
@@ -1356,7 +1392,6 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
         if (name.len == 0) return 2;
         provider = lowerDup(a, name);
     }
-    const cfg_file = config.loadConfigFile(a, io, agent_dir);
     const preset = config.preset(provider);
     const custom_cfg = cfg_file.providers.get(provider);
     var base_url = util.trimSpace(o.base_url);
@@ -1448,7 +1483,12 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
         }
     }
     if (key.len == 0) {
-        eprint(io, "error: no API key supplied. Pass --api-key or set {s}.\n", .{if (env_name.len > 0) env_name else "JIG_API_KEY"});
+        const env_hint = if (env_name.len > 0) env_name else "YOUR_API_KEY";
+        eprint(io, "error: no API key supplied. Pipe it on stdin (e.g. printenv {s} | jig login {s}), set {s}, or pass --api-key.\n", .{
+            env_hint,
+            provider,
+            if (env_name.len > 0) env_name else "JIG_API_KEY",
+        });
         return 1;
     }
     if (model_ref.len == 0) {
@@ -1496,6 +1536,7 @@ fn authLogin(o: Options, a: Allocator, io: Io, env: *const std.process.Environ.M
     if (base_url.len > 0) out.print(a, " | Base URL: {s}", .{base_url}) catch {};
     if (save_wire) |w| out.print(a, " | Wire: {s}", .{config.wireName(w)}) catch {};
     out.print(a, "\n  Config: {s}\n", .{cfg_path}) catch {};
+    out.appendSlice(a, "  Tip: use /model in the TUI (or -m/--model) to switch models.\n") catch {};
     stdout(io, out.items);
     return 0;
 }
@@ -1714,7 +1755,7 @@ fn authList(a: Allocator, io: Io, env: *const std.process.Environ.Map, agent_dir
     }.less);
     var out: std.ArrayList(u8) = .empty;
     if (names.items.len == 0) {
-        out.appendSlice(a, "No credentials configured. Run `jig auth login <provider>`.\n") catch {};
+        out.appendSlice(a, "No credentials configured. Run `jig login <provider>`.\n") catch {};
     }
     for (names.items) |name| {
         var key: []const u8 = "";

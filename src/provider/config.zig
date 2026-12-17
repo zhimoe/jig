@@ -711,7 +711,40 @@ pub fn authMissing(model: Model) bool {
 
 /// Human-readable missing-credential error shared by all frontends.
 pub fn missingAuthMessage(a: Allocator, provider: []const u8) Allocator.Error![]u8 {
-    return a.print("no API key configured for provider '{s}'. Set the provider environment variable or run `jig auth login {s}`.", .{ provider, provider });
+    return a.print("no API key configured for provider '{s}'. Set the provider environment variable or run `jig login {s}`.", .{ provider, provider });
+}
+
+/// Lists sorted provider names with credentials stored in <agent_dir>/auth.json
+/// (environment variables and config.json keys are not included).
+pub fn storedAuthProviders(a: Allocator, io: Io, agent_dir: []const u8) ![][]const u8 {
+    const p = try util.join(a, &.{ agent_dir, "auth.json" });
+    const raw = util.readFile(a, io, p, 1 << 20) orelse return &.{};
+    const v = json.parse(a, raw) catch return &.{};
+    if (v != .object) return &.{};
+    const root = if (json.get(v, "providers")) |provs| (if (provs == .object) provs else v) else v;
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = root.object.iterator();
+    while (it.next()) |e| {
+        const val = e.value_ptr.*;
+        if (val != .object) continue;
+        const entry = parseAuthEntry(val);
+        if (entry.api_key.len == 0 and entry.base_url.len == 0 and entry.refresh_token.len == 0) continue;
+        const name = std.ascii.allocLowerString(a, e.key_ptr.*) catch e.key_ptr.*;
+        var dup = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try out.append(a, name);
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    return out.items;
 }
 
 /// Writes an API key into `<agent_dir>/auth.json` in pi-compatible shape,
@@ -801,7 +834,7 @@ pub fn removeApiKey(a: Allocator, io: Io, agent_dir: []const u8, provider: []con
 }
 
 /// Persists the active provider/model/thinking/base URL/wire chosen by
-/// `auth login` into <agent_dir>/config.json, preserving unrelated keys.
+/// `jig login` into <agent_dir>/config.json, preserving unrelated keys.
 /// Custom providers (and preset wire overrides) are stored under `providers`.
 pub fn saveLoginConfig(a: Allocator, io: Io, agent_dir: []const u8, provider: []const u8, model_ref: []const u8, effort: []const u8, base_url: []const u8, wire: ?Wire) !void {
     const p = try util.join(a, &.{ agent_dir, "config.json" });
@@ -916,7 +949,7 @@ test "custom provider config resolves base url, wire, model, and metadata" {
     try std.testing.expect(!r.auth_missing);
 }
 
-test "config.json custom provider persists through auth login helpers" {
+test "config.json custom provider persists through login helpers" {
     const gpa = std.testing.allocator;
     var threaded: Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();

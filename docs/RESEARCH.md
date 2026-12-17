@@ -146,7 +146,7 @@ load session
 - TUI/HTTP 的 `/model`、`/mode`、`/thinking`、`/goal` 更新同步写回 session；CLI 一次性 flags 默认仅覆盖本次运行；
 - fork 复制 settings，清空 parent/subagent scope（若后续引入）；
 - 显式 `--resume <id>` 找不到会话必须报错，不静默新建；
-- 凭据缺失时 TUI/Web 可打开历史并显示 warning，禁止新 turn 并提示 `jig auth login <provider>`；CLI 带 prompt 运行时直接报缺 key。
+- 凭据缺失时 TUI/Web 可打开历史并显示 warning，禁止新 turn 并提示 `jig login <provider>`（TUI 内为 `/login <provider>`）；CLI 带 prompt 运行时直接报缺 key。
 
 ### 4.3 索引、标题与 preview
 

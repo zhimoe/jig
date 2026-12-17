@@ -48,6 +48,8 @@ const SlashCmd = struct {
 const slash_commands = [_]SlashCmd{
     .{ .name = "/help", .desc = "Show commands and shortcuts" },
     .{ .name = "/model", .desc = "Show or switch provider/model", .takes_arg = true },
+    .{ .name = "/login", .desc = "Sign in and save a provider API key", .takes_arg = true },
+    .{ .name = "/logout", .desc = "Remove a stored provider credential", .takes_arg = true },
     .{ .name = "/mode", .desc = "Set permission mode (auto|yolo)", .takes_arg = true },
     .{ .name = "/thinking", .desc = "Set reasoning effort (low|medium|high)", .takes_arg = true },
     .{ .name = "/goal", .desc = "Verify completion against a condition", .takes_arg = true },
@@ -715,6 +717,29 @@ const PickerState = struct {
     show_all: bool = false,
 };
 
+const AuthStage = enum { pick_login, enter_key, pick_logout };
+
+const AuthProviderItem = struct {
+    id: []const u8,
+    meta: []const u8,
+    env: []const u8 = "",
+    base_url: []const u8 = "",
+    default_model: []const u8 = "",
+};
+
+const AuthFlow = struct {
+    arena: std.heap.ArenaAllocator,
+    stage: AuthStage,
+    items: []AuthProviderItem = &.{},
+    selected: usize = 0,
+    provider: []const u8 = "",
+    env: []const u8 = "",
+    base_url: []const u8 = "",
+    default_model: []const u8 = "",
+    key_buf: std.ArrayList(u8) = .empty,
+    error_text: []const u8 = "",
+};
+
 const App = struct {
     gpa: Allocator,
     io: Io,
@@ -741,6 +766,7 @@ const App = struct {
     palette_sel: usize = 0,
     palette_dismissed: bool = false,
     picker: ?*PickerState = null,
+    auth_flow: ?*AuthFlow = null,
     banner_info: BannerInfo,
     dirty: bool = true,
     quit: bool = false,
@@ -817,9 +843,13 @@ const App = struct {
         return true;
     }
 
+    fn missingAuthHint(a: Allocator, provider_name: []const u8) Allocator.Error![]u8 {
+        return a.print("no API key configured for provider '{s}'. Set the provider environment variable or run `/login {s}`.", .{ provider_name, provider_name });
+    }
+
     fn addAuthWarningIfNeeded(self: *App) void {
         if (!config.authMissing(self.agent.model)) return;
-        const msg = config.missingAuthMessage(self.gpa, self.agent.model.provider) catch return;
+        const msg = App.missingAuthHint(self.gpa, self.agent.model.provider) catch return;
         defer self.gpa.free(msg);
         self.state.addBlock(.err, "auth", msg);
     }
@@ -831,6 +861,7 @@ const App = struct {
         }
         self.worker = null;
         closePicker(self);
+        closeAuthFlow(self);
         if (self.queued) |q| self.gpa.free(q);
         if (self.session) |s| s.deinit();
         for (self.history.items) |h| self.gpa.free(h);
@@ -997,7 +1028,7 @@ const App = struct {
 
     fn startTurn(self: *App, prompt_in: []const u8) void {
         if (config.authMissing(self.agent.model)) {
-            const msg = config.missingAuthMessage(self.gpa, self.agent.model.provider) catch "no API key configured for the selected provider";
+            const msg = App.missingAuthHint(self.gpa, self.agent.model.provider) catch "no API key configured for the selected provider";
             defer self.gpa.free(msg);
             self.state.addBlock(.err, "auth", msg);
             return;
@@ -1677,6 +1708,671 @@ fn buildResumePickerCard(a: Allocator, app: *App, p: *PickerState, cols: usize, 
     return out.items;
 }
 
+// ---- Provider auth (/login, /logout) ---------------------------------------------------
+
+fn authStrLess(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+fn authNameInList(list: []const []const u8, name: []const u8) bool {
+    for (list) |item| {
+        if (std.ascii.eqlIgnoreCase(item, name)) return true;
+    }
+    return false;
+}
+
+fn authProviderEnv(cfg: config.ConfigFile, pid: []const u8) []const u8 {
+    if (config.preset(pid)) |p| {
+        if (p.env.len > 0) return p.env;
+    }
+    if (cfg.providers.get(pid)) |c| {
+        if (c.env.len > 0) return c.env;
+    }
+    return "";
+}
+
+fn authStripProviderPrefix(pid: []const u8, ref: []const u8) []const u8 {
+    if (ref.len > pid.len and std.mem.startsWith(u8, ref, pid) and ref[pid.len] == '/') {
+        return ref[pid.len + 1 ..];
+    }
+    return ref;
+}
+
+fn authProviderDefaultModel(a: Allocator, cfg: config.ConfigFile, pid: []const u8) []const u8 {
+    if (cfg.provider.len > 0 and std.ascii.eqlIgnoreCase(cfg.provider, pid) and cfg.model.len > 0) {
+        const id = authStripProviderPrefix(pid, cfg.model);
+        if (id.len > 0) return a.dupe(u8, id) catch id;
+    }
+    if (cfg.providers.get(pid)) |c| {
+        if (c.model.len > 0) return c.model;
+    }
+    if (config.preset(pid)) |p| return p.default_model;
+    return "";
+}
+
+fn authProviderBaseUrl(cfg: config.ConfigFile, existing: ?config.AuthEntry, pid: []const u8) []const u8 {
+    if (cfg.providers.get(pid)) |c| {
+        if (c.base_url.len > 0) return c.base_url;
+    }
+    if ((cfg.provider.len == 0 or std.ascii.eqlIgnoreCase(cfg.provider, pid)) and cfg.base_url.len > 0) return cfg.base_url;
+    if (existing) |e| {
+        if (e.base_url.len > 0) return e.base_url;
+    }
+    return "";
+}
+
+fn buildLoginItems(app: *App, fa: Allocator, cfg: config.ConfigFile, stored: []const []const u8) ![]AuthProviderItem {
+    var items: std.ArrayList(AuthProviderItem) = .empty;
+    for (config.presets) |p| {
+        const env_val = if (p.env.len > 0) util.trimSpace(util.getenv(app.env, p.env)) else "";
+        var meta_buf: std.ArrayList(u8) = .empty;
+        try meta_buf.print(fa, "default {s}", .{p.default_model});
+        if (p.env.len > 0) try meta_buf.print(fa, " · {s}", .{p.env});
+        if (authNameInList(stored, p.name)) try meta_buf.appendSlice(fa, " · saved");
+        if (env_val.len > 0) try meta_buf.appendSlice(fa, " · env set");
+        if (std.mem.eql(u8, app.agent.model.provider, p.name)) try meta_buf.appendSlice(fa, " · current");
+        try items.append(fa, .{
+            .id = p.name,
+            .meta = meta_buf.items,
+            .env = p.env,
+            .default_model = p.default_model,
+        });
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    var pit = cfg.providers.iterator();
+    while (pit.next()) |e| {
+        if (config.preset(e.key_ptr.*) != null) continue;
+        try names.append(fa, e.key_ptr.*);
+    }
+    std.mem.sort([]const u8, names.items, {}, authStrLess);
+    for (names.items) |name| {
+        const c = cfg.providers.get(name) orelse continue;
+        const env_val = if (c.env.len > 0) util.trimSpace(util.getenv(app.env, c.env)) else "";
+        const model = authProviderDefaultModel(fa, cfg, name);
+        var meta_buf: std.ArrayList(u8) = .empty;
+        try meta_buf.appendSlice(fa, "custom");
+        if (c.base_url.len > 0) try meta_buf.print(fa, " · {s}", .{c.base_url});
+        if (model.len > 0) try meta_buf.print(fa, " · {s}", .{model});
+        if (authNameInList(stored, name)) try meta_buf.appendSlice(fa, " · saved");
+        if (env_val.len > 0) try meta_buf.appendSlice(fa, " · env set");
+        if (std.mem.eql(u8, app.agent.model.provider, name)) try meta_buf.appendSlice(fa, " · current");
+        try items.append(fa, .{
+            .id = name,
+            .meta = meta_buf.items,
+            .env = c.env,
+            .base_url = c.base_url,
+            .default_model = model,
+        });
+    }
+    return items.items;
+}
+
+fn closeAuthFlow(app: *App) void {
+    if (app.auth_flow) |f| {
+        @memset(f.key_buf.items, 0);
+        f.arena.deinit();
+        app.gpa.destroy(f);
+        app.auth_flow = null;
+    }
+}
+
+fn authFlowSetProvider(app: *App, f: *AuthFlow, item: *const AuthProviderItem) void {
+    f.provider = item.id;
+    f.env = item.env;
+    f.base_url = item.base_url;
+    f.default_model = item.default_model;
+    f.stage = .enter_key;
+    f.error_text = "";
+    @memset(f.key_buf.items, 0);
+    f.key_buf.clearRetainingCapacity();
+    app.dirty = true;
+}
+
+fn openLogin(app: *App, provider_in: []const u8) void {
+    if (app.worker != null) {
+        app.state.addBlock(.err, "", "Cannot change credentials while a turn is running.");
+        return;
+    }
+    closePicker(app);
+    const f = app.gpa.create(AuthFlow) catch {
+        app.state.addBlock(.err, "", "cannot open login");
+        return;
+    };
+    f.* = .{ .arena = .init(app.gpa), .stage = .pick_login };
+    const fa = f.arena.allocator();
+    const cfg = config.loadConfigFile(fa, app.io, app.agent_dir);
+    const stored = config.storedAuthProviders(fa, app.io, app.agent_dir) catch &.{};
+    const items = buildLoginItems(app, fa, cfg, stored) catch {
+        f.arena.deinit();
+        app.gpa.destroy(f);
+        app.state.addBlock(.err, "", "cannot prepare login");
+        return;
+    };
+    f.items = items;
+    const arg = std.mem.trim(u8, provider_in, " \t\r\n");
+    if (arg.len > 0) {
+        const pid = std.ascii.allocLowerString(fa, arg) catch arg;
+        var matched: ?*const AuthProviderItem = null;
+        for (items) |*it| {
+            if (std.mem.eql(u8, it.id, pid)) {
+                matched = it;
+                break;
+            }
+        }
+        if (matched == null) {
+            var names: std.ArrayList(u8) = .empty;
+            for (items, 0..) |it, idx| {
+                if (idx > 0) names.appendSlice(fa, ", ") catch {};
+                names.appendSlice(fa, it.id) catch {};
+            }
+            const msg = fa.print("unknown provider '{s}'. Available: {s} (configure custom providers with `jig login <name> --base-url ... --model ...`).", .{ pid, names.items }) catch "unknown provider";
+            app.state.addBlock(.err, "login", msg);
+            f.arena.deinit();
+            app.gpa.destroy(f);
+            return;
+        }
+        authFlowSetProvider(app, f, matched.?);
+    } else {
+        f.selected = 0;
+    }
+    app.auth_flow = f;
+    app.dirty = true;
+}
+
+fn performLogout(app: *App, provider_in: []const u8) void {
+    if (app.worker != null) {
+        app.state.addBlock(.err, "", "Cannot change credentials while a turn is running.");
+        return;
+    }
+    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+    const pid = std.ascii.allocLowerString(ta, std.mem.trim(u8, provider_in, " \t\r\n")) catch std.mem.trim(u8, provider_in, " \t\r\n");
+    if (pid.len == 0) {
+        app.state.addBlock(.err, "", "usage: /logout [provider]");
+        return;
+    }
+    const removed = config.removeApiKey(ta, app.io, app.agent_dir, pid) catch |e| {
+        const msg = ta.print("cannot remove credentials for '{s}': {s}", .{ pid, @errorName(e) }) catch "cannot remove credentials";
+        app.state.addBlock(.err, "logout", msg);
+        return;
+    };
+    const auth_path = util.join(ta, &.{ app.agent_dir, "auth.json" }) catch "";
+    if (!removed) {
+        const msg = ta.print("No stored credentials for '{s}' in {s}", .{ pid, auth_path }) catch "No stored credentials";
+        app.state.addBlock(.info, "logout", msg);
+        return;
+    }
+    const was_current = std.ascii.eqlIgnoreCase(app.agent.model.provider, pid);
+    if (was_current) refreshAgentCredentials(app);
+    var msg: std.ArrayList(u8) = .empty;
+    msg.print(ta, "Removed stored {s} credentials from {s}", .{ pid, auth_path }) catch {};
+    if (was_current) {
+        if (config.authMissing(app.agent.model)) {
+            msg.print(ta, " · no API key for {s}/{s} now (use /login {s})", .{ app.agent.model.provider, app.agent.model.id, pid }) catch {};
+        } else {
+            const cfg = config.loadConfigFile(ta, app.io, app.agent_dir);
+            const env_name = authProviderEnv(cfg, pid);
+            if (env_name.len > 0 and util.trimSpace(util.getenv(app.env, env_name)).len > 0) {
+                msg.print(ta, " · environment variable {s} still provides a key", .{env_name}) catch {};
+            }
+        }
+    }
+    app.state.addBlock(.info, "logout", msg.items);
+}
+
+fn openLogout(app: *App, provider_in: []const u8) void {
+    if (app.worker != null) {
+        app.state.addBlock(.err, "", "Cannot change credentials while a turn is running.");
+        return;
+    }
+    const arg = std.mem.trim(u8, provider_in, " \t\r\n");
+    if (arg.len > 0) {
+        performLogout(app, arg);
+        return;
+    }
+    closePicker(app);
+    const f = app.gpa.create(AuthFlow) catch {
+        app.state.addBlock(.err, "", "cannot open logout");
+        return;
+    };
+    f.* = .{ .arena = .init(app.gpa), .stage = .pick_logout };
+    const fa = f.arena.allocator();
+    const stored = config.storedAuthProviders(fa, app.io, app.agent_dir) catch &.{};
+    if (stored.len == 0) {
+        f.arena.deinit();
+        app.gpa.destroy(f);
+        app.state.addBlock(.info, "logout", "No stored credentials in auth.json (environment variables are unchanged).");
+        return;
+    }
+    var items: std.ArrayList(AuthProviderItem) = .empty;
+    for (stored) |name| {
+        items.append(fa, .{ .id = name, .meta = "stored in auth.json" }) catch {};
+    }
+    f.items = items.items;
+    f.selected = 0;
+    app.auth_flow = f;
+    app.dirty = true;
+}
+
+fn copyModelIntoAgent(app: *App, model_in: config.Model) void {
+    var m = model_in;
+    const aa = app.agent.arena.allocator();
+    m.provider = aa.dupe(u8, m.provider) catch m.provider;
+    m.id = aa.dupe(u8, m.id) catch m.id;
+    m.base_url = aa.dupe(u8, m.base_url) catch m.base_url;
+    m.api_key = aa.dupe(u8, m.api_key) catch m.api_key;
+    app.agent.model = m;
+    app.banner_info.provider_name = app.agent.model.provider;
+    app.banner_info.model = app.agent.model.id;
+    app.banner_info.effort = if (app.agent.settings.effort.len > 0) app.agent.settings.effort else "high";
+}
+
+fn refreshAgentCredentials(app: *App) void {
+    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+    const cfg = config.loadConfigFile(ta, app.io, app.agent_dir);
+    var auth = config.loadAuth(app.gpa, app.io, app.env, app.agent_dir);
+    defer auth.deinit();
+    const cur = app.agent.model;
+    const ref = ta.print("{s}/{s}", .{ cur.provider, cur.id }) catch return;
+    const settings: config.Settings = .{
+        .agent_dir = app.agent_dir,
+        .cwd = app.cwd,
+        .model_ref = ref,
+        .provider = cur.provider,
+        .model_explicit = true,
+        .effort = app.agent.settings.effort,
+        .effort_explicit = true,
+        .base_url = cur.base_url,
+        .api_key = "",
+        .wire = cur.wire,
+        .mode = app.agent.settings.mode,
+        .mode_explicit = true,
+        .goal = app.agent.goal,
+        .goal_explicit = true,
+    };
+    const res = config.resolveModel(ta, app.env, &auth, cfg, settings) catch return;
+    copyModelIntoAgent(app, res.model);
+}
+
+fn finishLogin(app: *App, key_in: []const u8, used_env: bool, env_name: []const u8) void {
+    const flow = app.auth_flow orelse return;
+    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+    const pid = flow.provider;
+    const key = std.mem.trim(u8, key_in, " \t\r\n");
+    if (!used_env and key.len == 0) {
+        flow.error_text = "API key cannot be empty";
+        app.dirty = true;
+        return;
+    }
+    const cfg = config.loadConfigFile(ta, app.io, app.agent_dir);
+    const auth_path = util.join(ta, &.{ app.agent_dir, "auth.json" }) catch "";
+    const cur = app.agent.model;
+    const same_provider = std.ascii.eqlIgnoreCase(cur.provider, pid);
+    var target_model: []const u8 = "";
+    if (same_provider) {
+        target_model = cur.id;
+    } else {
+        target_model = authProviderDefaultModel(ta, cfg, pid);
+    }
+
+    if (!used_env) {
+        var existing_auth = config.loadAuth(app.gpa, app.io, app.env, app.agent_dir);
+        defer existing_auth.deinit();
+        const base = authProviderBaseUrl(cfg, existing_auth.get(pid), pid);
+        config.saveApiKeyWithBase(ta, app.io, app.agent_dir, pid, key, base) catch |e| {
+            const msg = ta.print("cannot save {s} credentials: {s}", .{ pid, @errorName(e) }) catch "cannot save credentials";
+            app.state.addBlock(.err, "login", msg);
+            closeAuthFlow(app);
+            app.dirty = true;
+            return;
+        };
+    }
+
+    var auth = config.loadAuth(app.gpa, app.io, app.env, app.agent_dir);
+    defer auth.deinit();
+    var msg: std.ArrayList(u8) = .empty;
+    if (used_env) {
+        msg.print(ta, "Using {s} from environment ({s}); no key written to disk", .{ pid, env_name }) catch {};
+    } else {
+        msg.print(ta, "Saved {s} API key to {s} (0600)", .{ pid, auth_path }) catch {};
+    }
+
+    if (same_provider) {
+        const ref = ta.print("{s}/{s}", .{ cur.provider, cur.id }) catch "";
+        const settings: config.Settings = .{
+            .agent_dir = app.agent_dir,
+            .cwd = app.cwd,
+            .model_ref = ref,
+            .provider = cur.provider,
+            .model_explicit = true,
+            .effort = app.agent.settings.effort,
+            .effort_explicit = true,
+            .base_url = cur.base_url,
+            .api_key = "",
+            .wire = cur.wire,
+            .mode = app.agent.settings.mode,
+            .mode_explicit = true,
+            .goal = app.agent.goal,
+            .goal_explicit = true,
+        };
+        const res: ?config.Resolved = config.resolveModel(ta, app.env, &auth, cfg, settings) catch null;
+        if (res) |r| {
+            copyModelIntoAgent(app, r.model);
+            msg.print(ta, " · model {s}/{s} · use /model to switch models", .{ app.agent.model.provider, app.agent.model.id }) catch {};
+            if (r.auth_missing) msg.appendSlice(ta, " · warning: credentials not resolved") catch {};
+        } else {
+            msg.print(ta, " · current model {s}/{s} · use /model to switch models", .{ cur.provider, cur.id }) catch {};
+        }
+    } else if (target_model.len > 0) {
+        const ref = ta.print("{s}/{s}", .{ pid, target_model }) catch "";
+        const settings: config.Settings = .{
+            .agent_dir = app.agent_dir,
+            .cwd = app.cwd,
+            .model_ref = ref,
+            .provider = pid,
+            .model_explicit = true,
+            .effort = app.agent.settings.effort,
+            .effort_explicit = true,
+            .api_key = "",
+            .mode = app.agent.settings.mode,
+            .mode_explicit = true,
+            .goal = app.agent.goal,
+            .goal_explicit = true,
+        };
+        if (config.resolveModel(ta, app.env, &auth, cfg, settings)) |r| {
+            const pr = app.persistSessionPatch(.{ .provider = r.model.provider, .model = r.model.id }, "model");
+            if (pr == .failed) {
+                closeAuthFlow(app);
+                app.dirty = true;
+                return;
+            }
+            copyModelIntoAgent(app, r.model);
+            msg.print(ta, " · switched to {s}/{s} · use /model to switch models", .{ app.agent.model.provider, app.agent.model.id }) catch {};
+            if (r.auth_missing) msg.appendSlice(ta, " · warning: credentials not resolved") catch {};
+        } else |_| {
+            msg.print(ta, " · current model {s}/{s} · use /model to switch models", .{ cur.provider, cur.id }) catch {};
+        }
+    } else {
+        msg.print(ta, " · current model {s}/{s} · configure providers.{s}.model to select it, or use /model", .{ cur.provider, cur.id, pid }) catch {};
+    }
+    app.state.addBlock(.info, "login", msg.items);
+    closeAuthFlow(app);
+    app.dirty = true;
+}
+
+fn authFlowKeyAppend(f: *AuthFlow, text: []const u8) bool {
+    const fa = f.arena.allocator();
+    var changed = false;
+    for (text) |ch| {
+        if (ch < 0x20 or ch == 0x7f) continue;
+        if (f.key_buf.items.len >= 4096) break;
+        f.key_buf.append(fa, ch) catch break;
+        changed = true;
+    }
+    return changed;
+}
+
+fn handleAuthFlowKey(app: *App, key: term.Key) void {
+    const f = app.auth_flow orelse return;
+    switch (f.stage) {
+        .pick_login, .pick_logout => switch (key) {
+            .up, .shift_tab => {
+                if (f.items.len > 0) f.selected = if (f.selected == 0) f.items.len - 1 else f.selected - 1;
+                app.dirty = true;
+            },
+            .down, .tab => {
+                if (f.items.len > 0) f.selected = (f.selected + 1) % f.items.len;
+                app.dirty = true;
+            },
+            .home => {
+                f.selected = 0;
+                app.dirty = true;
+            },
+            .end => {
+                if (f.items.len > 0) f.selected = f.items.len - 1;
+                app.dirty = true;
+            },
+            .enter => {
+                if (f.items.len == 0) return;
+                const item = &f.items[@min(f.selected, f.items.len - 1)];
+                if (f.stage == .pick_login) {
+                    authFlowSetProvider(app, f, item);
+                } else {
+                    const pid = app.gpa.dupe(u8, item.id) catch return;
+                    defer app.gpa.free(pid);
+                    closeAuthFlow(app);
+                    performLogout(app, pid);
+                    app.dirty = true;
+                }
+            },
+            .esc, .ctrl_c => {
+                closeAuthFlow(app);
+                app.dirty = true;
+            },
+            else => {},
+        },
+        .enter_key => switch (key) {
+            .rune => |cp| {
+                if (cp >= 0x20 and cp != 0x7f) {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch return;
+                    if (authFlowKeyAppend(f, buf[0..n])) app.dirty = true;
+                }
+            },
+            .paste => |s| {
+                if (authFlowKeyAppend(f, s)) app.dirty = true;
+            },
+            .backspace, .delete => {
+                if (f.key_buf.items.len > 0) {
+                    var i = f.key_buf.items.len - 1;
+                    while (i > 0 and util.isContinuation(f.key_buf.items[i])) i -= 1;
+                    @memset(f.key_buf.items[i..], 0);
+                    f.key_buf.shrinkRetainingCapacity(i);
+                    app.dirty = true;
+                }
+            },
+            .ctrl_u => {
+                @memset(f.key_buf.items, 0);
+                f.key_buf.clearRetainingCapacity();
+                app.dirty = true;
+            },
+            .enter => {
+                const key_trim = std.mem.trim(u8, f.key_buf.items, " \t\r\n");
+                if (key_trim.len == 0) {
+                    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+                    defer tmp.deinit();
+                    const ta = tmp.allocator();
+                    const stored = config.storedAuthProviders(ta, app.io, app.agent_dir) catch &.{};
+                    const env_key = if (f.env.len > 0) util.trimSpace(util.getenv(app.env, f.env)) else "";
+                    if (env_key.len > 0 and !authNameInList(stored, f.provider)) {
+                        finishLogin(app, "", true, f.env);
+                    } else {
+                        f.error_text = if (env_key.len > 0)
+                            "API key cannot be empty (a stored key exists; Esc to cancel)"
+                        else
+                            "API key cannot be empty (Esc to cancel)";
+                        app.dirty = true;
+                    }
+                    return;
+                }
+                finishLogin(app, key_trim, false, f.env);
+            },
+            .esc, .ctrl_c => {
+                closeAuthFlow(app);
+                app.dirty = true;
+            },
+            else => {},
+        },
+    }
+}
+
+fn buildAuthCard(a: Allocator, app: *App, f: *AuthFlow, cols: usize, rows: usize, color: bool) ![]const []const u8 {
+    const max_items: usize = @min(8, @max(1, (rows -| 12) / 2));
+    const box_w: usize = @min(@max(cols -| 4, 44), 120);
+    const content_w: usize = box_w -| 2;
+    const indent = "  ";
+    const bc = sgr(color, theme.sgr.border);
+    const rst = if (color) esc_reset else "";
+    var out: std.ArrayList([]const u8) = .empty;
+
+    var title_plain: []const u8 = " Sign in ";
+    switch (f.stage) {
+        .pick_login => title_plain = " Sign in to provider ",
+        .enter_key => title_plain = a.print(" Sign in · {s} ", .{f.provider}) catch " Sign in ",
+        .pick_logout => title_plain = " Sign out of provider ",
+    }
+    {
+        const title_fit = fitLine(a, title_plain, content_w -| 2) catch " Sign in ";
+        const rem = box_w -| (3 + visibleWidth(title_fit));
+        var top: std.ArrayList(u8) = .empty;
+        try top.appendSlice(a, indent);
+        if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+        try top.appendSlice(a, "╭─");
+        try top.appendSlice(a, rst);
+        try top.appendSlice(a, cwrap(a, color, theme.sgr.accent_bold, title_fit));
+        if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+        for (0..rem) |_| try top.appendSlice(a, "─");
+        try top.appendSlice(a, "╮");
+        try top.appendSlice(a, rst);
+        try out.append(a, try top.toOwnedSlice(a));
+    }
+
+    const pushRow = struct {
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, border_code: []const u8, reset_code: []const u8, content: []const u8) !void {
+            var row: std.ArrayList(u8) = .empty;
+            try row.appendSlice(alloc, ind);
+            if (border_code.len > 0) try row.print(alloc, "\x1b[{s}", .{border_code});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset_code);
+            try row.appendSlice(alloc, content);
+            if (border_code.len > 0) try row.print(alloc, "\x1b[{s}", .{border_code});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset_code);
+            try dst.append(alloc, try row.toOwnedSlice(alloc));
+        }
+    }.call;
+    const pushPlain = struct {
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, border_code: []const u8, reset_code: []const u8, w: usize, content: []const u8) !void {
+            const fitted = try fitLine(alloc, content, w);
+            const paced = try padRight(alloc, fitted, w);
+            try pushRow(alloc, dst, ind, border_code, reset_code, paced);
+        }
+    }.call;
+
+    switch (f.stage) {
+        .pick_login, .pick_logout => {
+            const count = f.items.len;
+            if (count == 0) {
+                try pushPlain(a, &out, indent, bc, rst, content_w, " No providers available");
+            } else {
+                if (f.selected >= count) f.selected = count - 1;
+                const sel = f.selected;
+                var start: usize = 0;
+                if (sel >= max_items) start = sel - max_items + 1;
+                const end = @min(count, start + max_items);
+                for (f.items[start..end], start..) |item, idx| {
+                    const is_sel = idx == sel;
+                    const marker = if (is_sel) "▸ " else "  ";
+                    const id_room: usize = 12;
+                    const id_fit = fitLine(a, item.id, id_room) catch item.id;
+                    const id_pad = try padRight(a, id_fit, id_room);
+                    const meta_room = content_w -| (id_room + 4);
+                    const meta_fit = fitLine(a, item.meta, meta_room) catch item.meta;
+                    var content: std.ArrayList(u8) = .empty;
+                    try content.appendSlice(a, " ");
+                    try content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.accent_bold else theme.sgr.muted, marker));
+                    try content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.text_bold else theme.sgr.text, id_pad));
+                    try content.appendSlice(a, "  ");
+                    try content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.muted else theme.sgr.dim_text, meta_fit));
+                    const paced = try padRight(a, content.items, content_w);
+                    try pushRow(a, &out, indent, bc, rst, paced);
+                }
+            }
+            try pushPlain(a, &out, indent, bc, rst, content_w, "");
+            const hint = if (f.stage == .pick_login)
+                " ↑/↓ select · Enter sign in · Esc cancel"
+            else
+                " ↑/↓ select · Enter remove · Esc cancel";
+            try pushPlain(a, &out, indent, bc, rst, content_w, hint);
+        },
+        .enter_key => {
+            var details: std.ArrayList(u8) = .empty;
+            try details.appendSlice(a, " ");
+            try details.appendSlice(a, cwrap(a, color, theme.sgr.muted, "Provider: "));
+            try details.appendSlice(a, cwrap(a, color, theme.sgr.text_bold, f.provider));
+            if (f.default_model.len > 0) {
+                try details.appendSlice(a, cwrap(a, color, theme.sgr.muted, " · default "));
+                try details.appendSlice(a, cwrap(a, color, theme.sgr.text, f.default_model));
+            }
+            if (std.mem.eql(u8, app.agent.model.provider, f.provider)) {
+                try details.appendSlice(a, cwrap(a, color, theme.sgr.muted, " · current"));
+            }
+            try pushPlain(a, &out, indent, bc, rst, content_w, details.items);
+
+            var info_line: std.ArrayList(u8) = .empty;
+            if (f.base_url.len > 0) {
+                try info_line.print(a, " Base URL: {s}", .{f.base_url});
+            } else if (f.env.len > 0) {
+                try info_line.print(a, " Environment: {s}", .{f.env});
+            } else {
+                try info_line.appendSlice(a, " Credentials are saved to auth.json (0600)");
+            }
+            try pushPlain(a, &out, indent, bc, rst, content_w, info_line.items);
+
+            var key_content: std.ArrayList(u8) = .empty;
+            try key_content.appendSlice(a, " ");
+            try key_content.appendSlice(a, cwrap(a, color, theme.sgr.muted, "API key: "));
+            const key_room = content_w -| 12;
+            if (f.key_buf.items.len == 0) {
+                const placeholder = fitLine(a, "type or paste key (hidden)", key_room) catch "hidden";
+                try key_content.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, placeholder));
+            } else {
+                const shown_n = @min(f.key_buf.items.len, 32);
+                var masked: std.ArrayList(u8) = .empty;
+                for (0..shown_n) |_| try masked.appendSlice(a, "•");
+                if (f.key_buf.items.len > shown_n) try masked.appendSlice(a, "…");
+                const masked_fit = fitLine(a, masked.items, key_room) catch masked.items;
+                try key_content.appendSlice(a, cwrap(a, color, theme.sgr.text, masked_fit));
+            }
+            const key_pad = try padRight(a, key_content.items, content_w);
+            try pushRow(a, &out, indent, bc, rst, key_pad);
+
+            if (f.error_text.len > 0) {
+                var err_line: std.ArrayList(u8) = .empty;
+                try err_line.appendSlice(a, " ");
+                const err_fit = fitLine(a, f.error_text, content_w -| 1) catch f.error_text;
+                try err_line.appendSlice(a, cwrap(a, color, theme.sgr.danger, err_fit));
+                try pushPlain(a, &out, indent, bc, rst, content_w, err_line.items);
+            }
+            try pushPlain(a, &out, indent, bc, rst, content_w, "");
+            var hint_buf: std.ArrayList(u8) = .empty;
+            if (f.env.len > 0) {
+                try hint_buf.print(a, " Enter save · blank uses {s} from environment · Esc cancel", .{f.env});
+            } else {
+                try hint_buf.appendSlice(a, " Enter save · Esc cancel");
+            }
+            try pushPlain(a, &out, indent, bc, rst, content_w, hint_buf.items);
+        },
+    }
+
+    {
+        var bot: std.ArrayList(u8) = .empty;
+        try bot.appendSlice(a, indent);
+        if (bc.len > 0) try bot.print(a, "\x1b[{s}", .{bc});
+        try bot.appendSlice(a, "╰");
+        for (0..content_w) |_| try bot.appendSlice(a, "─");
+        try bot.appendSlice(a, "╯");
+        try bot.appendSlice(a, rst);
+        try out.append(a, try bot.toOwnedSlice(a));
+    }
+    return out.items;
+}
+
 // ---- Slash & local command handlers ----------------------------------------------------
 
 fn handleSlash(app: *App, line: []const u8) void {
@@ -1697,6 +2393,8 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\Commands:
             \\  /help                     show this help
             \\  /model [provider/model]   show or switch model
+            \\  /login [provider]         sign in and save a provider API key
+            \\  /logout [provider]        remove a stored provider credential
             \\  /mode [auto|yolo]         show or set permission mode
             \\  /yolo                     switch to full-access yolo mode
             \\  /thinking [level]         show or set reasoning effort (/effort alias)
@@ -1720,6 +2418,14 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\
             \\Keys: Enter send · Alt+Enter newline · Tab complete · Ctrl+O details · Shift+Tab mode · Drag mouse to copy · Esc stop · PgUp/PgDn scroll · Ctrl+D exit
         );
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "login")) {
+        openLogin(app, std.mem.trim(u8, it.rest(), " \t\r\n"));
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "logout")) {
+        openLogout(app, std.mem.trim(u8, it.rest(), " \t\r\n"));
         return;
     }
     if (std.mem.eql(u8, cmd, "model")) {
@@ -1758,7 +2464,7 @@ fn handleSlash(app: *App, line: []const u8) void {
         var msg: std.ArrayList(u8) = .empty;
         msg.print(a, "Switched to {s}/{s}", .{ app.agent.model.provider, app.agent.model.id }) catch {};
         if (config.authMissing(app.agent.model)) {
-            msg.print(a, " · warning: no API key for '{s}' (run `jig auth login {s}`)", .{ app.agent.model.provider, app.agent.model.provider }) catch {};
+            msg.print(a, " · warning: no API key for '{s}' (run `/login {s}`)", .{ app.agent.model.provider, app.agent.model.provider }) catch {};
         }
         app.state.addBlock(.info, "model", msg.items);
         return;
@@ -2844,9 +3550,11 @@ fn render(app: *App, frame: u32) void {
     const max_input_rows: usize = if (rows >= 22) 5 else 2;
     const input_rows: usize = std.math.clamp(total_input_lines, 1, max_input_rows);
 
-    // Optional session picker or slash-command palette overlay (suppressed in bash mode).
+    // Optional login/logout card, session picker, or slash-command palette overlay (suppressed in bash mode).
     var overlay_rows: []const []const u8 = &.{};
-    if (app.picker) |p| {
+    if (app.auth_flow) |f| {
+        overlay_rows = buildAuthCard(a, app, f, cols, rows, app.use_color) catch &.{};
+    } else if (app.picker) |p| {
         overlay_rows = buildResumePickerCard(a, app, p, cols, rows, app.use_color) catch &.{};
     } else if (!app.palette_dismissed and !app.bash_mode) {
         if (slashQuery(app.input.items)) |q| {
@@ -3376,7 +4084,13 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             break :blk state.running;
         };
 
-        if (app.picker != null) {
+        if (app.auth_flow != null) {
+            switch (key) {
+                .eof => app.quit = true,
+                .none => {},
+                else => handleAuthFlowKey(&app, key),
+            }
+        } else if (app.picker != null) {
             switch (key) {
                 .eof => app.quit = true,
                 .none => {},

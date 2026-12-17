@@ -390,6 +390,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 "reasoning_effort": body.get("reasoning_effort") or "",
                 "reasoning": body.get("reasoning"),
                 "thinking": body.get("thinking"),
+                "authorization": self.headers.get("Authorization", ""),
             })
         if path == "/v1/responses":
             self._handle_responses(body)

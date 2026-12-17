@@ -150,7 +150,7 @@ pub fn toolResultBlock(a: Allocator, id: []const u8, content: []const u8, is_err
 /// Performs one streaming model call. All response strings live in `a`.
 pub fn complete(http: *http_mod.Http, a: Allocator, req: Request, cb: Callbacks) Response {
     if (req.model.api_key.len == 0 and !std.mem.startsWith(u8, req.model.base_url, "http://127.0.0.1") and !std.mem.startsWith(u8, req.model.base_url, "http://localhost")) {
-        return .{ .err = "missing API key: set the provider environment variable or run `jig auth login`", .retryable = false };
+        return .{ .err = "missing API key: set the provider environment variable or run `jig login`", .retryable = false };
     }
     return switch (req.model.wire) {
         .completions => completions.complete(http, a, req, cb),

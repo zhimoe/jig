@@ -25,17 +25,19 @@ provider     OpenAI Chat Completions (DeepSeek/OpenAI) · Anthropic Messages
 zig build -Doptimize=ReleaseFast
 
 # authenticate (interactive picker + hidden key prompt; saved to ~/.jig/auth.json, 0600)
-./zig-out/bin/jig auth login
-./zig-out/bin/jig auth login deepseek --api-key "$DEEPSEEK_API_KEY"
+./zig-out/bin/jig login
+# scripts: pipe the key on stdin so it stays out of shell history and process args
+printenv DEEPSEEK_API_KEY | ./zig-out/bin/jig login deepseek
 ./zig-out/bin/jig auth status
 ./zig-out/bin/jig auth check deepseek --json
 ./zig-out/bin/jig auth list
 # When finished, remove the saved credential with jig auth logout deepseek
+# Inside the TUI, use /login [provider] and /logout instead (no restart needed).
 
 # custom provider (any OpenAI-compatible, Anthropic Messages, or Responses endpoint)
-./zig-out/bin/jig auth login moonshot --base-url https://api.moonshot.cn/v1 \
-  --model kimi-k2 --api-key "$MOONSHOT_API_KEY" --wire completions
-./zig-out/bin/jig auth login other   # interactive: provider id, base URL, model, format, key
+printenv MOONSHOT_API_KEY | ./zig-out/bin/jig login moonshot --base-url https://api.moonshot.cn/v1 \
+  --model kimi-k2 --wire completions
+./zig-out/bin/jig login other   # interactive: provider id, base URL, model, format, key
 
 # interactive TUI
 ./zig-out/bin/jig
@@ -77,7 +79,7 @@ Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `creden
 ## Highlights
 
 - **Terminal and Web UI** share the Agent runtime. The TUI supports streaming Markdown, collapsible blocks, live step checklist and session commands. The embedded Web UI provides a searchable session sidebar, live SSE updates, tool cards, rename, fork, Markdown export download, and rewind; `jig serve` also exposes `/api/health` and Prometheus `/api/metrics` for cloud monitoring.
-- **Credential management**: `jig auth login` (numbered picker for deepseek/openai/anthropic plus `other` for a custom provider with base URL, model, wire format, and hidden key input; blank uses the provider env var; `--oauth` runs an OAuth 2.0 device-authorization flow or, with `--authorize-url` + `--redirect-uri`, an authorization-code + PKCE (S256) flow; it stores access+refresh tokens and renews expired access tokens automatically on credential load), `logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL plus custom `providers.<name>` settings to `config.json`.
+- **Credential management**: `jig login [provider]` (also compatible as `jig auth login`; interactive picker for deepseek/openai/anthropic or configured custom providers with hidden key input, plus `other` for a new custom provider with base URL, model, wire format, and key; blank uses the provider env var; scripts should pipe the key on stdin, e.g. `printenv DEEPSEEK_API_KEY | jig login deepseek`; `--api-key` remains for compatibility; `--oauth` runs an OAuth 2.0 device-authorization flow or, with `--authorize-url` + `--redirect-uri`, an authorization-code + PKCE (S256) flow; it stores access+refresh tokens and renews expired access tokens automatically on credential load), TUI `/login [provider]` and `/logout` (applies credentials and model to the live agent without restart), plus `jig auth logout`, `check [--json]`, `status [--json]`, and `list` (masked keys). Login saves the key to `auth.json` (0600) and active provider/model/thinking/base URL plus custom `providers.<name>` settings to `config.json`; use `/model` in the TUI (or `-m/--model`) to switch models.
 - **Built for accuracy and speed**: byte-exact `edit` with CRLF-aware fallback, invalid-UTF-8-safe `read` (with byte length + validity diagnostics), regex `grep`, `glob` file search, bounded ordered parallel execution for multi-file read-only steps and `explore` sub-agents, cancellable `bash`, skills routing, deferred MCP tool discovery, opt-in SSRF-safe `web_fetch`/`web_search`, empty-reply nudges, and a goal verifier that checks completion against evidence.
 - **Safe by default, no ask mode**: exactly two permission modes — `auto` (safe autonomous; denies outside-workspace file writes, privileged commands, protected credential paths, and dangerous shell patterns, and runs shell tools inside the OS `workspace-write` sandbox on macOS/Linux when available) and `yolo` (explicit full access with hard safety denials still enforced). Plus deny-first user/project policy rules, untrusted-data framing, secret redaction, hash-chained audit log, API keys stripped from child environments, and a self-confining Seatbelt/Landlock sandbox helper with `--sandbox-net on|off|auto` network policy.
 - **Fast and portable**: one native binary (~2.4 MB ReleaseFast, no runtime dependencies), ~3 ms median startup and ~2 MB RSS for `--version`, five cross-compiled targets (macOS/Linux/Windows, arm64/x86_64), and no external Zig packages (`scripts/bench.sh`, `scripts/compare.py`, `scripts/compare_tasks.py`; see [performance snapshot](docs/PERFORMANCE.md)).
@@ -91,7 +93,8 @@ jig [options] [prompt...]          TUI on a terminal, or read stdin headlessly
 jig -p "..."                       headless run
 jig serve [--port 4096] [--web]    HTTP API + SSE + Web UI
 jig --mode rpc | --acp             stdio protocols
-jig auth login <provider>          save an API key or configure a custom provider
+jig login [provider]               save an API key or configure a custom provider
+jig auth <logout|check|status|list>  manage credentials (login alias kept)
 jig doctor                         diagnose config, auth, model, skills, MCP
 jig mcp list | jig skills list     inspect extensions
 jig sessions list|search|rename|export   inspect and manage saved sessions

@@ -192,7 +192,31 @@ def test_auth(tmp: Path, base: str, env: dict):
     assert b"sk-interactive-secret-987654321" not in buf, "API key was echoed in terminal output"
     d = json.loads((ad / "auth.json").read_text())
     assert d["deepseek"]["key"] == "sk-interactive-secret-987654321", d
-    print("PASS auth login/logout/check/status/list")
+
+    # `jig login` alias is primary: non-TTY without a provider errors and lists providers.
+    adp = tmp / "agent_login_pipe"; adp.mkdir()
+    (adp / "config.json").write_text(json.dumps({"providers": {"moonshot": {"base_url": base, "model": "kimi-k2"}}}))
+    r = run([str(BIN), "login", "--agent-dir", str(adp)], w, env, input="")
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert "provider is required" in r.stderr and "deepseek" in r.stderr and "openai" in r.stderr and "anthropic" in r.stderr, r.stderr
+    assert "moonshot" in r.stderr and "jig login <provider>" in r.stderr, r.stderr
+    assert not (adp / "auth.json").exists()
+
+    # Scripts pipe the key on stdin; --api-key stays accepted for compatibility.
+    pipe_secret = "sk-piped-secret-abcdef123456"
+    r = run([str(BIN), "login", "deepseek", "--agent-dir", str(adp)], w, env, input=pipe_secret + "\n")
+    assert r.returncode == 0 and "Saved deepseek API key" in r.stdout, r.stdout + r.stderr
+    assert "Tip: use /model" in r.stdout and "deepseek/deepseek-flash" in r.stdout, r.stdout
+    assert json.loads((adp / "auth.json").read_text())["deepseek"]["key"] == pipe_secret
+    cfgp = json.loads((adp / "config.json").read_text())
+    assert cfgp["provider"] == "deepseek" and cfgp["model"] == "deepseek/deepseek-flash", cfgp
+    assert cfgp["providers"]["moonshot"]["model"] == "kimi-k2", cfgp
+    # Empty stdin without an env var errors with pipe guidance.
+    ade = tmp / "agent_login_nokey"; ade.mkdir()
+    r = run([str(BIN), "login", "deepseek", "--agent-dir", str(ade)], w, env, input="")
+    assert r.returncode == 1 and "printenv DEEPSEEK_API_KEY | jig login deepseek" in r.stderr, r.stderr
+    assert not (ade / "auth.json").exists()
+    print("PASS auth login/logout/check/status/list (alias, pipe stdin, non-TTY errors, --api-key compat)")
 
 
 def test_custom_provider(tmp: Path, base: str, env: dict):
@@ -2806,10 +2830,10 @@ def test_missing_credentials(tmp: Path, base: str, env: dict):
     # CLI with a prompt and missing credentials errors with the login hint and no new file.
     r = run(cli + ["--mode", "json", "-p", "hello"], w, env)
     assert r.returncode != 0, (r.returncode, r.stdout, r.stderr)
-    assert "no API key" in r.stderr and "jig auth login deepseek" in r.stderr, r.stderr
+    assert "no API key" in r.stderr and "jig login deepseek" in r.stderr, r.stderr
     assert [p.name for p in sdir.glob("*.json")] == [hpath.name]
     r = run(cli + ["--resume", sid, "--mode", "json", "-p", "next"], w, env)
-    assert r.returncode != 0 and "jig auth login deepseek" in (r.stderr + r.stdout), (r.stdout, r.stderr)
+    assert r.returncode != 0 and "jig login deepseek" in (r.stderr + r.stdout), (r.stdout, r.stderr)
     assert hpath.read_text() == raw_before
 
     # HTTP server opens history with a warning and rejects new turns with the hint.
@@ -2838,12 +2862,12 @@ def test_missing_credentials(tmp: Path, base: str, env: dict):
                     return json.load(exc)
 
         html = urllib.request.urlopen(url + "/", timeout=5).read().decode()
-        assert "auth_missing" in html and "jig auth login" in html, "web UI auth warning hook missing"
+        assert "auth_missing" in html and "jig login" in html, "web UI auth warning hook missing"
         detail = request(f"/api/sessions/{sid}")
         assert detail["auth_missing"] is True and len(detail["messages"]) == 2, detail
         assert detail["title"] == "history", detail
         err = request(f"/api/sessions/{sid}/prompt", {"text": "hello"}, 400)
-        assert "no API key" in err["error"] and "jig auth login deepseek" in err["error"], err
+        assert "no API key" in err["error"] and "jig login deepseek" in err["error"], err
         assert len(request(f"/api/sessions/{sid}")["messages"]) == 2
         assert request("/api/sessions/s_missing_id", expected=404)
         assert request("/api/sessions", {"session_id": "s_missing_id"}, 404)
@@ -2863,7 +2887,7 @@ def test_missing_credentials(tmp: Path, base: str, env: dict):
         assert st["result"]["auth_missing"] is True, st
         send({"id": 3, "method": "prompt", "params": {"text": "hi"}})
         resp, _ = read_until(lambda e: e.get("id") == 3)
-        assert "no API key" in resp.get("error", "") and "jig auth login deepseek" in resp.get("error", ""), resp
+        assert "no API key" in resp.get("error", "") and "jig login deepseek" in resp.get("error", ""), resp
         send({"id": 4, "method": "shutdown"})
         read_until(lambda e: e.get("id") == 4)
 
@@ -2893,13 +2917,14 @@ def test_missing_credentials(tmp: Path, base: str, env: dict):
 
     drain(1.5)
     assert b"old answer" in buf, buf[-800:]
-    assert b"jig auth login deepseek" in buf, buf[-800:]
-    before_hits = buf.count(b"jig auth login deepseek")
+    assert b"/login deepseek" in buf, buf[-800:]
+    before_hits = buf.count(b"/login deepseek")
     os.write(master, b"hello\r")
     deadline = time.time() + 3
-    while time.time() < deadline and buf.count(b"jig auth login deepseek") <= before_hits:
+    while time.time() < deadline and buf.count(b"/login deepseek") <= before_hits:
         drain(0.2)
-    assert buf.count(b"jig auth login deepseek") > before_hits, buf[-800:]
+    assert buf.count(b"/login deepseek") > before_hits, buf[-800:]
+    assert b"jig auth login deepseek" not in buf, buf[-800:]
     os.write(master, b"\x04")
     end = time.time() + 4
     while time.time() < end and pt.poll() is None:
@@ -3468,6 +3493,180 @@ def test_tui_bash_mode(tmp: Path, base: str, env: dict):
     print("PASS TUI bash mode (! enters bash mode, direct shell execution, Backspace/Esc exit, no prompt glyph)")
 
 
+def test_tui_login_logout(tmp: Path, base: str, env: dict):
+    w = tmp / "work_tui_login"; w.mkdir()
+    ad = tmp / "agent_tui_login"; ad.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "effort": "high",
+    }))
+    secret1 = "sk-tui-login-secret-123456789"
+    secret2 = "sk-tui-login-secret-987654321"
+    secret3 = "sk-openai-tui-secret-abcdef"
+
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 44, 140, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    reset_requests()
+    proc = subprocess.Popen(
+        [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills"],
+        cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    def wait_for(needle, timeout=8):
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            drain(0.2)
+        assert needle in buf, (needle, buf[-1400:])
+
+    def wait_count(needle, count, timeout=8):
+        deadline = time.time() + timeout
+        while time.time() < deadline and buf.count(needle) < count:
+            drain(0.2)
+        assert buf.count(needle) >= count, (needle, count, buf[-1400:])
+
+    drain(1.2)
+    wait_for(b"Ask anything")
+    # /help lists the new auth commands.
+    os.write(master, b"/help\r")
+    wait_for(b"/login [provider]")
+    wait_for(b"/logout [provider]")
+
+    # /login <provider>: hidden API key input (never echoed), updates the live agent immediately.
+    os.write(master, b"/login deepseek\r")
+    wait_for(b"Sign in \xc2\xb7 deepseek")
+    wait_for(b"Enter save")
+    os.write(master, secret1.encode())
+    drain(0.4)
+    assert secret1.encode() not in buf, "API key was echoed while typing"
+    assert b"\xe2\x80\xa2" in buf, "API key input should render masked bullets"
+    os.write(master, b"\r")
+    wait_for(b"Saved deepseek API key")
+    wait_for(b"use /model to switch models")
+    assert secret1.encode() not in buf, "API key was echoed after saving"
+    auth = json.loads((ad / "auth.json").read_text())
+    assert auth["deepseek"]["key"] == secret1, auth
+    if os.name != "nt":
+        assert ((ad / "auth.json").stat().st_mode & 0o777) == 0o600
+    # A turn works in the same process without restart and uses the new key.
+    os.write(master, b"say hi\r")
+    wait_for(b"MOCK_OK")
+    assert len(recorded_requests()) == 1, recorded_requests()
+    assert recorded_requests()[-1]["authorization"] == f"Bearer {secret1}", recorded_requests()[-1]
+
+    # /login <other-provider> switches the active model, persists the session, and reports the model.
+    os.write(master, b"/login openai\r")
+    wait_for(b"Sign in \xc2\xb7 openai")
+    os.write(master, secret3.encode())
+    drain(0.3)
+    os.write(master, b"\r")
+    wait_for(b"switched to openai/gpt-5")
+    assert secret3.encode() not in buf
+    auth = json.loads((ad / "auth.json").read_text())
+    assert auth["openai"]["key"] == secret3, auth
+    sfiles = sorted((ad / "sessions").glob("*.json"))
+    assert len(sfiles) == 1, sfiles
+    sess = json.loads(sfiles[0].read_text())
+    assert sess["provider"] == "openai" and sess["model"] == "gpt-5", sess
+    # /model can switch back to the mock endpoint.
+    os.write(master, b"/model deepseek/mock-model\r")
+    wait_for(b"Switched to deepseek/mock-model")
+
+    # /logout <provider>: removes the stored key and clears the live agent credential.
+    os.write(master, b"/logout deepseek\r")
+    wait_for(b"Removed stored deepseek credentials")
+    assert "deepseek" not in json.loads((ad / "auth.json").read_text())
+    os.write(master, b"afterlogout\r")
+    wait_count(b"MOCK_OK", 2)
+    deadline = time.time() + 8
+    while time.time() < deadline and len(recorded_requests()) < 2:
+        drain(0.2)
+    assert len(recorded_requests()) == 2, recorded_requests()
+    assert recorded_requests()[-1]["authorization"] == "Bearer ", recorded_requests()[-1]
+    drain(0.4)
+
+    # No-arg /login opens the provider picker; Enter selects the first provider (deepseek).
+    sign_deepseek_hits = buf.count(b"Sign in \xc2\xb7 deepseek")
+    os.write(master, b"/login\r")
+    wait_for(b"Sign in to provider")
+    wait_for(b"default deepseek-flash")
+    wait_for(b"default gpt-5")
+    os.write(master, b"\r")
+    deadline = time.time() + 6
+    while time.time() < deadline and buf.count(b"Sign in \xc2\xb7 deepseek") <= sign_deepseek_hits:
+        drain(0.2)
+    assert buf.count(b"Sign in \xc2\xb7 deepseek") > sign_deepseek_hits, buf[-1200:]
+    os.write(master, secret2.encode())
+    drain(0.3)
+    assert secret2.encode() not in buf
+    os.write(master, b"\r")
+    deadline = time.time() + 6
+    saved2 = False
+    while time.time() < deadline:
+        try:
+            d = json.loads((ad / "auth.json").read_text())
+            if d.get("deepseek", {}).get("key") == secret2:
+                saved2 = True
+                break
+        except Exception:
+            pass
+        drain(0.2)
+    assert saved2, buf[-1200:]
+    wait_for(b"use /model to switch models")
+    os.write(master, b"second\r")
+    wait_count(b"MOCK_OK", 3)
+    deadline = time.time() + 8
+    while time.time() < deadline and len(recorded_requests()) < 3:
+        drain(0.2)
+    assert len(recorded_requests()) == 3, recorded_requests()
+    assert recorded_requests()[-1]["authorization"] == f"Bearer {secret2}", recorded_requests()[-1]
+    drain(0.4)
+
+    # No-arg /logout shows stored providers and removes the selected key.
+    os.write(master, b"/logout\r")
+    wait_for(b"Sign out of provider")
+    wait_for(b"stored in auth.json")
+    os.write(master, b"\r")
+    removed = False
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        try:
+            d = json.loads((ad / "auth.json").read_text())
+            if "deepseek" not in d:
+                removed = True
+                break
+        except Exception:
+            pass
+        drain(0.2)
+    assert removed, buf[-1200:]
+    drain(0.3)
+
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and proc.poll() is None:
+        drain(0.1)
+    if proc.poll() is None:
+        proc.kill(); proc.wait(); raise AssertionError("tui login did not exit")
+    assert_no_leaks(buf, "tui login/logout over PTY")
+    print("PASS TUI /login and /logout (hidden key input, live agent update, provider switch + session persistence, pickers)")
+
+
 def test_bench_optimizations(tmp: Path, base: str, env: dict):
     w = tmp / "work_opt"; w.mkdir()
     ad = tmp / "agent_opt"; ad.mkdir()
@@ -3571,6 +3770,7 @@ CASES = {case.__name__.removeprefix("test_"): case for case in (
     test_tui_resume_picker,
     test_tui_queue_panel,
     test_tui_bash_mode,
+    test_tui_login_logout,
 )}
 
 

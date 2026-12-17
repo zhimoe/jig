@@ -27,7 +27,7 @@
   - 单测/e2e：TUI/HTTP 切换设置后重启或 `/resume` 恢复原值；写回失败返回明确错误且不出现半更新状态。
 
 - [x] **P0-4 缺凭据与坏 resume 行为**
-  - 加载历史不要求凭据成功；`auth_missing` 时 TUI/Web 仍可打开并显示 warning，新 turn 返回明确的缺 key 错误与 `jig auth login <provider>` 提示。
+  - 加载历史不要求凭据成功；`auth_missing` 时 TUI/Web 仍可打开并显示 warning，新 turn 返回明确的缺 key 错误与 TUI 提示 `/login <provider>`，其他前端提示 `jig login <provider>`。
   - CLI 带 prompt 且缺 key 时直接报错；显式 `--resume <id>` 找不到会话时报错退出，不静默新建；`-c` 无历史时行为明确。
   - e2e：缺 key 打开历史、新 turn 报错；无效 session id 不产生新 session 文件。
 
