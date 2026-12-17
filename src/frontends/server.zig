@@ -224,11 +224,7 @@ const LiveSession = struct {
     }
 
     fn startPrompt(self: *LiveSession, text: []const u8, images: []const provider.ImageAttachment) host_mod.SubmitOutcome {
-        if (self.sess.messages.items.len == 0) {
-            const sa = self.sess.arena.allocator();
-            const t = util.firstLine(std.mem.trim(u8, text, " \t\r\n"), 72);
-            if (t.len > 0) self.sess.title = sa.dupe(u8, t) catch self.sess.title;
-        }
+        self.sess.notePrompt(text);
         return self.host.submit(.{ .text = text, .images = images });
     }
 
@@ -309,9 +305,20 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     if (opts.mode.len > 0) {
         if (policy_mod.parseMode(opts.mode) == null) return error.InvalidMode;
         settings.mode = try a.dupe(u8, opts.mode);
+        settings.mode_explicit = true;
     }
     if (opts.effort.len > 0) {
         settings.effort = try a.dupe(u8, opts.effort);
+        settings.effort_explicit = true;
+    }
+    if (opts.model.len > 0) {
+        settings.model_ref = try a.dupe(u8, opts.model);
+        settings.provider = "";
+        settings.model_explicit = true;
+    }
+    if (opts.goal.len > 0) {
+        settings.goal = try a.dupe(u8, opts.goal);
+        settings.goal_explicit = true;
     }
     if (opts.max_turns > 0) {
         settings.max_turns = @min(opts.max_turns, 500);
@@ -320,27 +327,35 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
         settings.max_cost = opts.max_cost;
     }
 
-    var model = srv.base_model;
-    if (opts.model.len > 0) {
-        var m_settings = settings;
-        m_settings.model_ref = opts.model;
-        m_settings.provider = "";
-        var auth = config.loadAuth(a, io, srv.env, srv.agent_dir);
-        defer auth.deinit();
-        const r = config.resolveModel(a, srv.env, &auth, srv.cfg_file, m_settings) catch return error.InvalidModel;
-        model = r.model;
-    }
-
-    var sess: *session_mod.Session = undefined;
+    var loaded: ?*session_mod.Session = null;
     if (opts.session_id.len > 0) {
-        sess = session_mod.Session.load(gpa, io, srv.agent_dir, opts.session_id) catch blk: {
-            const first = a.print("web session {s}", .{opts.session_id}) catch "web session";
-            break :blk try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, model.id, first);
-        };
-    } else {
-        sess = try session_mod.Session.init(gpa, io, srv.agent_dir, cwd, model.id, "web session");
+        loaded = try session_mod.Session.load(gpa, io, srv.agent_dir, opts.session_id);
     }
-    const id = try a.dupe(u8, sess.id);
+    var auth = config.loadAuth(gpa, io, srv.env, srv.agent_dir);
+    defer auth.deinit();
+    const hydrated = host_mod.hydrate(a, srv.env, &auth, srv.cfg_file, settings, loaded) catch |e| {
+        if (loaded) |s| s.deinit();
+        return e;
+    };
+    var sess: *session_mod.Session = undefined;
+    if (loaded) |s| {
+        sess = s;
+    } else {
+        sess = session_mod.Session.initWith(.{
+            .gpa = gpa,
+            .io = io,
+            .agent_dir = srv.agent_dir,
+            .cwd = cwd,
+            .provider = hydrated.model.provider,
+            .model = hydrated.model.id,
+            .settings = host_mod.sessionSettings(hydrated),
+            .title = "web session",
+            .preview = "",
+        }) catch |e| return e;
+    }
+    var session_owned = true;
+    errdefer if (session_owned) sess.deinit();
+    const id = a.dupe(u8, sess.id) catch |e| return e;
     const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = io,
@@ -348,15 +363,14 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
         .child_env = srv.child_env,
         .cwd = cwd,
         .agent_dir = srv.agent_dir,
-        .settings = settings,
-        .model = model,
+        .settings = hydrated.settings,
+        .model = hydrated.model,
         .session = sess,
         .allow_queue = true,
-    }) catch |e| {
-        sess.deinit();
-        return e;
-    };
+    }) catch |e| return e;
+    session_owned = false;
     errdefer host.deinit();
+    host_mod.applyToAgent(host.agent, hydrated);
     self.* = .{
         .gpa = gpa,
         .io = io,
@@ -372,9 +386,6 @@ fn createLiveSession(srv: *Server, opts: CreateSessionOpts) !*LiveSession {
     };
     if (opts.system_prompt.len > 0) {
         self.agent.system_prompt = try self.agent.arena.allocator().print("{s}\n\n{s}", .{ self.agent.system_prompt, opts.system_prompt });
-    }
-    if (opts.goal.len > 0) {
-        self.agent.goal = try self.agent.arena.allocator().dupe(u8, opts.goal);
     }
     self.agent.observer = self.observer();
     self.agent.on_change_ctx = self;
@@ -537,10 +548,21 @@ fn sessionJson(s: *LiveSession, a: Allocator) !json.Value {
     return json.object(a, .{
         .id = s.id,
         .title = s.sess.title,
+        .title_source = s.sess.title_source,
+        .preview = s.sess.preview,
+        .parent_session_id = s.sess.parent_session_id,
         .cwd = s.cwd,
+        .provider = s.agent.model.provider,
         .model = try s.agent.model.ref(a),
         .mode = @tagName(s.agent.mode),
         .effort = s.agent.settings.effort,
+        .goal = s.agent.goal,
+        .settings = try json.object(a, .{
+            .effort = s.agent.settings.effort,
+            .mode = @tagName(s.agent.mode),
+            .goal = s.agent.goal,
+        }),
+        .auth_missing = config.authMissing(s.agent.model),
         .running = s.isRunning(),
         .queued = s.host.hasQueued(),
         .messages = s.agent.messages.items.len,
@@ -569,6 +591,10 @@ fn routePrompt(srv: *Server, s: *LiveSession, request: *http.Server.Request, a: 
         imgs.append(a, .{ .media_type = mime, .data = data }) catch return respondErr(request, a, 500, "out of memory");
     }
     if (text.len == 0 and imgs.items.len == 0) return respondErr(request, a, 400, "text is required");
+    if (config.authMissing(s.agent.model)) {
+        const msg = config.missingAuthMessage(a, s.agent.model.provider) catch return respondErr(request, a, 500, "out of memory");
+        return respondErr(request, a, 400, msg);
+    }
     const after_seq = s.log.lastSeq();
     switch (s.startPrompt(text, imgs.items)) {
         .started => respondJson(request, a, 202, json.object(a, .{ .ok = true, .id = s.id, .after_seq = after_seq }) catch return),
@@ -799,7 +825,11 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                 var item = json.object(a, .{
                     .id = inf.id,
                     .title = inf.title,
+                    .title_source = inf.title_source,
+                    .preview = inf.preview,
+                    .parent_session_id = inf.parent_session_id,
                     .cwd = inf.cwd,
+                    .provider = inf.provider,
                     .model = inf.model,
                     .running = false,
                     .messages = inf.message_count,
@@ -836,7 +866,7 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             }) catch |e| switch (e) {
                 error.WorkspaceForbidden => return respondErr(request, a, 403, "cwd outside workspace root"),
                 error.InvalidMode => return respondErr(request, a, 400, "invalid permission mode"),
-                error.InvalidModel => return respondErr(request, a, 400, "cannot resolve model"),
+                error.SessionNotFound, error.InvalidSession => return respondErr(request, a, 404, "session not found"),
                 else => return respondErr(request, a, 500, @errorName(e)),
             };
             srv.mutex.lockUncancelable(srv.io);
@@ -913,36 +943,70 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
             const raw_title = std.mem.trim(u8, json.str(v, "title"), " \t\r\n");
             if (raw_title.len == 0) return respondErr(request, a, 400, "title is required");
             if (raw_title.len > 200) return respondErr(request, a, 400, "title is too long (max 200 bytes)");
-            s.sess.title = s.arena.allocator().dupe(u8, raw_title) catch return respondErr(request, a, 500, "out of memory");
-            s.sess.save() catch {};
+            s.sess.updateAndSave(.{ .title = raw_title, .title_source = "user" }) catch |e| {
+                const msg = a.print("cannot persist title: {s}", .{@errorName(e)}) catch "cannot persist title";
+                return respondErr(request, a, 500, msg);
+            };
             return respondJson(request, a, 200, json.object(a, .{ .ok = true, .title = s.sess.title }) catch return);
         }
         if (std.mem.eql(u8, action, "mode")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
             const m = policy_mod.parseMode(json.str(v, "mode")) orelse return respondErr(request, a, 400, "invalid mode");
+            s.sess.updateAndSave(.{ .mode = @tagName(m) }) catch |e| {
+                const msg = a.print("cannot persist mode: {s}", .{@errorName(e)}) catch "cannot persist mode";
+                return respondErr(request, a, 500, msg);
+            };
             s.agent.mode = m;
+            s.agent.settings.mode = @tagName(m);
             return respondJson(request, a, 200, json.object(a, .{ .ok = true, .mode = @tagName(m) }) catch return);
         }
         if (std.mem.eql(u8, action, "model")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
             const ref = json.str(v, "model");
+            if (ref.len == 0) return respondErr(request, a, 400, "model is required");
             var settings = srv.base_settings;
             settings.model_ref = ref;
             settings.provider = "";
-            var auth = config.loadAuth(s.arena.allocator(), srv.io, srv.env, srv.agent_dir);
+            settings.model_explicit = true;
+            var tmp: std.heap.ArenaAllocator = .init(srv.gpa);
+            defer tmp.deinit();
+            var auth = config.loadAuth(srv.gpa, srv.io, srv.env, srv.agent_dir);
             defer auth.deinit();
-            const r = config.resolveModel(s.arena.allocator(), srv.env, &auth, srv.cfg_file, settings) catch return respondErr(request, a, 400, "cannot resolve model");
-            s.agent.model = r.model;
-            return respondJson(request, a, 200, json.object(a, .{ .ok = true, .model = r.model.ref(a) catch ref }) catch return);
+            const h = host_mod.hydrate(tmp.allocator(), srv.env, &auth, srv.cfg_file, settings, null) catch {
+                return respondErr(request, a, 400, "cannot resolve model");
+            };
+            s.sess.updateAndSave(.{ .provider = h.model.provider, .model = h.model.id }) catch |e| {
+                const msg = a.print("cannot persist model: {s}", .{@errorName(e)}) catch "cannot persist model";
+                return respondErr(request, a, 500, msg);
+            };
+            host_mod.applyToAgent(s.agent, .{
+                .model = h.model,
+                .settings = s.agent.settings,
+                .auth_missing = h.auth_missing,
+                .goal = s.agent.goal,
+            });
+            return respondJson(request, a, 200, json.object(a, .{
+                .ok = true,
+                .model = s.agent.model.ref(a) catch ref,
+                .provider = s.agent.model.provider,
+                .auth_missing = config.authMissing(s.agent.model),
+            }) catch return);
         }
         if (std.mem.eql(u8, action, "thinking")) {
+            if (req.method != .POST) return respondErr(request, a, 405, "POST required");
             const v = json.parse(a, req.body) catch return respondErr(request, a, 400, "invalid JSON");
             const eff = blk: {
                 const e = json.str(v, "effort");
                 break :blk if (e.len > 0) e else json.str(v, "thinking");
             };
             if (eff.len == 0) return respondErr(request, a, 400, "effort is required");
-            s.agent.settings.effort = s.arena.allocator().dupe(u8, eff) catch return respondErr(request, a, 500, "out of memory");
+            s.sess.updateAndSave(.{ .effort = eff }) catch |e| {
+                const msg = a.print("cannot persist thinking: {s}", .{@errorName(e)}) catch "cannot persist thinking";
+                return respondErr(request, a, 500, msg);
+            };
+            s.agent.settings.effort = s.sess.settings.effort;
             return respondJson(request, a, 200, json.object(a, .{ .ok = true, .effort = s.agent.settings.effort }) catch return);
         }
         if (std.mem.eql(u8, action, "fork")) {
@@ -956,9 +1020,11 @@ fn route(srv: *Server, request: *http.Server.Request, a: Allocator, req: Req) vo
                 return respondErr(request, a, 500, "out of memory");
             };
             forked_sess.deinit();
+            const model_ref = a.print("{s}/{s}", .{ s.agent.model.provider, s.agent.model.id }) catch "";
             const live = createLiveSession(srv, .{
                 .cwd = s.cwd,
                 .session_id = forked_id,
+                .model = model_ref,
                 .mode = @tagName(s.agent.mode),
                 .effort = s.agent.settings.effort,
             }) catch |e| return respondErr(request, a, 500, @errorName(e));
@@ -1063,11 +1129,16 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .cwd = cwd,
         .model_ref = o.model,
         .provider = o.provider,
+        .model_explicit = o.model.len > 0 or o.provider.len > 0,
         .effort = if (o.thinking.len > 0) o.thinking else "high",
+        .effort_explicit = o.thinking.len > 0,
         .api_key = o.api_key,
         .base_url = o.base_url,
         .wire = o.wire,
         .mode = mode_str,
+        .mode_explicit = o.yolo or o.permission.len > 0,
+        .goal = o.goal,
+        .goal_explicit = o.goal.len > 0,
         .sandbox = sandbox_mod.defaultForMode(mode_str, o.sandbox),
         .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
@@ -1082,10 +1153,6 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .hook_allow_project = o.allow_project_hooks,
     };
     const resolved = config.resolveModel(a, env, &auth, cfg_file, settings) catch return 1;
-    if (resolved.auth_missing and settings.api_key.len == 0) {
-        _ = std.Io.File.stderr().writeStreamingAll(io, "error: no API key configured for the selected provider. Run `jig auth login <provider>` first.\n") catch {};
-        return 1;
-    }
     const child_env = a.create(std.process.Environ.Map) catch return 1;
     child_env.* = childEnvBuild(a, env, cfg_file, agent_dir, cwd) catch return 1;
 

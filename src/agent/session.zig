@@ -29,13 +29,104 @@ pub const Change = struct {
     decode_error: bool = false,
 };
 
+/// Session-level settings persisted with the session file. Empty strings mean
+/// "unset" so older v1 files fall back to config/env defaults during hydrate.
+pub const Settings = struct {
+    effort: []const u8 = "",
+    mode: []const u8 = "",
+    goal: []const u8 = "",
+};
+
 pub const Info = struct {
     id: []const u8,
     title: []const u8,
     cwd: []const u8,
     model: []const u8,
+    provider: []const u8 = "",
+    preview: []const u8 = "",
+    /// First non-empty user text, derived on list for pickers/legacy sessions.
+    first_prompt: []const u8 = "",
+    title_source: []const u8 = "auto",
+    parent_session_id: []const u8 = "",
     updated_ns: i64,
     message_count: usize,
+};
+
+/// Placeholder titles that should fall back to a prompt preview in pickers.
+pub fn isGenericTitle(title: []const u8) bool {
+    const t = std.mem.trim(u8, title, " \t\r\n");
+    if (t.len == 0) return true;
+    const generic = [_][]const u8{ "untitled", "(untitled)", "cli session", "new session", "new chat", "web session" };
+    for (generic) |g| if (std.ascii.eqlIgnoreCase(t, g)) return true;
+    return false;
+}
+
+/// Collapses whitespace/control characters (and ANSI escapes) from the first
+/// non-empty user text block. Returned bytes live in `a`.
+pub fn firstUserPrompt(a: Allocator, msgs: []const json.Value) []const u8 {
+    for (msgs) |m| {
+        if (!std.mem.eql(u8, json.str(m, "role"), "user")) continue;
+        for (json.arr(m, "content")) |b| {
+            if (!std.mem.eql(u8, json.str(b, "type"), "text")) continue;
+            const raw = json.str(b, "text");
+            var out: std.ArrayList(u8) = .empty;
+            var pending_space = false;
+            var i: usize = 0;
+            while (i < raw.len) {
+                const ch = raw[i];
+                if (ch == 0x1b) {
+                    i += 1;
+                    if (i < raw.len and raw[i] == '[') {
+                        i += 1;
+                        while (i < raw.len and !(raw[i] >= 0x40 and raw[i] <= 0x7e)) i += 1;
+                        if (i < raw.len) i += 1;
+                    } else if (i < raw.len and raw[i] == ']') {
+                        i += 1;
+                        while (i < raw.len and raw[i] != 0x07) {
+                            if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '\\') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if (i < raw.len and raw[i] == 0x07) i += 1;
+                    }
+                    continue;
+                }
+                if (ch == '\n' or ch == '\r' or ch == '\t' or ch == ' ') {
+                    if (out.items.len > 0) pending_space = true;
+                    i += 1;
+                    continue;
+                }
+                if (ch < 0x20 or ch == 0x7f) {
+                    i += 1;
+                    continue;
+                }
+                if (pending_space) {
+                    out.append(a, ' ') catch break;
+                    pending_space = false;
+                }
+                out.append(a, ch) catch break;
+                i += 1;
+            }
+            if (out.items.len == 0) continue;
+            const trimmed = util.cutUtf8(out.items, 160);
+            return a.dupe(u8, trimmed) catch "";
+        }
+    }
+    return "";
+}
+
+/// Transactional metadata update applied by `Session.updateAndSave`.
+pub const Patch = struct {
+    provider: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    goal: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    title_source: ?[]const u8 = null,
+    preview: ?[]const u8 = null,
 };
 
 pub const ConflictKind = enum {
@@ -309,6 +400,191 @@ pub fn verifyToolCallPairing(msgs: []const json.Value) bool {
     return true;
 }
 
+fn isBlankText(s: []const u8) bool {
+    return std.mem.trim(u8, s, " \t\r\n").len == 0;
+}
+
+fn assistantUsable(msg: json.Value) bool {
+    if (!json.isObject(msg)) return false;
+    const blocks = json.get(msg, "content") orelse return false;
+    if (blocks != .array) return false;
+    for (blocks.array.items) |b| {
+        const t = json.str(b, "type");
+        if (std.mem.eql(u8, t, "text")) {
+            if (!isBlankText(json.str(b, "text"))) return true;
+        } else if (std.mem.eql(u8, t, "thinking")) {
+            continue;
+        } else if (std.mem.eql(u8, t, "tool_use")) {
+            return true;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn toolUseIdsIn(msg: json.Value, ids: *std.ArrayList([]const u8), a: Allocator) Allocator.Error!void {
+    for (json.arr(msg, "content")) |b| {
+        if (!std.mem.eql(u8, json.str(b, "type"), "tool_use")) continue;
+        try ids.append(a, json.str(b, "id"));
+    }
+}
+
+fn syntheticToolResult(a: Allocator, tool_use_id: []const u8) Allocator.Error!json.Value {
+    return json.object(a, .{
+        .type = "tool_result",
+        .tool_use_id = tool_use_id,
+        .content = "[Tool execution was interrupted before a result was recorded.]",
+        .is_error = true,
+    });
+}
+
+fn nextRepairId(a: Allocator, next_msg_seq: *u64) Allocator.Error![]const u8 {
+    const id = try a.print("m{d}", .{next_msg_seq.*});
+    next_msg_seq.* += 1;
+    return id;
+}
+
+/// Repairs partially-written or corrupted transcripts before resume/import:
+///   * drops assistant messages with only thinking/whitespace;
+///   * pairs every `tool_use` with a `tool_result` by synthesizing an explicit
+///     interrupted error result when needed;
+///   * removes orphan `tool_result` blocks;
+///   * appends an interrupted assistant marker when the transcript ends on a
+///     user message with no response.
+/// Existing message IDs and order are preserved so change mappings and rewind
+/// preflight keep working; only synthetic messages allocate new IDs.
+pub fn repairTranscript(a: Allocator, input: []const json.Value, next_msg_seq: *u64) Allocator.Error!std.ArrayList(json.Value) {
+    var out: std.ArrayList(json.Value) = .empty;
+    var i: usize = 0;
+    while (i < input.len) : (i += 1) {
+        const src = input[i];
+        if (!json.isObject(src)) continue;
+        const role = json.str(src, "role");
+        if (std.mem.eql(u8, role, "assistant")) {
+            const asst = try json.clone(a, src);
+            if (!assistantUsable(asst)) continue;
+            var tool_ids: std.ArrayList([]const u8) = .empty;
+            try toolUseIdsIn(asst, &tool_ids, a);
+            if (tool_ids.items.len == 0) {
+                try out.append(a, asst);
+                continue;
+            }
+            // Find existing results in the immediately following user message.
+            var next_is_user = false;
+            var user_clone: json.Value = .null;
+            if (i + 1 < input.len and json.isObject(input[i + 1]) and
+                std.mem.eql(u8, json.str(input[i + 1], "role"), "user"))
+            {
+                next_is_user = true;
+                user_clone = try json.clone(a, input[i + 1]);
+            }
+            const matched = try a.alloc(bool, tool_ids.items.len);
+            @memset(matched, false);
+            var kept_user_blocks: std.ArrayList(json.Value) = .empty;
+            if (next_is_user) {
+                for (json.arr(user_clone, "content")) |b| {
+                    if (std.mem.eql(u8, json.str(b, "type"), "tool_result")) {
+                        const rid = json.str(b, "tool_use_id");
+                        var found = false;
+                        for (tool_ids.items, 0..) |tid, ti| {
+                            if (std.mem.eql(u8, tid, rid)) {
+                                found = true;
+                                matched[ti] = true;
+                            }
+                        }
+                        if (!found) continue; // orphan tool_result
+                        try kept_user_blocks.append(a, b);
+                    } else {
+                        try kept_user_blocks.append(a, b);
+                    }
+                }
+            }
+            var merged_blocks: std.ArrayList(json.Value) = .empty;
+            for (tool_ids.items, 0..) |tid, ti| {
+                if (!matched[ti]) {
+                    // Avoid emitting duplicate synthetic results for duplicate IDs.
+                    var already_synthetic = false;
+                    for (merged_blocks.items) |mb| {
+                        if (std.mem.eql(u8, json.str(mb, "type"), "tool_result") and
+                            std.mem.eql(u8, json.str(mb, "tool_use_id"), tid))
+                        {
+                            already_synthetic = true;
+                            break;
+                        }
+                    }
+                    if (!already_synthetic) {
+                        try merged_blocks.append(a, try syntheticToolResult(a, tid));
+                    }
+                }
+            }
+            try merged_blocks.appendSlice(a, kept_user_blocks.items);
+
+            try out.append(a, asst);
+            if (next_is_user) {
+                if (merged_blocks.items.len > 0) {
+                    var content = json.emptyArray(a);
+                    for (merged_blocks.items) |b| try json.push(&content, b);
+                    try json.put(a, &user_clone, "content", content);
+                    try out.append(a, user_clone);
+                }
+                i += 1; // consumed the following user message
+            } else {
+                if (merged_blocks.items.len > 0) {
+                    var content = json.emptyArray(a);
+                    for (merged_blocks.items) |b| try json.push(&content, b);
+                    const uid = try nextRepairId(a, next_msg_seq);
+                    const synth_user = try json.object(a, .{
+                        .id = uid,
+                        .role = "user",
+                        .content = content,
+                    });
+                    try out.append(a, synth_user);
+                }
+            }
+        } else if (std.mem.eql(u8, role, "user")) {
+            // Any tool_result reaching here has no matching preceding tool_use
+            // (valid pairs were handled when the assistant was emitted).
+            var kept_blocks: std.ArrayList(json.Value) = .empty;
+            for (json.arr(src, "content")) |b| {
+                const t = json.str(b, "type");
+                if (std.mem.eql(u8, t, "tool_result")) continue;
+                if (std.mem.eql(u8, t, "text") and isBlankText(json.str(b, "text"))) continue;
+                try kept_blocks.append(a, try json.clone(a, b));
+            }
+            if (kept_blocks.items.len == 0) continue;
+            var msg = try json.clone(a, src);
+            var content = json.emptyArray(a);
+            for (kept_blocks.items) |b| try json.push(&content, b);
+            try json.put(a, &msg, "content", content);
+            try out.append(a, msg);
+        } else {
+            try out.append(a, try json.clone(a, src));
+        }
+    }
+    if (out.items.len > 0) {
+        const last = out.items[out.items.len - 1];
+        if (std.mem.eql(u8, json.str(last, "role"), "user")) {
+            if (out.items[out.items.len - 1] == .object) {
+                try out.items[out.items.len - 1].object.put(a, "interrupted", .{ .bool = true });
+            }
+            const aid = try nextRepairId(a, next_msg_seq);
+            var arr = json.emptyArray(a);
+            try json.push(&arr, try json.object(a, .{
+                .type = "text",
+                .text = "[The previous turn was interrupted before an assistant response could be recorded. Continue from the conversation above.]",
+            }));
+            try out.append(a, try json.object(a, .{
+                .id = aid,
+                .role = "assistant",
+                .content = arr,
+                .interrupted = true,
+            }));
+        }
+    }
+    return out;
+}
+
 pub const Session = struct {
     gpa: Allocator,
     /// Metadata, changes, and recovery journal storage.
@@ -320,8 +596,13 @@ pub const Session = struct {
     agent_dir: []const u8,
     id: []const u8,
     title: []const u8,
+    title_source: []const u8 = "auto",
+    preview: []const u8 = "",
     cwd: []const u8,
+    provider: []const u8 = "",
     model: []const u8,
+    settings: Settings = .{},
+    parent_session_id: []const u8 = "",
     created_ns: i64,
     updated_ns: i64,
     messages: std.ArrayList(json.Value) = .empty,
@@ -332,7 +613,24 @@ pub const Session = struct {
     next_msg_seq: u64 = 1,
     next_change_seq: u64 = 1,
 
-    pub fn init(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, model: []const u8, first_prompt: []const u8) !*Session {
+    pub const InitOptions = struct {
+        gpa: Allocator,
+        io: Io,
+        agent_dir: []const u8,
+        cwd: []const u8,
+        provider: []const u8 = "",
+        model: []const u8,
+        settings: Settings = .{},
+        title: []const u8 = "",
+        title_source: []const u8 = "auto",
+        preview: []const u8 = "",
+        parent_session_id: []const u8 = "",
+    };
+
+    /// Creates a new session family with explicit provider/model/settings.
+    pub fn initWith(opts: InitOptions) !*Session {
+        const gpa = opts.gpa;
+        const io = opts.io;
         const self = try gpa.create(Session);
         errdefer gpa.destroy(self);
         var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -342,17 +640,27 @@ pub const Session = struct {
         const a = arena.allocator();
         const now = util.nowNs(io);
         const id = try util.newId(a, io, "s");
-        const title_raw = util.firstLine(std.mem.trim(u8, first_prompt, " \t\r\n"), 72);
+        const prompt_trimmed = std.mem.trim(u8, opts.title, " \t\r\n");
+        const title_raw = util.firstLine(prompt_trimmed, 72);
         self.* = .{
             .gpa = gpa,
             .arena = arena,
             .messages_arena = messages_arena,
             .io = io,
-            .agent_dir = try a.dupe(u8, agent_dir),
+            .agent_dir = try a.dupe(u8, opts.agent_dir),
             .id = id,
             .title = if (title_raw.len > 0) try a.dupe(u8, title_raw) else "untitled",
-            .cwd = try a.dupe(u8, cwd),
-            .model = try a.dupe(u8, model),
+            .title_source = try a.dupe(u8, if (opts.title_source.len > 0) opts.title_source else "auto"),
+            .preview = try a.dupe(u8, opts.preview),
+            .cwd = try a.dupe(u8, opts.cwd),
+            .provider = try a.dupe(u8, opts.provider),
+            .model = try a.dupe(u8, opts.model),
+            .settings = .{
+                .effort = try a.dupe(u8, opts.settings.effort),
+                .mode = try a.dupe(u8, opts.settings.mode),
+                .goal = try a.dupe(u8, opts.settings.goal),
+            },
+            .parent_session_id = try a.dupe(u8, opts.parent_session_id),
             .created_ns = now,
             .updated_ns = now,
         };
@@ -361,6 +669,20 @@ pub const Session = struct {
         self.arena = arena;
         self.messages_arena = messages_arena;
         return self;
+    }
+
+    pub fn init(gpa: Allocator, io: Io, agent_dir: []const u8, cwd: []const u8, model: []const u8, first_prompt: []const u8) !*Session {
+        const trimmed = std.mem.trim(u8, first_prompt, " \t\r\n");
+        const preview = util.firstLine(trimmed, 160);
+        return initWith(.{
+            .gpa = gpa,
+            .io = io,
+            .agent_dir = agent_dir,
+            .cwd = cwd,
+            .model = model,
+            .title = first_prompt,
+            .preview = preview,
+        });
     }
 
     pub fn deinit(self: *Session) void {
@@ -480,15 +802,23 @@ pub const Session = struct {
         defer tmp_arena.deinit();
         const a = tmp_arena.allocator();
         const now = util.nowNs(self.io);
-        self.updated_ns = now;
         var root = json.object(a, .{
             .version = current_version,
             .id = self.id,
             .title = self.title,
+            .title_source = self.title_source,
+            .preview = self.preview,
             .cwd = self.cwd,
+            .provider = self.provider,
             .model = self.model,
+            .settings = try json.object(a, .{
+                .effort = self.settings.effort,
+                .mode = self.settings.mode,
+                .goal = self.settings.goal,
+            }),
+            .parent_session_id = self.parent_session_id,
             .created_ns = self.created_ns,
-            .updated_ns = self.updated_ns,
+            .updated_ns = now,
         }) catch return error.OutOfMemory;
         var msgs = json.emptyArray(a);
         for (self.messages.items) |m| json.push(&msgs, m) catch return error.OutOfMemory;
@@ -545,9 +875,80 @@ pub const Session = struct {
                 Io.Dir.cwd().rename(tmp, Io.Dir.cwd(), file, self.io) catch return e;
             } else return e;
         };
+        // Only advance the in-memory timestamp after the atomic rename succeeds.
+        self.updated_ns = now;
+    }
+
+    /// Applies a metadata/settings patch and persists it atomically. On save
+    /// failure every in-memory field is rolled back so callers never observe a
+    /// half-updated session.
+    pub fn updateAndSave(self: *Session, patch: Patch) !void {
+        if (self.read_only) return error.ReadOnlySession;
+        const a = self.arena.allocator();
+        const old_provider = self.provider;
+        const old_model = self.model;
+        const old_effort = self.settings.effort;
+        const old_mode = self.settings.mode;
+        const old_goal = self.settings.goal;
+        const old_title = self.title;
+        const old_title_source = self.title_source;
+        const old_preview = self.preview;
+
+        var new_provider = old_provider;
+        var new_model = old_model;
+        var new_effort = old_effort;
+        var new_mode = old_mode;
+        var new_goal = old_goal;
+        var new_title = old_title;
+        var new_title_source = old_title_source;
+        var new_preview = old_preview;
+        if (patch.provider) |v| new_provider = try a.dupe(u8, v);
+        if (patch.model) |v| new_model = try a.dupe(u8, v);
+        if (patch.effort) |v| new_effort = try a.dupe(u8, v);
+        if (patch.mode) |v| new_mode = try a.dupe(u8, v);
+        if (patch.goal) |v| new_goal = try a.dupe(u8, v);
+        if (patch.title) |v| new_title = try a.dupe(u8, v);
+        if (patch.title_source) |v| new_title_source = try a.dupe(u8, v);
+        if (patch.preview) |v| new_preview = try a.dupe(u8, v);
+
+        self.provider = new_provider;
+        self.model = new_model;
+        self.settings.effort = new_effort;
+        self.settings.mode = new_mode;
+        self.settings.goal = new_goal;
+        self.title = new_title;
+        self.title_source = new_title_source;
+        self.preview = new_preview;
+        self.save() catch |e| {
+            self.provider = old_provider;
+            self.model = old_model;
+            self.settings.effort = old_effort;
+            self.settings.mode = old_mode;
+            self.settings.goal = old_goal;
+            self.title = old_title;
+            self.title_source = old_title_source;
+            self.preview = old_preview;
+            return e;
+        };
+    }
+
+    /// Records the first prompt preview without overwriting a user title.
+    pub fn notePrompt(self: *Session, prompt: []const u8) void {
+        const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+        if (trimmed.len == 0) return;
+        if (self.preview.len == 0) {
+            const p = util.firstLine(trimmed, 160);
+            self.preview = self.arena.allocator().dupe(u8, p) catch self.preview;
+        }
+        if (!std.mem.eql(u8, self.title_source, "user") and self.messages.items.len == 0) {
+            const t = util.firstLine(trimmed, 72);
+            if (t.len > 0) self.title = self.arena.allocator().dupe(u8, t) catch self.title;
+        }
     }
 
     pub fn load(gpa: Allocator, io: Io, agent_dir: []const u8, id: []const u8) !*Session {
+        if (id.len == 0 or std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return error.SessionNotFound;
+        for (id) |c| if (c == '/' or c == '\\' or c == 0) return error.SessionNotFound;
         var tmp_arena: std.heap.ArenaAllocator = .init(gpa);
         defer tmp_arena.deinit();
         const ta = tmp_arena.allocator();
@@ -594,6 +995,12 @@ pub const Session = struct {
             }
         }
 
+        const settings_v = json.get(v, "settings");
+        const session_settings: Settings = .{
+            .effort = if (settings_v) |sv| json.str(sv, "effort") else "",
+            .mode = if (settings_v) |sv| json.str(sv, "mode") else "",
+            .goal = if (settings_v) |sv| json.str(sv, "goal") else "",
+        };
         self.* = .{
             .gpa = gpa,
             .arena = arena,
@@ -602,8 +1009,17 @@ pub const Session = struct {
             .agent_dir = try a.dupe(u8, agent_dir),
             .id = try a.dupe(u8, json.strOr(v, "id", id)),
             .title = try a.dupe(u8, json.strOr(v, "title", "untitled")),
+            .title_source = try a.dupe(u8, json.strOr(v, "title_source", "auto")),
+            .preview = try a.dupe(u8, json.str(v, "preview")),
             .cwd = try a.dupe(u8, json.str(v, "cwd")),
+            .provider = try a.dupe(u8, json.str(v, "provider")),
             .model = try a.dupe(u8, json.str(v, "model")),
+            .settings = .{
+                .effort = try a.dupe(u8, session_settings.effort),
+                .mode = try a.dupe(u8, session_settings.mode),
+                .goal = try a.dupe(u8, session_settings.goal),
+            },
+            .parent_session_id = try a.dupe(u8, json.str(v, "parent_session_id")),
             .created_ns = json.int(v, "created_ns"),
             .updated_ns = json.int(v, "updated_ns"),
             .read_only = read_only,
@@ -721,6 +1137,10 @@ pub const Session = struct {
                 }
             }
         }
+        // Repair incomplete transcripts in memory. Read-only sessions still
+        // repair for display/rewind planning but `save()` never overwrites the
+        // original file.
+        self.messages = try repairTranscript(ma, self.messages.items, &self.next_msg_seq);
         self.arena = arena;
         self.messages_arena = messages_arena;
         return self;
@@ -1357,9 +1777,23 @@ pub const Session = struct {
         return res;
     }
 
-    /// Creates a new session (new id) with copies of this session's messages and changes.
+    /// Creates a new session (new id) with copies of this session's messages,
+    /// changes, provider/model, and session settings. Parent/scope fields are
+    /// cleared so the fork is an independent top-level session.
     pub fn fork(self: *Session) !*Session {
-        const child = try Session.init(self.gpa, self.io, self.agent_dir, self.cwd, self.model, self.title);
+        const child = try Session.initWith(.{
+            .gpa = self.gpa,
+            .io = self.io,
+            .agent_dir = self.agent_dir,
+            .cwd = self.cwd,
+            .provider = self.provider,
+            .model = self.model,
+            .settings = self.settings,
+            .title = "",
+            .title_source = "auto",
+            .preview = self.preview,
+            .parent_session_id = "",
+        });
         errdefer child.deinit();
         const ca = child.arena.allocator();
         const cma = child.messages_arena.allocator();
@@ -1553,6 +1987,11 @@ pub fn list(a: Allocator, io: Io, agent_dir: []const u8) []Info {
             .title = json.strOr(v, "title", "untitled"),
             .cwd = json.str(v, "cwd"),
             .model = json.str(v, "model"),
+            .provider = json.str(v, "provider"),
+            .preview = json.str(v, "preview"),
+            .first_prompt = firstUserPrompt(a, json.arr(v, "messages")),
+            .title_source = json.strOr(v, "title_source", "auto"),
+            .parent_session_id = json.str(v, "parent_session_id"),
             .updated_ns = json.int(v, "updated_ns"),
             .message_count = json.arr(v, "messages").len,
         }) catch {};
@@ -1670,6 +2109,7 @@ pub fn rename(a: Allocator, io: Io, agent_dir: []const u8, id: []const u8, title
     var root = json.parse(a, raw) catch return error.InvalidSession;
     if (!json.isObject(root)) return error.InvalidSession;
     try json.put(a, &root, "title", .{ .string = title });
+    try json.put(a, &root, "title_source", .{ .string = "user" });
     const text = try json.stringify(a, root);
     const tmp = try a.print("{s}.tmp", .{file});
     const dir = util.dirname(file);
@@ -1981,7 +2421,8 @@ test "legacy v1 session loads normally and unsupported future version opens read
     const future = try Session.load(gpa, io, agent_dir, "future_v9");
     defer future.deinit();
     try std.testing.expect(future.read_only);
-    try std.testing.expectEqual(@as(usize, 1), future.messages.items.len);
+    // Trailing user prompt without a response gains a synthetic interrupted assistant marker.
+    try std.testing.expectEqual(@as(usize, 2), future.messages.items.len);
     try std.testing.expectError(error.ReadOnlySession, future.save());
     const fr = future.rewind(a, 0);
     try std.testing.expect(!fr.ok);
@@ -2026,12 +2467,12 @@ test "unmapped legacy compaction boundary blocks rewind across boundary" {
     try std.testing.expectEqual(@as(usize, 1), blocked.conflicts.len);
     try std.testing.expectEqual(ConflictKind.unmapped_history, blocked.conflicts[0].kind);
     try std.testing.expectEqualStrings("new_old", util.readFile(a, io, f_old, 1024).?);
-    try std.testing.expectEqual(@as(usize, 2), loaded.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 3), loaded.messages.items.len);
 
     // Rewinding to index 1 does NOT cross the legacy summary at index 0 -> succeeds and keeps f_old!
     const safe_partial = loaded.rewind(a, 1);
     try std.testing.expect(safe_partial.ok);
-    try std.testing.expectEqual(@as(usize, 1), safe_partial.removed_messages);
+    try std.testing.expectEqual(@as(usize, 2), safe_partial.removed_messages);
     try std.testing.expectEqualStrings("new_old", util.readFile(a, io, f_old, 1024).?);
 }
 
@@ -2049,7 +2490,7 @@ test "session parse is allocation-failure safe" {
         fn run(alloc: Allocator, io_arg: Io, raw_arg: []const u8) !void {
             const s = try Session.parseStored(alloc, io_arg, "agent", "af", raw_arg);
             defer s.deinit();
-            try std.testing.expectEqual(@as(usize, 1), s.messages.items.len);
+            try std.testing.expectEqual(@as(usize, 2), s.messages.items.len);
             try std.testing.expect(s.pending_rewind != null);
         }
     };
@@ -2129,7 +2570,7 @@ test "rewind planning is allocation-failure safe" {
             defer out_arena.deinit();
             const res = try s.planRewind(out_arena.allocator(), 0);
             // Planning is read-only: history must stay untouched on every path.
-            try std.testing.expectEqual(@as(usize, 1), s.messages.items.len);
+            try std.testing.expectEqual(@as(usize, 2), s.messages.items.len);
             _ = res;
         }
     };
@@ -2278,4 +2719,260 @@ test "property session: syncMessages keeps memory bounded for random histories" 
         try std.testing.expect(cap <= payload_bytes * 3 + 32 * 1024);
         try std.testing.expectEqual(n, s.messages.items.len);
     }
+}
+
+test "session schema round-trip, legacy defaults, and fork isolation" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const sdir = try util.join(a, &.{ agent_dir, "sessions" });
+    try Io.Dir.cwd().createDirPath(io, sdir);
+
+    // Legacy v1 file (no provider/settings/title_source/preview/parent fields).
+    const legacy_path = try util.join(a, &.{ sdir, "legacy_defaults.json" });
+    const legacy_raw =
+        "{\"version\":1,\"id\":\"legacy_defaults\",\"title\":\"old\",\"cwd\":\"/tmp\",\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1," ++
+        "\"messages\":[{\"id\":\"m1\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}," ++
+        "{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}],\"changes\":[]}";
+    try util.writeFile(io, legacy_path, legacy_raw);
+    const legacy = try Session.load(gpa, io, agent_dir, "legacy_defaults");
+    defer legacy.deinit();
+    try std.testing.expect(!legacy.read_only);
+    try std.testing.expectEqualStrings("", legacy.provider);
+    try std.testing.expectEqualStrings("", legacy.settings.effort);
+    try std.testing.expectEqualStrings("", legacy.settings.mode);
+    try std.testing.expectEqualStrings("", legacy.settings.goal);
+    try std.testing.expectEqualStrings("auto", legacy.title_source);
+    try std.testing.expectEqualStrings("", legacy.preview);
+    try std.testing.expectEqualStrings("", legacy.parent_session_id);
+
+    // Round-trip of all new fields and non-persistence of secrets/flags.
+    const s = try Session.initWith(.{
+        .gpa = gpa,
+        .io = io,
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .provider = "deepseek",
+        .model = "deepseek-chat",
+        .settings = .{ .effort = "low", .mode = "yolo", .goal = "ship it" },
+        .title = "Fix resume",
+        .title_source = "user",
+        .preview = "Fix resume preview",
+        .parent_session_id = "parent_x",
+    });
+    defer s.deinit();
+    try s.save();
+    const file = try s.path(a);
+    const saved_text = util.readFile(a, io, file, 1 << 20).?;
+    try std.testing.expect(std.mem.find(u8, saved_text, "api_key") == null);
+    try std.testing.expect(std.mem.find(u8, saved_text, "no_mcp") == null);
+    try std.testing.expect(std.mem.find(u8, saved_text, "codemode") == null);
+    try std.testing.expect(std.mem.find(u8, saved_text, "read_only") == null);
+    const loaded = try Session.load(gpa, io, agent_dir, s.id);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("deepseek", loaded.provider);
+    try std.testing.expectEqualStrings("deepseek-chat", loaded.model);
+    try std.testing.expectEqualStrings("low", loaded.settings.effort);
+    try std.testing.expectEqualStrings("yolo", loaded.settings.mode);
+    try std.testing.expectEqualStrings("ship it", loaded.settings.goal);
+    try std.testing.expectEqualStrings("user", loaded.title_source);
+    try std.testing.expectEqualStrings("Fix resume preview", loaded.preview);
+    try std.testing.expectEqualStrings("parent_x", loaded.parent_session_id);
+
+    const child = try loaded.fork();
+    defer child.deinit();
+    try std.testing.expect(!std.mem.eql(u8, child.id, loaded.id));
+    try std.testing.expectEqualStrings("deepseek", child.provider);
+    try std.testing.expectEqualStrings("deepseek-chat", child.model);
+    try std.testing.expectEqualStrings("low", child.settings.effort);
+    try std.testing.expectEqualStrings("yolo", child.settings.mode);
+    try std.testing.expectEqualStrings("ship it", child.settings.goal);
+    try std.testing.expectEqualStrings("", child.parent_session_id);
+    try std.testing.expectEqualStrings("auto", child.title_source);
+    // Fork settings are independent on disk.
+    try child.updateAndSave(.{ .effort = "high", .mode = "auto" });
+    const reloaded_parent = try Session.load(gpa, io, agent_dir, loaded.id);
+    defer reloaded_parent.deinit();
+    try std.testing.expectEqualStrings("low", reloaded_parent.settings.effort);
+    try std.testing.expectEqualStrings("yolo", reloaded_parent.settings.mode);
+    const reloaded_child = try Session.load(gpa, io, agent_dir, child.id);
+    defer reloaded_child.deinit();
+    try std.testing.expectEqualStrings("high", reloaded_child.settings.effort);
+    try std.testing.expectEqualStrings("auto", reloaded_child.settings.mode);
+    try std.testing.expectEqualStrings("ship it", reloaded_child.settings.goal);
+}
+
+test "session updateAndSave rolls back in-memory state on persistence failure" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const s = try Session.initWith(.{
+        .gpa = gpa,
+        .io = io,
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .provider = "deepseek",
+        .model = "deepseek-flash",
+        .settings = .{ .effort = "low", .mode = "auto", .goal = "g1" },
+        .title = "rollback",
+    });
+    defer s.deinit();
+    try s.save();
+    const old_updated = s.updated_ns;
+
+    // Read-only sessions reject patches without mutating fields.
+    s.read_only = true;
+    try std.testing.expectError(error.ReadOnlySession, s.updateAndSave(.{ .mode = "yolo", .effort = "high" }));
+    try std.testing.expectEqualStrings("auto", s.settings.mode);
+    try std.testing.expectEqualStrings("low", s.settings.effort);
+    try std.testing.expectEqualStrings("deepseek", s.provider);
+    s.read_only = false;
+
+    // Persistence failure (sessions path is a regular file) rolls back fields.
+    const broken = try util.join(a, &.{ cwd, "broken_agent" });
+    try Io.Dir.cwd().createDirPath(io, broken);
+    try util.writeFile(io, try util.join(a, &.{ broken, "sessions" }), "not a directory");
+    s.agent_dir = broken;
+    var rolled_back = false;
+    if (s.updateAndSave(.{
+        .provider = "anthropic",
+        .model = "claude-sonnet-5-5",
+        .effort = "high",
+        .mode = "yolo",
+        .goal = "g2",
+        .title = "new title",
+        .title_source = "user",
+    })) |_| {} else |_| {
+        rolled_back = true;
+    }
+    try std.testing.expect(rolled_back);
+    try std.testing.expectEqualStrings("deepseek", s.provider);
+    try std.testing.expectEqualStrings("deepseek-flash", s.model);
+    try std.testing.expectEqualStrings("low", s.settings.effort);
+    try std.testing.expectEqualStrings("auto", s.settings.mode);
+    try std.testing.expectEqualStrings("g1", s.settings.goal);
+    try std.testing.expectEqualStrings("rollback", s.title);
+    try std.testing.expectEqualStrings("auto", s.title_source);
+    try std.testing.expectEqual(old_updated, s.updated_ns);
+}
+
+test "transcript repair sanitizes incomplete, orphan, blank, and trailing messages" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const sdir = try util.join(a, &.{ agent_dir, "sessions" });
+    try Io.Dir.cwd().createDirPath(io, sdir);
+    const fpath = try util.join(a, &.{ cwd, "repair.txt" });
+
+    var msgs = json.emptyArray(a);
+    // m1: valid user
+    try json.push(&msgs, try json.object(a, .{
+        .id = "m1",
+        .role = "user",
+        .content = .{.{ .type = "text", .text = "hello" }},
+    }));
+    // m2: thinking-only assistant -> dropped
+    try json.push(&msgs, try json.object(a, .{
+        .id = "m2",
+        .role = "assistant",
+        .content = .{.{ .type = "thinking", .thinking = "only thoughts" }},
+    }));
+    // m3: orphan tool_result -> dropped
+    try json.push(&msgs, try json.object(a, .{
+        .id = "m3",
+        .role = "user",
+        .content = .{.{ .type = "tool_result", .tool_use_id = "orphan", .content = "stale", .is_error = false }},
+    }));
+    // m4: assistant with two tool_use blocks; call2 has no result
+    var m4_blocks = json.emptyArray(a);
+    try json.push(&m4_blocks, try json.object(a, .{ .type = "thinking", .thinking = "plan" }));
+    try json.push(&m4_blocks, try json.object(a, .{ .type = "tool_use", .id = "call1", .name = "read", .input = json.emptyObject() }));
+    try json.push(&m4_blocks, try json.object(a, .{ .type = "tool_use", .id = "call2", .name = "write", .input = json.emptyObject() }));
+    try json.push(&msgs, try json.object(a, .{ .id = "m4", .role = "assistant", .content = m4_blocks }));
+    // m5: user result for call1 plus text; call2 result synthesized
+    var m5_blocks = json.emptyArray(a);
+    try json.push(&m5_blocks, try json.object(a, .{ .type = "tool_result", .tool_use_id = "call1", .content = "ok", .is_error = false }));
+    try json.push(&m5_blocks, try json.object(a, .{ .type = "text", .text = "continue" }));
+    try json.push(&msgs, try json.object(a, .{ .id = "m5", .role = "user", .content = m5_blocks }));
+    // m6: trailing user prompt without assistant response
+    try json.push(&msgs, try json.object(a, .{
+        .id = "m6",
+        .role = "user",
+        .content = .{.{ .type = "text", .text = "tail" }},
+    }));
+
+    try util.writeFile(io, fpath, "new");
+    const raw = try a.print(
+        "{{\"version\":1,\"id\":\"repair_me\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":{s},\"changes\":[{{\"id\":\"c1\",\"msg_id\":\"m4\",\"path\":{f},\"has_before\":true,\"before\":\"b2xk\",\"after\":\"bmV3\",\"msg_index\":4}}]}}",
+        .{ std.json.fmt(cwd, .{}), try json.stringify(a, msgs), std.json.fmt(fpath, .{}) },
+    );
+    try util.writeFile(io, try util.join(a, &.{ sdir, "repair_me.json" }), raw);
+
+    const loaded = try Session.load(gpa, io, agent_dir, "repair_me");
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 5), loaded.messages.items.len);
+    try std.testing.expectEqualStrings("m1", json.str(loaded.messages.items[0], "id"));
+    try std.testing.expectEqualStrings("m4", json.str(loaded.messages.items[1], "id"));
+    try std.testing.expectEqualStrings("m5", json.str(loaded.messages.items[2], "id"));
+    // m5 content: synthetic call2 error result first, then existing call1 result + text.
+    const m5_content = json.arr(loaded.messages.items[2], "content");
+    try std.testing.expectEqual(@as(usize, 3), m5_content.len);
+    try std.testing.expectEqualStrings("tool_result", json.str(m5_content[0], "type"));
+    try std.testing.expectEqualStrings("call2", json.str(m5_content[0], "tool_use_id"));
+    try std.testing.expect(json.boolean(m5_content[0], "is_error"));
+    try std.testing.expectEqualStrings("call1", json.str(m5_content[1], "tool_use_id"));
+    try std.testing.expectEqualStrings("continue", json.str(m5_content[2], "text"));
+    // Trailing user is marked interrupted and receives a clear continuation message.
+    try std.testing.expectEqualStrings("m6", json.str(loaded.messages.items[3], "id"));
+    try std.testing.expect(json.boolean(loaded.messages.items[3], "interrupted"));
+    try std.testing.expectEqualStrings("m7", json.str(loaded.messages.items[4], "id"));
+    try std.testing.expectEqualStrings("assistant", json.str(loaded.messages.items[4], "role"));
+    try std.testing.expect(json.boolean(loaded.messages.items[4], "interrupted"));
+    try std.testing.expect(verifyToolCallPairing(loaded.messages.items));
+    try std.testing.expectEqualStrings("m4", loaded.changes.items[0].msg_id);
+
+    // Rewind preflight still maps the change to the preserved m4 ID.
+    const preflight = try loaded.planRewind(a, 0);
+    try std.testing.expect(preflight.ok);
+    const res = loaded.rewind(a, 0);
+    try std.testing.expect(res.ok);
+    try std.testing.expectEqual(@as(usize, 5), res.removed_messages);
+    try std.testing.expectEqualStrings("old", util.readFile(a, io, fpath, 1024).?);
+
+    // Read-only degraded sessions repair in memory without rewriting the file.
+    const ro_raw = try a.print(
+        "{{\"version\":9,\"id\":\"ro_repair\",\"title\":\"t\",\"cwd\":{f},\"model\":\"m\",\"created_ns\":1,\"updated_ns\":1,\"messages\":{s},\"changes\":[]}}",
+        .{ std.json.fmt(cwd, .{}), try json.stringify(a, msgs) },
+    );
+    const ro_path = try util.join(a, &.{ sdir, "ro_repair.json" });
+    try util.writeFile(io, ro_path, ro_raw);
+    const ro = try Session.load(gpa, io, agent_dir, "ro_repair");
+    defer ro.deinit();
+    try std.testing.expect(ro.read_only);
+    try std.testing.expectEqual(@as(usize, 5), ro.messages.items.len);
+    try std.testing.expectEqualStrings(ro_raw, util.readFile(a, io, ro_path, 1 << 20).?);
 }

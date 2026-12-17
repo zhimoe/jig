@@ -7,6 +7,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const theme = @import("theme.zig");
+const ansi = @import("ansi.zig");
+const util = @import("../support/util.zig");
 
 const esc_reset = "\x1b[0m";
 
@@ -294,6 +296,30 @@ fn orderedListPrefixLen(trimmed: []const u8) usize {
     return 0;
 }
 
+fn expandTabs(a: Allocator, line: []const u8) ![]u8 {
+    if (std.mem.findScalar(u8, line, '\t') == null) return a.dupe(u8, line);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == '\t') {
+            const spaces = 4 - (col % 4);
+            try out.appendNTimes(a, ' ', spaces);
+            col += spaces;
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const end = @min(i + len, line.len);
+        const cp: u21 = if (len > 1 and end == i + len) (util.decodeUtf8(line[i..end]) catch 0xfffd) else line[i];
+        try out.appendSlice(a, line[i..end]);
+        col += ansi.cellWidth(cp);
+        i = end;
+    }
+    return out.toOwnedSlice(a);
+}
+
 /// Renders Markdown into newline-separated ANSI-styled lines suitable for
 /// ANSI-aware wrapping in the TUI. Caller owns the returned slice.
 pub fn render(a: Allocator, raw_text: []const u8, width: usize, use_color: bool) ![]u8 {
@@ -308,71 +334,129 @@ pub fn render(a: Allocator, raw_text: []const u8, width: usize, use_color: bool)
     while (split_it.next()) |ln| try raw_lines.append(a, std.mem.trimEnd(u8, ln, "\r"));
 
     const rule_width: usize = @min(@max(width, 16), 68);
-    var in_fence = false;
-    var is_diff_fence = false;
 
-    for (raw_lines.items, 0..) |clean_raw, line_idx| {
+    var line_idx: usize = 0;
+    while (line_idx < raw_lines.items.len) : (line_idx += 1) {
         if (line_idx > 0) try out.append(a, '\n');
 
+        const clean_raw = raw_lines.items[line_idx];
         const line = try sanitizeLine(a, clean_raw);
         defer a.free(line);
 
         const trimmed = std.mem.trimStart(u8, line, " ");
         const indent = line.len - trimmed.len;
 
-        // Fenced code blocks.
+        // Fenced code blocks: boxed left/right with a width adapted to content.
         if (std.mem.startsWith(u8, trimmed, "```")) {
-            const fence_w: usize = @min(rule_width, 56);
-            if (!in_fence) {
-                in_fence = true;
-                const lang = std.mem.trim(u8, trimmed[3..], " \t`");
-                is_diff_fence = std.mem.eql(u8, lang, "diff");
-                try emitSgr(a, &out, use_color, theme.sgr.border);
-                try out.appendSlice(a, "╭─");
-                if (lang.len > 0) {
-                    try emitReset(a, &out, use_color);
-                    try out.append(a, ' ');
-                    try emitSgr(a, &out, use_color, theme.sgr.code_lang);
-                    try out.appendSlice(a, lang);
-                    try emitReset(a, &out, use_color);
-                    try out.append(a, ' ');
-                    try emitSgr(a, &out, use_color, theme.sgr.border);
-                    const rem = fence_w -| (lang.len + 4);
-                    for (0..rem) |_| try out.appendSlice(a, "─");
-                } else {
-                    for (0..(fence_w -| 2)) |_| try out.appendSlice(a, "─");
-                }
-                try emitReset(a, &out, use_color);
-            } else {
-                in_fence = false;
-                is_diff_fence = false;
-                try emitSgr(a, &out, use_color, theme.sgr.border);
-                try out.appendSlice(a, "╰");
-                for (0..(fence_w -| 1)) |_| try out.appendSlice(a, "─");
-                try emitReset(a, &out, use_color);
-            }
-            continue;
-        }
+            var block_arena: std.heap.ArenaAllocator = .init(a);
+            defer block_arena.deinit();
+            const ba = block_arena.allocator();
 
-        if (in_fence) {
-            try emitSgr(a, &out, use_color, theme.sgr.rail);
-            try out.appendSlice(a, "│ ");
-            try emitReset(a, &out, use_color);
-            if (is_diff_fence and line.len > 0) {
-                if (line[0] == '+' and !std.mem.startsWith(u8, line, "+++")) {
-                    try emitSgr(a, &out, use_color, theme.sgr.diff_add);
-                } else if (line[0] == '-' and !std.mem.startsWith(u8, line, "---")) {
-                    try emitSgr(a, &out, use_color, theme.sgr.diff_del);
-                } else if (std.mem.startsWith(u8, line, "@@")) {
-                    try emitSgr(a, &out, use_color, theme.sgr.accent2);
-                } else {
-                    try emitSgr(a, &out, use_color, theme.sgr.code);
+            const lang_raw = std.mem.trim(u8, trimmed[3..], " \t`");
+            const lang = try sanitizeLine(ba, lang_raw);
+            const is_diff_fence = std.mem.eql(u8, lang, "diff");
+
+            var content_lines: std.ArrayList([]const u8) = .empty;
+            var max_line_w: usize = 0;
+            var close_idx: ?usize = null;
+            var scan = line_idx + 1;
+            while (scan < raw_lines.items.len) : (scan += 1) {
+                const scan_trimmed = std.mem.trimStart(u8, raw_lines.items[scan], " ");
+                if (std.mem.startsWith(u8, scan_trimmed, "```")) {
+                    close_idx = scan;
+                    break;
                 }
-            } else {
-                try emitSgr(a, &out, use_color, theme.sgr.code);
+                const clean_c = try sanitizeLine(ba, raw_lines.items[scan]);
+                const expanded = try expandTabs(ba, clean_c);
+                try content_lines.append(ba, expanded);
+                max_line_w = @max(max_line_w, ansi.visibleWidth(expanded));
             }
-            try out.appendSlice(a, line);
+
+            const max_box: usize = @max(width, 12);
+            const desired = @max(@max(max_line_w + 4, 12), if (lang.len > 0) lang.len + 6 else 0);
+            const box_w: usize = @min(desired, max_box);
+            const inner_w: usize = box_w -| 4;
+
+            const lang_fit = if (lang.len > 0) try ansi.truncateVisible(ba, lang, box_w -| 5) else "";
+            try emitSgr(a, &out, use_color, theme.sgr.border);
+            try out.appendSlice(a, "╭─");
+            if (lang_fit.len > 0) {
+                try emitReset(a, &out, use_color);
+                try out.append(a, ' ');
+                try emitSgr(a, &out, use_color, theme.sgr.code_lang);
+                try out.appendSlice(a, lang_fit);
+                try emitReset(a, &out, use_color);
+                try out.append(a, ' ');
+                try emitSgr(a, &out, use_color, theme.sgr.border);
+                const rem = box_w -| (5 + ansi.visibleWidth(lang_fit));
+                for (0..rem) |_| try out.appendSlice(a, "─");
+            } else {
+                for (0..(box_w -| 3)) |_| try out.appendSlice(a, "─");
+            }
+            try out.appendSlice(a, "╮");
             try emitReset(a, &out, use_color);
+
+            for (content_lines.items) |cl| {
+                const row_style: []const u8 = blk: {
+                    if (is_diff_fence and cl.len > 0) {
+                        if (cl[0] == '+' and !std.mem.startsWith(u8, cl, "+++")) break :blk theme.sgr.diff_add;
+                        if (cl[0] == '-' and !std.mem.startsWith(u8, cl, "---")) break :blk theme.sgr.diff_del;
+                        if (std.mem.startsWith(u8, cl, "@@")) break :blk theme.sgr.accent2;
+                    }
+                    break :blk theme.sgr.code;
+                };
+                if (cl.len == 0) {
+                    try out.append(a, '\n');
+                    try emitSgr(a, &out, use_color, theme.sgr.border);
+                    try out.appendSlice(a, "│ ");
+                    for (0..inner_w) |_| try out.appendSlice(a, " ");
+                    try out.appendSlice(a, " │");
+                    try emitReset(a, &out, use_color);
+                    continue;
+                }
+                var pos: usize = 0;
+                while (pos < cl.len) {
+                    const start = pos;
+                    var col: usize = 0;
+                    while (pos < cl.len) {
+                        const len = std.unicode.utf8ByteSequenceLength(cl[pos]) catch 1;
+                        const end = @min(pos + len, cl.len);
+                        const cp: u21 = if (len > 1 and end == pos + len) (util.decodeUtf8(cl[pos..end]) catch 0xfffd) else cl[pos];
+                        const cw = ansi.cellWidth(cp);
+                        if (col + cw > inner_w and col > 0) break;
+                        col += cw;
+                        pos = end;
+                        if (col >= inner_w) break;
+                    }
+                    if (pos == start) {
+                        const len = std.unicode.utf8ByteSequenceLength(cl[start]) catch 1;
+                        pos = @min(start + len, cl.len);
+                        col = ansi.visibleWidth(cl[start..pos]);
+                    }
+                    try out.append(a, '\n');
+                    try emitSgr(a, &out, use_color, theme.sgr.rail);
+                    try out.appendSlice(a, "│ ");
+                    try emitReset(a, &out, use_color);
+                    try emitSgr(a, &out, use_color, row_style);
+                    try out.appendSlice(a, cl[start..pos]);
+                    try emitReset(a, &out, use_color);
+                    if (col < inner_w) {
+                        try emitSgr(a, &out, use_color, theme.sgr.border);
+                        for (0..(inner_w - col)) |_| try out.appendSlice(a, " ");
+                    }
+                    try emitSgr(a, &out, use_color, theme.sgr.border);
+                    try out.appendSlice(a, " │");
+                    try emitReset(a, &out, use_color);
+                }
+            }
+            try out.append(a, '\n');
+            try emitSgr(a, &out, use_color, theme.sgr.border);
+            try out.appendSlice(a, "╰");
+            for (0..(box_w -| 2)) |_| try out.appendSlice(a, "─");
+            try out.appendSlice(a, "╯");
+            try emitReset(a, &out, use_color);
+
+            line_idx = if (close_idx) |ci| ci else raw_lines.items.len;
             continue;
         }
 
@@ -505,6 +589,54 @@ test "markdown renders headings, inline styles, checkboxes, tables, and code fen
     defer gpa.free(plain);
     try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, plain, "Done with bold, old, and code") != null);
+}
+
+test "markdown code fences close the right border and wrap long lines" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\```bash
+        \\export JIG_AGENT_DIR=~/.jig-demo   # 或每次加 --agent-dir ~/.jig-demo
+        \\echo short
+        \\```
+    ;
+    const wide = try render(gpa, src, 80, false);
+    defer gpa.free(wide);
+    var it = std.mem.splitScalar(u8, wide, '\n');
+    const top = it.next().?;
+    try std.testing.expect(std.mem.startsWith(u8, top, "╭─ bash "));
+    try std.testing.expect(std.mem.endsWith(u8, top, "╮"));
+    const box_w = ansi.visibleWidth(top);
+    var rows: usize = 0;
+    while (it.next()) |row| {
+        try std.testing.expectEqual(box_w, ansi.visibleWidth(row));
+        if (std.mem.startsWith(u8, row, "╰")) {
+            try std.testing.expect(std.mem.endsWith(u8, row, "╯"));
+            break;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, row, "│ "));
+        try std.testing.expect(std.mem.endsWith(u8, row, " │"));
+        rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows);
+
+    // Narrow width wraps the long line inside the box with aligned borders.
+    const narrow = try render(gpa, src, 28, false);
+    defer gpa.free(narrow);
+    var nit = std.mem.splitScalar(u8, narrow, '\n');
+    const ntop = nit.next().?;
+    const nw = ansi.visibleWidth(ntop);
+    var nrows: usize = 0;
+    while (nit.next()) |row| {
+        try std.testing.expectEqual(nw, ansi.visibleWidth(row));
+        if (std.mem.startsWith(u8, row, "╰")) {
+            try std.testing.expect(std.mem.endsWith(u8, row, "╯"));
+            break;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, row, "│ "));
+        try std.testing.expect(std.mem.endsWith(u8, row, " │"));
+        nrows += 1;
+    }
+    try std.testing.expect(nrows > 2);
 }
 
 test "markdown strips injected escape sequences" {

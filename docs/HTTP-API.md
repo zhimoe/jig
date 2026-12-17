@@ -30,23 +30,23 @@ dangerous commands outright.
 | GET | `/api/health` | `{ok, version, sessions, running, queued}` (public) |
 | GET | `/api/metrics` | Prometheus text metrics (`jig_info`, `jig_sessions`, `jig_sessions_running`, `jig_sessions_queued`, `jig_retired_sessions`, `jig_events_total`, `jig_turns_total`, `jig_tool_calls_total`, `jig_tokens_input_total`, `jig_tokens_output_total`, `jig_tokens_cache_read_total`, `jig_cost_usd_total`, `jig_uptime_seconds`); follows API auth |
 | GET | `/api/models` | Current model + preset and custom-provider model list with `configured` flags |
-| GET | `/api/sessions` | Live sessions merged with saved sessions on disk; optional `?q=<query>` searches titles, ids, cwd, model, and saved message text (returns matching sessions with `snippet`) |
-| POST | `/api/sessions` | 201 Create or open a live session: `{cwd?, session_id?, model?, mode?, effort?, system_prompt?, goal?, max_turns?, max_cost?}` (`max_cost` is a per-session USD budget enforced mid-turn; negative values return `400`) |
-| GET | `/api/sessions/:id` | Session metadata (`read_only`, `queued`, `pending_rewind_index`, `vision`) + `messages` array + `last_seq` |
+| GET | `/api/sessions` | Live sessions merged with saved sessions on disk (`provider`, `preview`, `title_source`, `parent_session_id` included); optional `?q=<query>` searches titles, ids, cwd, model, and saved message text (returns matching sessions with `snippet`) |
+| POST | `/api/sessions` | 201 Create or open a live session: `{cwd?, session_id?, model?, mode?, effort?, system_prompt?, goal?, max_turns?, max_cost?}` (`max_cost` is a per-session USD budget enforced mid-turn; negative values return `400`; a missing `session_id` returns `404` and never creates a file). Reopening a saved session restores its persisted provider/model/effort/mode/goal unless explicit fields are supplied (`explicit request > session settings > config/env defaults`) |
+| GET | `/api/sessions/:id` | Session metadata (`provider`, `model`, `mode`, `effort`, `goal`, `settings`, `auth_missing`, `title_source`, `preview`, `parent_session_id`, `read_only`, `queued`, `pending_rewind_index`, `vision`) + `messages` array + `last_seq`; saved sessions auto-load without requiring provider credentials |
 | DELETE | `/api/sessions/:id` | Stop turn, remove from live map (retired until exit) |
 | POST | `/api/sessions/:id/prompt` | 202 Start a turn (or queue one follow-up while busy) `{text, images?: [{media_type, data}]}` → `{ok, id, after_seq, queued?}` (PNG/JPEG/GIF/WebP, max 5 MiB each, up to 4); `409` when a follow-up is already queued |
 | POST | `/api/sessions/:id/cancel` | Cooperative cancel of the active turn (a queued follow-up still runs) |
 | GET | `/api/sessions/:id/events` | SSE event stream (`Last-Event-ID` / `?after=N`) |
 | GET | `/api/sessions/:id/export` | Session transcript as `text/markdown` (auto-loads saved sessions) |
-| POST | `/api/sessions/:id/title` | Rename a live or saved session `{title}` (1–200 bytes); persists the title and returns `{ok, title}` |
-| POST | `/api/sessions/:id/mode` | Set mode `{mode: auto\|yolo}`; legacy modes return `400` |
-| POST | `/api/sessions/:id/model` | Switch model `{model: "provider/id"}` |
-| POST | `/api/sessions/:id/thinking` | Set reasoning effort `{effort: "low"\|"medium"\|"high"\|"off"}` |
+| POST | `/api/sessions/:id/title` | Rename a live or saved session `{title}` (1–200 bytes); persists the title with `title_source: "user"` and returns `{ok, title}` |
+| POST | `/api/sessions/:id/mode` | Set mode `{mode: auto\|yolo}`; legacy modes return `400`; persisted to the session atomically (`500` on write failure, live state unchanged) |
+| POST | `/api/sessions/:id/model` | Switch model `{model: "provider/id"}`; resolves credentials fresh from auth/env, persists provider/model to the session, returns `{ok, model, provider, auth_missing}` (`500` on write failure, live state unchanged) |
+| POST | `/api/sessions/:id/thinking` | Set reasoning effort `{effort: "low"\|"medium"\|"high"\|"off"}`; persisted to the session atomically (`500` on write failure, live state unchanged) |
 | POST | `/api/sessions/:id/compact` | Compact history (idle sessions only) |
 | POST | `/api/sessions/:id/rewind` | Preflight (`dry_run?`) and crash-safe [file rewind](ARCHITECTURE.md#persistence-and-rewind) to `{index}`: `200` on success, `409` with `conflicts[]` when blocked or busy, `500` with `failures[]` and `pending: true` on partial I/O failure |
 | POST | `/api/sessions/:id/fork` | 201 Fork an idle session into a new live session |
 
-Errors carry `{"error":"..."}`. Invalid mode or empty prompt returns 400, missing credentials on a protected route returns 401, rejected Host or Origin returns 403, missing sessions return 404, and a full follow-up queue or rewind conflict returns 409 (rewind responses also carry `ok`, `pending`, `target_index`, `removed`, `restored`, `deleted`, `messages`, `conflicts`, and `failures`). See the [server test](../tests/README.md) for a complete exchange.
+Errors carry `{"error":"..."}`. Invalid mode or empty prompt returns 400, missing provider credentials on a new turn returns `400` with a `jig auth login <provider>` hint (`auth_missing: true` remains readable on session detail so history can be viewed), missing API bearer token on a protected route returns 401, rejected Host or Origin returns 403, missing sessions return 404, and a full follow-up queue or rewind conflict returns 409 (rewind responses also carry `ok`, `pending`, `target_index`, `removed`, `restored`, `deleted`, `messages`, `conflicts`, and `failures`). Settings write failures return 500 without partially updating live state or disk. See the [server test](../tests/README.md) for a complete exchange.
 
 ## SSE events
 

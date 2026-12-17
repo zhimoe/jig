@@ -321,7 +321,12 @@ pub const Settings = struct {
     /// CLI overrides, already-resolved strings owned by the caller arena.
     model_ref: []const u8 = "",
     provider: []const u8 = "",
+    /// True when model/provider came from an explicit flag/request rather than
+    /// a default; explicit values beat restored session settings.
+    model_explicit: bool = false,
     effort: []const u8 = "high",
+    /// True when effort was explicitly supplied (e.g. `--thinking`).
+    effort_explicit: bool = false,
     max_tokens: u32 = 0,
     api_key: []const u8 = "",
     base_url: []const u8 = "",
@@ -329,6 +334,12 @@ pub const Settings = struct {
     wire: ?Wire = null,
     /// Permission mode: auto (safe autonomous) or yolo (full access with hard denials).
     mode: []const u8 = "auto",
+    /// True when mode was explicitly supplied (e.g. `--permission`/`--yolo`).
+    mode_explicit: bool = false,
+    /// Completion condition verified before a turn may finish.
+    goal: []const u8 = "",
+    /// True when goal was explicitly supplied (e.g. `--goal`).
+    goal_explicit: bool = false,
     /// Read-only sub-agent/explore profile: state-changing tools are denied.
     read_only: bool = false,
     sandbox: []const u8 = "off",
@@ -665,7 +676,7 @@ pub fn resolveModel(a: Allocator, env: *const std.process.Environ.Map, auth: *co
         .cost_out = if (mp) |m| m.cost_out else 0,
         .cost_cache = if (mp) |m| m.cost_cache else 0,
     };
-    return .{ .model = model, .auth_missing = key.len == 0 and !std.mem.startsWith(u8, base, "http://127.0.0.1") and !std.mem.startsWith(u8, base, "http://localhost") };
+    return .{ .model = model, .auth_missing = authMissing(model) };
 }
 
 /// Removes built-in and configured custom-provider API key variables from a
@@ -684,6 +695,23 @@ pub fn effectiveEffort(s: Settings, cfg: ConfigFile) []const u8 {
     if (s.effort.len > 0 and !std.mem.eql(u8, s.effort, "high")) return s.effort;
     if (cfg.effort.len > 0) return cfg.effort;
     return if (s.effort.len > 0) s.effort else "high";
+}
+
+fn isLoopbackBase(base: []const u8) bool {
+    return std.mem.startsWith(u8, base, "http://127.0.0.1") or
+        std.mem.startsWith(u8, base, "http://localhost") or
+        std.mem.startsWith(u8, base, "http://[::1]");
+}
+
+/// True when the resolved model has no usable credential and cannot fall back
+/// to an unauthenticated loopback endpoint.
+pub fn authMissing(model: Model) bool {
+    return model.api_key.len == 0 and !isLoopbackBase(model.base_url);
+}
+
+/// Human-readable missing-credential error shared by all frontends.
+pub fn missingAuthMessage(a: Allocator, provider: []const u8) Allocator.Error![]u8 {
+    return a.print("no API key configured for provider '{s}'. Set the provider environment variable or run `jig auth login {s}`.", .{ provider, provider });
 }
 
 /// Writes an API key into `<agent_dir>/auth.json` in pi-compatible shape,

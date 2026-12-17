@@ -18,11 +18,23 @@ def _content_text(content) -> str:
 VERIFY_CALLS = {"n": 0}
 FAULT_LOCK = threading.Lock()
 FAULT_COUNTS: dict[str, int] = {}
+REQUESTS: list[dict] = []
+REQUESTS_LOCK = threading.Lock()
 
 
 def reset_fault_counts():
     with FAULT_LOCK:
         FAULT_COUNTS.clear()
+
+
+def reset_requests():
+    with REQUESTS_LOCK:
+        REQUESTS.clear()
+
+
+def recorded_requests() -> list[dict]:
+    with REQUESTS_LOCK:
+        return list(REQUESTS)
 
 
 def _bump(key: str) -> int:
@@ -371,6 +383,14 @@ class MockHandler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
+        with REQUESTS_LOCK:
+            REQUESTS.append({
+                "path": path,
+                "model": body.get("model", ""),
+                "reasoning_effort": body.get("reasoning_effort") or "",
+                "reasoning": body.get("reasoning"),
+                "thinking": body.get("thinking"),
+            })
         if path == "/v1/responses":
             self._handle_responses(body)
             return

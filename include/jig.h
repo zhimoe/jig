@@ -59,7 +59,8 @@ const char *jig_version(void);
  *   cwd, agent_dir, provider, model, base_url, api_key,
  *   mode (auto|yolo, default auto), effort, sandbox, sandbox_net (on|off|auto), goal,
  *   max_turns (default 80), max_cost (USD budget, 0 = off), system_prompt,
- *   persist_session (bool), resume_session_id,
+ *   persist_session (bool), resume_session_id (must exist when provided; restores
+ *   session provider/model/effort/mode/goal unless explicit options override),
  *   mcp, skills, context_files, project_hooks, subagents, web_tools,
  *   browser_tools, codemode (bool).
  * On failure returns NULL and, when err_out != NULL, stores a malloc'd message. */
@@ -77,8 +78,9 @@ char *jig_prompt_with_images(jig_client *client, const char *text, const char *i
 
 void jig_cancel(jig_client *client);
 
-/* -> {"model":{"provider","id","ref"},"mode","messages","session_id",
- *      "vision","usage":{...},"skills","mcp_servers"} or NULL */
+/* -> {"model":{"provider","id","ref"},"mode","effort","goal","auth_missing",
+ *      "messages","session_id","vision","usage":{...},"skills","mcp_servers"}
+ * or NULL */
 char *jig_status(jig_client *client);
 /* Returns 0 on success, -1 for an invalid mode (only auto and yolo exist). */
 int jig_set_mode(jig_client *client, const char *mode);

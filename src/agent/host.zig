@@ -12,10 +12,93 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const config = @import("../provider/config.zig");
 const provider = @import("../provider/provider.zig");
+const policy_mod = @import("../coding/policy.zig");
 const agent_mod = @import("agent.zig");
 const session_mod = @import("session.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
 const util = @import("../support/util.zig");
+
+/// Result of the shared resume/hydrate path used by every frontend.
+pub const Hydrated = struct {
+    model: config.Model,
+    settings: config.Settings,
+    auth_missing: bool,
+    goal: []const u8,
+};
+
+/// Restores session-level settings (provider/model/effort/mode/goal) unless an
+/// explicit CLI/request override was supplied, then resolves the model with
+/// fresh credentials from auth.json/env. Missing credentials never fail here:
+/// `auth_missing` is reported so history can still be opened read-only.
+/// Precedence: explicit flags > session settings > config/env defaults.
+pub fn hydrate(
+    a: Allocator,
+    env: *const std.process.Environ.Map,
+    auth: *const config.Auth,
+    cfg: config.ConfigFile,
+    base: config.Settings,
+    sess: ?*const session_mod.Session,
+) Allocator.Error!Hydrated {
+    var s = base;
+    if (sess) |sp| {
+        if (!s.model_explicit) {
+            if (sp.model.len > 0) {
+                s.model_ref = sp.model;
+                s.provider = sp.provider;
+            } else if (sp.provider.len > 0) {
+                s.model_ref = "";
+                s.provider = sp.provider;
+            }
+        }
+        if (!s.effort_explicit) {
+            if (sp.settings.effort.len > 0) {
+                s.effort = sp.settings.effort;
+            } else if (cfg.effort.len > 0) {
+                s.effort = cfg.effort;
+            }
+        }
+        if (!s.mode_explicit and sp.settings.mode.len > 0 and policy_mod.parseMode(sp.settings.mode) != null) {
+            s.mode = sp.settings.mode;
+        }
+        if (!s.goal_explicit and sp.settings.goal.len > 0) {
+            s.goal = sp.settings.goal;
+        }
+    } else if (!s.effort_explicit and cfg.effort.len > 0) {
+        s.effort = cfg.effort;
+    }
+    const resolved = try config.resolveModel(a, env, auth, cfg, s);
+    return .{
+        .model = resolved.model,
+        .settings = s,
+        .auth_missing = resolved.auth_missing,
+        .goal = s.goal,
+    };
+}
+
+/// Applies hydrated values to an existing Agent, copying strings into the
+/// agent's own arena so temporary auth/config arenas may be released.
+pub fn applyToAgent(agent: *agent_mod.Agent, h: Hydrated) void {
+    const aa = agent.arena.allocator();
+    var model = h.model;
+    model.provider = aa.dupe(u8, h.model.provider) catch h.model.provider;
+    model.id = aa.dupe(u8, h.model.id) catch h.model.id;
+    model.base_url = aa.dupe(u8, h.model.base_url) catch h.model.base_url;
+    model.api_key = aa.dupe(u8, h.model.api_key) catch h.model.api_key;
+    agent.model = model;
+    agent.settings.effort = aa.dupe(u8, h.settings.effort) catch agent.settings.effort;
+    agent.settings.mode = aa.dupe(u8, h.settings.mode) catch agent.settings.mode;
+    agent.settings.goal = aa.dupe(u8, h.goal) catch agent.settings.goal;
+    agent.goal = agent.settings.goal;
+    if (policy_mod.parseMode(h.settings.mode)) |m| agent.mode = m;
+}
+
+pub fn sessionSettings(h: Hydrated) session_mod.Settings {
+    return .{
+        .effort = h.settings.effort,
+        .mode = h.settings.mode,
+        .goal = h.goal,
+    };
+}
 
 const OwnedImage = struct {
     media_type: []u8,
@@ -414,4 +497,115 @@ test "host submits, queues one follow-up, and reports completion order" {
     try std.testing.expect(!host.cancelRequested());
     host.stopTurn();
     try std.testing.expect(host.cancelRequested());
+}
+
+test "hydrate precedence: explicit flags > session settings > config defaults" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    var env = std.process.Environ.Map.init(a);
+    var auth: config.Auth = .init(gpa);
+    defer auth.deinit();
+    const aa = auth.arena.allocator();
+    try auth.entries.put(aa, "deepseek", .{ .api_key = "sk-ds" });
+    try auth.entries.put(aa, "anthropic", .{ .api_key = "sk-ant" });
+
+    const cfg: config.ConfigFile = .{
+        .provider = "deepseek",
+        .model = "deepseek/deepseek-flash",
+        .effort = "low",
+    };
+    const base: config.Settings = .{
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .no_mcp = true,
+        .no_skills = true,
+    };
+
+    // Session A / B carry different provider/model/effort/mode/goal.
+    const sa = try session_mod.Session.initWith(.{
+        .gpa = gpa,
+        .io = io,
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .provider = "deepseek",
+        .model = "deepseek-chat",
+        .settings = .{ .effort = "medium", .mode = "yolo", .goal = "ship it" },
+    });
+    defer sa.deinit();
+    const ha = try hydrate(a, &env, &auth, cfg, base, sa);
+    try std.testing.expectEqualStrings("deepseek", ha.model.provider);
+    try std.testing.expectEqualStrings("deepseek-chat", ha.model.id);
+    try std.testing.expectEqualStrings("medium", ha.settings.effort);
+    try std.testing.expectEqualStrings("yolo", ha.settings.mode);
+    try std.testing.expectEqualStrings("ship it", ha.goal);
+    try std.testing.expect(!ha.auth_missing);
+
+    const sb = try session_mod.Session.initWith(.{
+        .gpa = gpa,
+        .io = io,
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .provider = "anthropic",
+        .model = "claude-sonnet-5-5",
+        .settings = .{ .effort = "high", .mode = "auto" },
+    });
+    defer sb.deinit();
+    const hb = try hydrate(a, &env, &auth, cfg, base, sb);
+    try std.testing.expectEqualStrings("anthropic", hb.model.provider);
+    try std.testing.expectEqualStrings("claude-sonnet-5-5", hb.model.id);
+    try std.testing.expectEqualStrings("high", hb.settings.effort);
+    try std.testing.expectEqualStrings("auto", hb.settings.mode);
+    try std.testing.expectEqualStrings("", hb.goal);
+    try std.testing.expectEqualStrings("medium", ha.settings.effort);
+    try std.testing.expectEqualStrings("yolo", ha.settings.mode);
+
+    // Explicit flags override session settings.
+    var explicit = base;
+    explicit.model_ref = "deepseek/deepseek-flash";
+    explicit.model_explicit = true;
+    explicit.effort = "high";
+    explicit.effort_explicit = true;
+    explicit.mode = "auto";
+    explicit.mode_explicit = true;
+    explicit.goal = "explicit goal";
+    explicit.goal_explicit = true;
+    const he = try hydrate(a, &env, &auth, cfg, explicit, sa);
+    try std.testing.expectEqualStrings("deepseek", he.model.provider);
+    try std.testing.expectEqualStrings("deepseek-flash", he.model.id);
+    try std.testing.expectEqualStrings("high", he.settings.effort);
+    try std.testing.expectEqualStrings("auto", he.settings.mode);
+    try std.testing.expectEqualStrings("explicit goal", he.goal);
+
+    // Legacy session without settings falls back to config/env defaults.
+    const legacy = try session_mod.Session.initWith(.{
+        .gpa = gpa,
+        .io = io,
+        .agent_dir = agent_dir,
+        .cwd = cwd,
+        .model = "deepseek-flash",
+    });
+    defer legacy.deinit();
+    const hl = try hydrate(a, &env, &auth, cfg, base, legacy);
+    try std.testing.expectEqualStrings("deepseek", hl.model.provider);
+    try std.testing.expectEqualStrings("deepseek-flash", hl.model.id);
+    try std.testing.expectEqualStrings("low", hl.settings.effort);
+    try std.testing.expectEqualStrings("auto", hl.settings.mode);
+    try std.testing.expectEqualStrings("", hl.goal);
+
+    // Missing credentials still resolve a model and report auth_missing.
+    var no_auth: config.Auth = .init(gpa);
+    defer no_auth.deinit();
+    const remote_cfg: config.ConfigFile = .{ .provider = "deepseek", .model = "deepseek/deepseek-chat" };
+    const hm = try hydrate(a, &env, &no_auth, remote_cfg, base, null);
+    try std.testing.expectEqualStrings("deepseek-chat", hm.model.id);
+    try std.testing.expect(hm.auth_missing);
 }

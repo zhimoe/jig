@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from mock_provider import FAULT_COUNTS, MockHandler, VERIFY_CALLS, reset_fault_counts
+from mock_provider import FAULT_COUNTS, MockHandler, VERIFY_CALLS, recorded_requests, reset_fault_counts, reset_requests
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "zig-out" / "bin" / "jig"
@@ -2668,6 +2668,806 @@ def test_c_abi(tmp: Path, base: str, env: dict):
     print("PASS c abi libjig (status, prompt events, auto/yolo safety, rewind)")
 
 
+def test_session_settings_resume(tmp: Path, base: str, env: dict):
+    def write_cfg(ad: Path, **extra):
+        cfg = {"provider": "deepseek", "model": "deepseek/mock-model", "base_url": base, "api_key": "test-key"}
+        cfg.update(extra)
+        (ad / "config.json").write_text(json.dumps(cfg))
+
+    w = tmp / "work_resume"; w.mkdir()
+    ad = tmp / "agent_resume"; ad.mkdir()
+    write_cfg(ad, effort="low")
+    cli = [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills"]
+
+    reset_requests()
+    r = run(cli + ["--mode", "json", "-p", "first task"], w, env)
+    assert r.returncode == 0, r.stderr
+    files = sorted((ad / "sessions").glob("*.json"))
+    assert len(files) == 1, files
+    sid = files[0].stem
+    raw_text = files[0].read_text()
+    s = json.loads(raw_text)
+    assert s["provider"] == "deepseek" and s["model"] == "mock-model", s
+    assert s["settings"] == {"effort": "low", "mode": "auto", "goal": ""}, s.get("settings")
+    assert s["title_source"] == "auto" and s["preview"] == "first task", s
+    assert "api_key" not in raw_text and "no_mcp" not in raw_text, raw_text[:500]
+    req = recorded_requests()[-1]
+    assert req["model"] == "mock-model" and req["reasoning_effort"] == "low", req
+
+    # Create a second session with distinct model/effort/mode to verify isolation.
+    other = json.loads(raw_text)
+    other.update({
+        "id": "s_other_session",
+        "title": "other",
+        "provider": "deepseek",
+        "model": "deepseek-chat",
+        "settings": {"effort": "high", "mode": "yolo", "goal": ""},
+        "messages": [],
+        "changes": [],
+    })
+    (ad / "sessions" / "s_other_session.json").write_text(json.dumps(other))
+
+    # Resume A without CLI overrides: restores its own settings.
+    reset_requests()
+    r = run(cli + ["--resume", sid, "--mode", "json", "-p", "continue A"], w, env)
+    assert r.returncode == 0, r.stderr
+    req = recorded_requests()[-1]
+    assert req["model"] == "mock-model" and req["reasoning_effort"] == "low", req
+    s_after = json.loads(files[0].read_text())
+    assert len(s_after["messages"]) == 4 and s_after["settings"]["effort"] == "low", s_after
+
+    # Resume B in a separate workspace: restores model/effort/mode (yolo escape works).
+    w_b = tmp / "work_resume_b"; w_b.mkdir()
+    escape = tmp / "escape.txt"
+    if escape.exists():
+        escape.unlink()
+    reset_requests()
+    r = run(cli + ["--resume", "s_other_session", "--mode", "json", "-p", "escape_task"], w_b, env)
+    assert r.returncode == 0, r.stderr
+    ev = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
+    assert ev[-1]["finalText"] == "ESCAPE_WRITTEN", ev[-1]
+    assert escape.exists()
+    escape.unlink()
+    req = recorded_requests()[-1]
+    assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "high", req
+
+    # Explicit CLI flags override only this run and do not pollute the session.
+    reset_requests()
+    r = run(cli + ["--resume", sid, "-m", "deepseek-chat", "--thinking", "high", "--permission", "auto",
+                   "--mode", "json", "-p", "override"], w, env)
+    assert r.returncode == 0, r.stderr
+    req = recorded_requests()[-1]
+    assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "high", req
+    s_override = json.loads(files[0].read_text())
+    assert s_override["model"] == "mock-model", s_override
+    assert s_override["settings"]["effort"] == "low" and s_override["settings"]["mode"] == "auto", s_override
+
+    # Legacy v1 session without provider/settings opens using config defaults.
+    legacy_id = "s_legacy_v1"
+    legacy = {
+        "version": 1, "id": legacy_id, "title": "legacy", "cwd": str(w), "model": "deepseek-flash",
+        "created_ns": 1, "updated_ns": 1,
+        "messages": [
+            {"id": "m1", "role": "user", "content": [{"type": "text", "text": "old"}]},
+            {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+        ],
+        "changes": [],
+    }
+    (ad / "sessions" / f"{legacy_id}.json").write_text(json.dumps(legacy))
+    reset_requests()
+    r = run(cli + ["--resume", legacy_id, "--mode", "json", "-p", "legacy hi"], w, env)
+    assert r.returncode == 0, r.stderr
+    req = recorded_requests()[-1]
+    assert req["model"] == "deepseek-flash" and req["reasoning_effort"] == "low", req
+
+    # Explicit resume of a missing id fails without creating a session file.
+    before = set(p.name for p in (ad / "sessions").glob("*.json"))
+    r = run(cli + ["--resume", "s_does_not_exist", "--mode", "json", "-p", "hi"], w, env)
+    assert r.returncode != 0 and "cannot resume session" in (r.stderr + r.stdout), (r.returncode, r.stdout, r.stderr)
+    r = run(cli + ["--session", "s_does_not_exist", "--mode", "json", "-p", "hi"], w, env)
+    assert r.returncode != 0 and "cannot resume session" in (r.stderr + r.stdout), (r.returncode, r.stdout, r.stderr)
+    after = set(p.name for p in (ad / "sessions").glob("*.json"))
+    assert after == before, (before, after)
+
+    # `-c` without prior history starts a fresh session for this workspace.
+    w_c = tmp / "work_resume_c"; w_c.mkdir()
+    r = run(cli + ["-c", "--mode", "json", "-p", "continue fresh"], w_c, env)
+    assert r.returncode == 0, r.stderr
+    assert len(list((ad / "sessions").glob("*.json"))) == len(after) + 1
+    print("PASS session settings persistence, hydration, isolation, legacy v1, invalid resume, -c")
+
+
+def test_missing_credentials(tmp: Path, base: str, env: dict):
+    w = tmp / "work_noauth"; w.mkdir()
+    ad = tmp / "agent_noauth"; ad.mkdir()
+    sdir = ad / "sessions"; sdir.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek",
+        "model": "deepseek/deepseek-flash",
+        "base_url": "https://api.deepseek.com/v1",
+        "effort": "high",
+    }))
+    sid = "s_noauth_history"
+    history = {
+        "version": 1, "id": sid, "title": "history", "cwd": str(w), "provider": "deepseek",
+        "model": "deepseek-flash", "settings": {"effort": "high", "mode": "auto", "goal": ""},
+        "created_ns": 1, "updated_ns": 1,
+        "messages": [
+            {"id": "m1", "role": "user", "content": [{"type": "text", "text": "old question"}]},
+            {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "old answer"}]},
+        ],
+        "changes": [],
+    }
+    hpath = sdir / f"{sid}.json"
+    hpath.write_text(json.dumps(history))
+    raw_before = hpath.read_text()
+    cli = [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills"]
+
+    # CLI with a prompt and missing credentials errors with the login hint and no new file.
+    r = run(cli + ["--mode", "json", "-p", "hello"], w, env)
+    assert r.returncode != 0, (r.returncode, r.stdout, r.stderr)
+    assert "no API key" in r.stderr and "jig auth login deepseek" in r.stderr, r.stderr
+    assert [p.name for p in sdir.glob("*.json")] == [hpath.name]
+    r = run(cli + ["--resume", sid, "--mode", "json", "-p", "next"], w, env)
+    assert r.returncode != 0 and "jig auth login deepseek" in (r.stderr + r.stdout), (r.stdout, r.stderr)
+    assert hpath.read_text() == raw_before
+
+    # HTTP server opens history with a warning and rejects new turns with the hint.
+    port = free_port()
+    p = subprocess.Popen(cli + ["serve", "--port", str(port), "--workspace-root", str(w)], cwd=w, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                if urllib.request.urlopen(url + "/api/health", timeout=1).status == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+        def request(path, body=None, expected=200):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(url + path, data=data, headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    assert resp.status == expected, resp.status
+                    return json.load(resp)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    assert exc.code == expected, (exc.code, exc.read())
+                    return json.load(exc)
+
+        html = urllib.request.urlopen(url + "/", timeout=5).read().decode()
+        assert "auth_missing" in html and "jig auth login" in html, "web UI auth warning hook missing"
+        detail = request(f"/api/sessions/{sid}")
+        assert detail["auth_missing"] is True and len(detail["messages"]) == 2, detail
+        assert detail["title"] == "history", detail
+        err = request(f"/api/sessions/{sid}/prompt", {"text": "hello"}, 400)
+        assert "no API key" in err["error"] and "jig auth login deepseek" in err["error"], err
+        assert len(request(f"/api/sessions/{sid}")["messages"]) == 2
+        assert request("/api/sessions/s_missing_id", expected=404)
+        assert request("/api/sessions", {"session_id": "s_missing_id"}, 404)
+        assert not (sdir / "s_missing_id.json").exists()
+        assert [p.name for p in sdir.glob("*.json")] == [hpath.name]
+    finally:
+        stop_process(p, "jig serve (missing creds)")
+
+    # RPC starts without credentials and reports the hint on prompt.
+    cmd = cli + ["--mode", "rpc"]
+    with stdio_client(cmd, w, env) as (send, read_until):
+        send({"id": 1, "method": "initialize", "params": {}})
+        e, _ = read_until(lambda e: e.get("id") == 1)
+        assert e["result"]["name"] == "jig"
+        send({"id": 2, "method": "status", "params": {}})
+        st, _ = read_until(lambda e: e.get("id") == 2)
+        assert st["result"]["auth_missing"] is True, st
+        send({"id": 3, "method": "prompt", "params": {"text": "hi"}})
+        resp, _ = read_until(lambda e: e.get("id") == 3)
+        assert "no API key" in resp.get("error", "") and "jig auth login deepseek" in resp.get("error", ""), resp
+        send({"id": 4, "method": "shutdown"})
+        read_until(lambda e: e.get("id") == 4)
+
+    # TUI opens saved history, shows the warning, and blocks new turns.
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    pt = subprocess.Popen(cli + ["--resume", sid], cwd=w, env=tenv,
+                          stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    drain(1.5)
+    assert b"old answer" in buf, buf[-800:]
+    assert b"jig auth login deepseek" in buf, buf[-800:]
+    before_hits = buf.count(b"jig auth login deepseek")
+    os.write(master, b"hello\r")
+    deadline = time.time() + 3
+    while time.time() < deadline and buf.count(b"jig auth login deepseek") <= before_hits:
+        drain(0.2)
+    assert buf.count(b"jig auth login deepseek") > before_hits, buf[-800:]
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and pt.poll() is None:
+        drain(0.1)
+    if pt.poll() is None:
+        pt.kill(); pt.wait(); raise AssertionError("tui noauth did not exit")
+    assert_no_leaks(buf, "tui missing creds over PTY")
+    assert hpath.read_text() == raw_before
+    print("PASS missing credentials: CLI prompt error, HTTP/Web warning + blocked turn, RPC error, TUI open history + blocked turn")
+
+
+def test_http_session_settings(tmp: Path, base: str, env: dict):
+    w = tmp / "work_http_settings"; w.mkdir()
+    ad = tmp / "agent_http_settings"; ad.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "api_key": "test-key", "effort": "low",
+    }))
+
+    def start_server(port):
+        proc = subprocess.Popen(
+            [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills", "serve",
+             "--port", str(port), "--workspace-root", str(w)],
+            cwd=w, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        url = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                if urllib.request.urlopen(url + "/api/health", timeout=1).status == 200:
+                    return proc, url
+            except Exception:
+                time.sleep(0.1)
+        stop_process(proc, "jig serve (startup)")
+        raise AssertionError("server did not start")
+
+    def make_request(url):
+        def request(path, body=None, expected=200):
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(url + path, data=data, headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    assert resp.status == expected, resp.status
+                    return json.load(resp)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    assert exc.code == expected, (exc.code, exc.read())
+                    return json.load(exc)
+        return request
+
+    def wait_messages(request, sid, n):
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            d = request(f"/api/sessions/{sid}")
+            if len(d["messages"]) >= n and not d["running"]:
+                return d
+            time.sleep(0.1)
+        raise AssertionError(f"session {sid} did not reach {n} messages")
+
+    port = free_port()
+    p, url = start_server(port)
+    request = make_request(url)
+    try:
+        created = request("/api/sessions", {}, 201)
+        sid = created["id"]
+        assert created["provider"] == "deepseek" and created["effort"] == "low" and created["mode"] == "auto", created
+        assert created["auth_missing"] is False, created
+        assert request(f"/api/sessions/{sid}/mode", {"mode": "yolo"})["mode"] == "yolo"
+        assert request(f"/api/sessions/{sid}/thinking", {"effort": "high"})["effort"] == "high"
+        model_res = request(f"/api/sessions/{sid}/model", {"model": "deepseek/deepseek-chat"})
+        assert model_res["model"] == "deepseek/deepseek-chat", model_res
+        detail = request(f"/api/sessions/{sid}")
+        assert detail["mode"] == "yolo" and detail["effort"] == "high" and detail["model"] == "deepseek/deepseek-chat", detail
+        sfile = ad / "sessions" / f"{sid}.json"
+        data = json.loads(sfile.read_text())
+        assert data["provider"] == "deepseek" and data["model"] == "deepseek-chat", data
+        assert data["settings"]["mode"] == "yolo" and data["settings"]["effort"] == "high", data
+
+        reset_requests()
+        request(f"/api/sessions/{sid}/prompt", {"text": "say hi"}, 202)
+        wait_messages(request, sid, 2)
+        req = recorded_requests()[-1]
+        assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "high", req
+
+        # Fork copies settings and remains independent.
+        request(f"/api/sessions/{sid}/mode", {"mode": "auto"})
+        request(f"/api/sessions/{sid}/thinking", {"effort": "low"})
+        forked = request(f"/api/sessions/{sid}/fork", {}, 201)
+        fid = forked["id"]
+        assert forked["mode"] == "auto" and forked["effort"] == "low" and forked["model"] == "deepseek/deepseek-chat", forked
+        request(f"/api/sessions/{fid}/mode", {"mode": "yolo"})
+        assert request(f"/api/sessions/{sid}")["mode"] == "auto"
+        assert json.loads((ad / "sessions" / f"{fid}.json").read_text())["settings"]["mode"] == "yolo"
+        assert json.loads(sfile.read_text())["settings"]["mode"] == "auto"
+
+        # Write-back failure on a read-only degraded session is explicit and atomic.
+        ro_id = "s_ro_settings"
+        ro = {
+            "version": 9, "id": ro_id, "title": "ro", "cwd": str(w),
+            "provider": "deepseek", "model": "deepseek-chat",
+            "settings": {"effort": "low", "mode": "auto", "goal": ""},
+            "created_ns": 1, "updated_ns": 1,
+            "messages": [
+                {"id": "m1", "role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+            ],
+            "changes": [],
+        }
+        ro_path = ad / "sessions" / f"{ro_id}.json"
+        ro_path.write_text(json.dumps(ro))
+        ro_before = ro_path.read_text()
+        ro_detail = request(f"/api/sessions/{ro_id}")
+        assert ro_detail["read_only"] is True and ro_detail["effort"] == "low", ro_detail
+        err = request(f"/api/sessions/{ro_id}/thinking", {"effort": "high"}, 500)
+        assert "cannot persist thinking" in err["error"], err
+        ro_after = request(f"/api/sessions/{ro_id}")
+        assert ro_after["effort"] == "low" and ro_after["read_only"] is True, ro_after
+        assert ro_path.read_text() == ro_before
+
+        # Invalid session ids return 404 and never create files.
+        names_before = set(x.name for x in (ad / "sessions").glob("*.json"))
+        request("/api/sessions/s_nonexistent", expected=404)
+        request("/api/sessions", {"session_id": "s_nonexistent"}, 404)
+        request("/api/sessions/s_nonexistent/prompt", {"text": "hi"}, 404)
+        names_after = set(x.name for x in (ad / "sessions").glob("*.json"))
+        assert names_after == names_before and not (ad / "sessions" / "s_nonexistent.json").exists()
+    finally:
+        stop_process(p, "jig serve (settings)")
+
+    # Restart without CLI overrides: persisted model/mode/effort restore from disk.
+    reset_requests()
+    p2, url2 = start_server(port)
+    request = make_request(url2)
+    try:
+        detail = request(f"/api/sessions/{sid}")
+        assert detail["mode"] == "auto" and detail["effort"] == "low" and detail["model"] == "deepseek/deepseek-chat", detail
+        assert request(f"/api/sessions/{fid}")["mode"] == "yolo"
+        request(f"/api/sessions/{sid}/prompt", {"text": "say hi"}, 202)
+        wait_messages(request, sid, 4)
+        req = recorded_requests()[-1]
+        assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "low", req
+    finally:
+        stop_process(p2, "jig serve (settings restart)")
+    print("PASS HTTP session settings persistence, live/disk consistency, fork isolation, read-only write failure, invalid ids")
+
+
+def test_tui_settings_resume(tmp: Path, base: str, env: dict):
+    w = tmp / "work_tui_settings"; w.mkdir()
+    ad = tmp / "agent_tui_settings"; ad.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "api_key": "test-key", "effort": "low",
+    }))
+
+    def spawn_tui(extra):
+        master, slave = pty.openpty()
+        import fcntl
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+        proc = subprocess.Popen(
+            [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills"] + extra,
+            cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+        os.close(slave)
+        return proc, master
+
+    def run_tui_session(proc, master, steps):
+        buf = b""
+
+        def drain(t):
+            nonlocal buf
+            end = time.time() + t
+            while time.time() < end:
+                r, _, _ = select.select([master], [], [], 0.05)
+                if r:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    buf += data
+
+        def wait_for(needle, timeout=6):
+            deadline = time.time() + timeout
+            while time.time() < deadline and needle not in buf:
+                drain(0.2)
+            assert needle in buf, (needle, buf[-900:])
+
+        drain(1.2)
+        for send_text, expect in steps:
+            os.write(master, send_text.encode())
+            if expect:
+                wait_for(expect)
+        os.write(master, b"\x04")
+        end = time.time() + 4
+        while time.time() < end and proc.poll() is None:
+            drain(0.1)
+        if proc.poll() is None:
+            proc.kill(); proc.wait(); raise AssertionError("tui settings did not exit")
+        assert_no_leaks(buf, "tui settings over PTY")
+        return buf
+
+    proc, master = spawn_tui([])
+    run_tui_session(proc, master, [
+        ("/model deepseek/deepseek-chat\r", b"Switched to deepseek/deepseek-chat"),
+        ("/thinking low\r", b"Thinking effort: low"),
+        ("/mode yolo\r", b"Permission mode: yolo"),
+        ("/goal reply MOCK_OK\r", b"Goal set"),
+    ])
+    sfiles = sorted((ad / "sessions").glob("*.json"))
+    assert len(sfiles) == 1, sfiles
+    sid = sfiles[0].stem
+    data = json.loads(sfiles[0].read_text())
+    assert data["provider"] == "deepseek" and data["model"] == "deepseek-chat", data
+    assert data["settings"] == {"effort": "low", "mode": "yolo", "goal": "reply MOCK_OK"}, data
+
+    # Restart with --resume restores all settings.
+    proc, master = spawn_tui(["--resume", sid])
+    buf = run_tui_session(proc, master, [
+        ("/status\r", b"effort low"),
+    ])
+    assert b"model deepseek/deepseek-chat" in buf and b"mode yolo" in buf, buf[-900:]
+    assert b"Resumed session" in buf, buf[-900:]
+
+    # /resume inside a fresh TUI session uses the same hydrate path.
+    proc, master = spawn_tui([])
+    buf = run_tui_session(proc, master, [
+        (f"/resume {sid}\r", b"Resumed session"),
+        ("/status\r", b"effort low"),
+    ])
+    assert b"model deepseek/deepseek-chat" in buf and b"mode yolo" in buf, buf[-900:]
+    print("PASS TUI settings persistence (/model,/thinking,/mode,/goal) and restore via --resume and /resume")
+
+
+def test_stdio_session_resume(tmp: Path, base: str, env: dict):
+    w = tmp / "work_stdio_resume"; w.mkdir()
+    ad = tmp / "agent_stdio_resume"; ad.mkdir()
+    sdir = ad / "sessions"; sdir.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "api_key": "test-key", "effort": "low",
+    }))
+
+    def write_session(sid, mode="yolo"):
+        sess = {
+            "version": 1, "id": sid, "title": f"session {sid}", "cwd": str(w),
+            "provider": "deepseek", "model": "deepseek-chat",
+            "settings": {"effort": "high", "mode": mode, "goal": ""},
+            "created_ns": 1, "updated_ns": 1,
+            "messages": [
+                {"id": "m1", "role": "user", "content": [{"type": "text", "text": "old"}]},
+                {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            ],
+            "changes": [],
+        }
+        (sdir / f"{sid}.json").write_text(json.dumps(sess))
+        return sdir / f"{sid}.json"
+
+    rpc_sid = "s_rpc_resume"
+    rpc_file = write_session(rpc_sid)
+    reset_requests()
+    cmd = [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills", "--mode", "rpc"]
+    with stdio_client(cmd, w, env) as (send, read_until):
+        send({"id": 1, "method": "initialize", "params": {}})
+        read_until(lambda e: e.get("id") == 1)
+        send({"id": 2, "method": "load_session", "params": {"session_id": rpc_sid}})
+        loaded, _ = read_until(lambda e: e.get("id") == 2)
+        assert loaded["result"]["ok"] and loaded["result"]["session_id"] == rpc_sid, loaded
+        assert loaded["result"]["model"] == {"provider": "deepseek", "id": "deepseek-chat"}, loaded
+        assert loaded["result"]["mode"] == "yolo" and loaded["result"]["effort"] == "high", loaded
+        assert loaded["result"]["messages"] == 2, loaded
+        send({"id": 3, "method": "load_session", "params": {"session_id": "s_missing_rpc"}})
+        miss, _ = read_until(lambda e: e.get("id") == 3)
+        assert "cannot load session" in miss.get("error", ""), miss
+        send({"id": 4, "method": "prompt", "params": {"text": "say hi"}})
+        resp, _ = read_until(lambda e: e.get("type") == "response" and e.get("id") == 4)
+        assert resp["result"]["stop_reason"] == "end_turn", resp
+        req = recorded_requests()[-1]
+        assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "high", req
+        send({"id": 5, "method": "set_mode", "params": {"mode": "auto"}})
+        read_until(lambda e: e.get("id") == 5)
+        assert json.loads(rpc_file.read_text())["settings"]["mode"] == "auto"
+        send({"id": 6, "method": "shutdown"})
+        read_until(lambda e: e.get("id") == 6)
+    assert not (sdir / "s_missing_rpc.json").exists()
+
+    acp_sid = "s_acp_resume"
+    acp_file = write_session(acp_sid)
+    reset_requests()
+    cmd = [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills", "--mode", "acp"]
+    with stdio_client(cmd, w, env) as (send, read_until):
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})
+        read_until(lambda e: e.get("id") == 1)
+        send({"jsonrpc": "2.0", "id": 2, "method": "session/load",
+              "params": {"sessionId": acp_sid, "cwd": str(w), "mcpServers": []}})
+        loaded, _ = read_until(lambda e: e.get("id") == 2)
+        assert loaded["result"]["modes"]["currentModeId"] == "yolo", loaded
+        send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+              "params": {"sessionId": acp_sid, "prompt": [{"type": "text", "text": "say hi"}]}})
+        resp, _ = read_until(lambda e: e.get("id") == 3)
+        assert resp["result"]["stopReason"] == "end_turn", resp
+        req = recorded_requests()[-1]
+        assert req["model"] == "deepseek-chat" and req["reasoning_effort"] == "high", req
+        send({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode",
+              "params": {"sessionId": acp_sid, "modeId": "auto"}})
+        read_until(lambda e: e.get("id") == 4)
+        assert json.loads(acp_file.read_text())["settings"]["mode"] == "auto"
+        send({"jsonrpc": "2.0", "id": 5, "method": "session/load",
+              "params": {"sessionId": "s_missing_acp", "cwd": str(w), "mcpServers": []}})
+        miss, _ = read_until(lambda e: e.get("id") == 5)
+        assert miss["error"]["code"] == -32001, miss
+        send({"jsonrpc": "2.0", "id": 6, "method": "shutdown", "params": {}})
+        read_until(lambda e: e.get("id") == 6)
+    assert not (sdir / "s_missing_acp.json").exists()
+    print("PASS RPC/ACP session resume hydrate, settings restore, persisted set_mode, missing id rejection")
+
+
+def test_tui_resume_picker(tmp: Path, base: str, env: dict):
+    w = tmp / "work_picker"; w.mkdir()
+    other_w = tmp / "work_picker_other"; other_w.mkdir()
+    ad = tmp / "agent_picker"; ad.mkdir()
+    sdir = ad / "sessions"; sdir.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "api_key": "test-key", "effort": "high",
+    }))
+
+    def write_session(sid, title, cwd, prompt, answer, updated_ns, model="deepseek-chat", preview=""):
+        sess = {
+            "version": 1, "id": sid, "title": title, "preview": preview, "cwd": str(cwd),
+            "provider": "deepseek", "model": model,
+            "settings": {"effort": "low", "mode": "auto", "goal": ""},
+            "created_ns": 1, "updated_ns": updated_ns,
+            "messages": [
+                {"id": "m1", "role": "user", "content": [{"type": "text", "text": prompt}]},
+                {"id": "m2", "role": "assistant", "content": [{"type": "text", "text": answer}]},
+            ],
+            "changes": [],
+        }
+        path = sdir / f"{sid}.json"
+        path.write_text(json.dumps(sess))
+        return path
+
+    generic_id = "s_picker_generic"
+    generic_path = write_session(
+        generic_id, "CLI Session", w.resolve(),
+        "修复 resume 候选列表没有用户输入的问题\n第二行", "done", 1_700_000_000_000_000_000)
+    named_id = "s_picker_named"
+    write_session(
+        named_id, "自定义标题", w.resolve(), "other prompt", "ok response", 1_700_000_120_000_000_000, preview="other prompt")
+    write_session(
+        "s_picker_other", "Other workspace", other_w.resolve(), "elsewhere prompt", "elsewhere",
+        1_700_000_240_000_000_000, preview="elsewhere prompt")
+
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 44, 140, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    proc = subprocess.Popen(
+        [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills"],
+        cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    def wait_for(needle, timeout=6):
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            drain(0.2)
+        assert needle in buf, (needle, buf[-1200:])
+
+    drain(1.2)
+    # No-arg /resume opens the workspace picker with prompt-preview fallback and metadata.
+    os.write(master, b"/resume\r")
+    wait_for(b"Resume session")
+    wait_for("修复 resume 候选列表".encode())
+    wait_for("自定义标题".encode())
+    assert b"CLI Session" not in buf, buf[-900:]
+    assert b"Other workspace" not in buf, buf[-900:]
+    assert generic_id.encode() in buf, buf[-900:]
+    assert b"2023-11-14" in buf, buf[-900:]
+    assert b"2 msgs" in buf and b"deepseek/deepseek-chat" in buf, buf[-900:]
+
+    # Arrow selection: named session is newer (first), down selects the generic one.
+    os.write(master, b"\x1b[B")
+    os.write(master, b"\r")
+    wait_for(b"Resumed session")
+    wait_for(b"done")
+    # Verify restored session settings through /status.
+    os.write(master, b"/status\r")
+    wait_for(b"effort low")
+    assert b"mode auto" in buf, buf[-900:]
+
+    # /name persists a user title for the resumed session.
+    os.write(master, "/name 重命名会话\r".encode())
+    wait_for(b"Renamed session to:")
+    renamed = json.loads(generic_path.read_text())
+    assert renamed["title"] == "重命名会话" and renamed["title_source"] == "user", renamed
+
+    # Filtering by prompt preview selects the matching session.
+    os.write(master, b"/resume\r")
+    wait_for(b"Resume session")
+    before_resume_hits = buf.count(b"Resumed session")
+    os.write(master, "自定义".encode())
+    drain(0.2)
+    os.write(master, b"\r")
+    deadline = time.time() + 6
+    while time.time() < deadline and buf.count(b"Resumed session") <= before_resume_hits:
+        drain(0.2)
+    assert buf.count(b"Resumed session") > before_resume_hits, buf[-1000:]
+    wait_for(b"ok response")
+
+    # Ctrl+P toggles workspace scope; Esc closes the picker without resuming.
+    os.write(master, b"/resume\r")
+    wait_for(b"Resume session")
+    os.write(master, b"\x10")
+    wait_for(b"Other workspace")
+    os.write(master, b"\x1b")
+    drain(0.3)
+    os.write(master, b"/help\r")
+    wait_for(b"Commands:")
+
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and proc.poll() is None:
+        drain(0.1)
+    if proc.poll() is None:
+        proc.kill(); proc.wait(); raise AssertionError("tui picker did not exit")
+    assert_no_leaks(buf, "tui resume picker over PTY")
+    print("PASS TUI /resume picker (preview fallback, metadata, arrow select, filter, scope toggle, Esc, history replay, settings restore, /name)")
+
+
+def test_tui_queue_panel(tmp: Path, base: str, env: dict):
+    w = tmp / "work_queue"; w.mkdir()
+    ad = tmp / "agent_queue"; ad.mkdir()
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    proc = subprocess.Popen(
+        base_args(ad, base) + ["--yolo", "--no-session"],
+        cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    def wait_for(needle, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            drain(0.2)
+        assert needle in buf, (needle, buf[-1200:])
+
+    drain(1.0)
+    os.write(master, b"slow_bash_task\r")
+    wait_for(b"slow_bash_task")
+    os.write(master, b"say hi\r")
+    wait_for(b"Queued for next turn: say hi")
+    wait_for(b"sends automatically when the current turn finishes")
+    assert b"\xe2\x84\xb9" not in buf, "info icon should not be used in the queue panel"
+    wait_for(b"MOCK_OK", timeout=12)
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and proc.poll() is None:
+        drain(0.1)
+    if proc.poll() is None:
+        proc.kill(); proc.wait(); raise AssertionError("tui queue did not exit")
+    assert_no_leaks(buf, "tui queue panel over PTY")
+    print("PASS TUI queued prompt panel (fixed above input, no info icon, runs after current turn)")
+
+
+def test_tui_bash_mode(tmp: Path, base: str, env: dict):
+    w = tmp / "work_bash_mode"; w.mkdir()
+    ad = tmp / "agent_bash_mode"; ad.mkdir()
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    reset_requests()
+    proc = subprocess.Popen(
+        base_args(ad, base) + ["--yolo", "--no-session"],
+        cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    def wait_for(needle, timeout=8):
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            drain(0.2)
+        assert needle in buf, (needle, buf[-1200:])
+
+    drain(1.0)
+    assert "❯".encode() not in buf, "composer pointer glyph should be removed"
+    wait_for(b"! for bash mode")
+
+    # `!` at the start enters bash mode and executes directly without a model call.
+    os.write(master, b"!printf 'BASH_MODE_OK\\n'\r")
+    wait_for(b"BASH_MODE_OK")
+    assert recorded_requests() == [], recorded_requests()
+
+    # Backspace on an empty bash-mode composer exits bash mode.
+    os.write(master, b"!")
+    drain(0.2)
+    os.write(master, b"\x7f")
+    drain(0.2)
+    os.write(master, b"say hi\r")
+    wait_for(b"MOCK_OK")
+    assert len(recorded_requests()) == 1, recorded_requests()
+
+    # Esc exits bash mode too.
+    os.write(master, b"!")
+    drain(0.2)
+    os.write(master, b"\x1b")
+    drain(0.3)
+    os.write(master, b"say hi\r")
+    deadline = time.time() + 8
+    while time.time() < deadline and len(recorded_requests()) < 2:
+        drain(0.2)
+    assert len(recorded_requests()) == 2, recorded_requests()
+    assert "❯".encode() not in buf, "composer pointer glyph should stay removed"
+
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and proc.poll() is None:
+        drain(0.1)
+    if proc.poll() is None:
+        proc.kill(); proc.wait(); raise AssertionError("tui bash mode did not exit")
+    assert_no_leaks(buf, "tui bash mode over PTY")
+    print("PASS TUI bash mode (! enters bash mode, direct shell execution, Backspace/Esc exit, no prompt glyph)")
+
+
 def test_bench_optimizations(tmp: Path, base: str, env: dict):
     w = tmp / "work_opt"; w.mkdir()
     ad = tmp / "agent_opt"; ad.mkdir()
@@ -2763,6 +3563,14 @@ CASES = {case.__name__.removeprefix("test_"): case for case in (
     test_tui,
     test_tui_auto,
     test_tui_program_status,
+    test_session_settings_resume,
+    test_missing_credentials,
+    test_http_session_settings,
+    test_tui_settings_resume,
+    test_stdio_session_resume,
+    test_tui_resume_picker,
+    test_tui_queue_panel,
+    test_tui_bash_mode,
 )}
 
 

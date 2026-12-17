@@ -131,19 +131,24 @@ fn open(h: *Handle, options_json: ?[*:0]const u8, err_out: ?*?[*:0]u8) !void {
         const e = json.str(v, "effort");
         break :blk if (e.len > 0) e else json.str(v, "thinking");
     };
+    const raw_mode = json.str(v, "mode");
     const max_turns_raw = json.intOr(v, "max_turns", 80);
     const opts: sdk.ClientOptions = .{
         .cwd = if (json.str(v, "cwd").len > 0) json.str(v, "cwd") else ".",
         .agent_dir = json.str(v, "agent_dir"),
         .provider = json.str(v, "provider"),
         .model = json.str(v, "model"),
+        .model_explicit = json.str(v, "provider").len > 0 or json.str(v, "model").len > 0,
         .base_url = json.str(v, "base_url"),
         .api_key = json.str(v, "api_key"),
-        .mode = if (json.str(v, "mode").len > 0) json.str(v, "mode") else "auto",
+        .mode = if (raw_mode.len > 0) raw_mode else "auto",
+        .mode_explicit = raw_mode.len > 0,
         .effort = if (effort.len > 0) effort else "high",
+        .effort_explicit = effort.len > 0,
         .sandbox = json.str(v, "sandbox"),
         .sandbox_net = json.str(v, "sandbox_net"),
         .goal = json.str(v, "goal"),
+        .goal_explicit = json.str(v, "goal").len > 0,
         .max_turns = if (max_turns_raw > 0) @intCast(@min(max_turns_raw, 500)) else 80,
         .max_cost = @max(json.float(v, "max_cost"), 0),
         .persist_session = json.boolOr(v, "persist_session", false),
@@ -161,6 +166,8 @@ fn open(h: *Handle, options_json: ?[*:0]const u8, err_out: ?*?[*:0]u8) !void {
         const msg: []const u8 = switch (e) {
             error.OutOfMemory => "out of memory",
             error.InvalidPermissionMode => "invalid permission mode: use auto or yolo",
+            error.SessionNotFound => "session not found",
+            error.InvalidSession => "session is invalid",
         };
         _ = fail(err_out, msg);
         return e;
@@ -406,6 +413,9 @@ export fn jig_status(p: ?*anyopaque) ?[*:0]u8 {
             .ref = client.modelRef(a) catch "",
         },
         .mode = @tagName(client.agent.mode),
+        .effort = client.agent.settings.effort,
+        .goal = client.agent.goal,
+        .auth_missing = config.authMissing(client.agent.model),
         .messages = client.messageCount(),
         .session_id = client.sessionId(),
         .vision = client.supportsVision(),

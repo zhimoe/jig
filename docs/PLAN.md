@@ -8,30 +8,30 @@
 
 ### P0 · 会话设置与恢复正确性
 
-- [ ] **P0-1 Session schema 扩展**（`src/agent/session.zig`）
+- [x] **P0-1 Session schema 扩展**（`src/agent/session.zig`）
   - 增加 `provider`、`settings`（`effort`、`mode`，可选 `goal`）、`title_source`、`preview`、`parent_session_id` 字段；旧 v1 文件缺字段按默认值读取。
   - `save()`/`parseStored()` 保持原子写与只读降级；`fork()` 复制 settings、清空 parent/scope 相关字段。
   - 不持久化 API key 和进程级安全/能力开关（`no_mcp`/`no_skills`/`no_plugins`/`codemode`/`web_tools`/`browser_tools`/`subagents`/`read_only`）。
   - 单测：旧 v1 读取、保存/加载 round-trip、fork 继承与隔离。
 
-- [ ] **P0-2 统一 hydrate 路径**（`src/agent/session.zig` / `src/agent/host.zig` / `src/provider/config.zig` 边界内的共享 helper）
+- [x] **P0-2 统一 hydrate 路径**（`src/agent/session.zig` / `src/agent/host.zig` / `src/provider/config.zig` 边界内的共享 helper）
   - 按 session 的 provider/model 调用 `config.resolveModel`，凭据从 `auth.json`/env 重新解析，不把 key 写入 session。
   - 区分显式 CLI flags 与默认值（`Options`/`Settings` 增加显式标记或等价机制）；优先级：显式 CLI > 会话设置 > config/env 默认。
   - CLI headless、TUI 启动/`/resume`、HTTP 打开已有会话、RPC、ACP、SDK/libjig 共用同一恢复路径；frontend 不各自实现 agent 逻辑。
   - 单测/e2e：会话 A/B 使用不同 model/effort/mode，切换与重启后互不串用；旧会话无 settings 仍可打开。
 
-- [ ] **P0-3 设置变更持久化**
+- [x] **P0-3 设置变更持久化**
   - TUI `/model`、`/mode`、`/thinking`、`/goal` 更新后写回当前 session。
   - HTTP `POST /api/sessions/:id/{model,mode,thinking}` 写回 session；live session 与磁盘一致。
   - fork 后设置独立；CLI 一次性 flags 默认只覆盖本次运行（不污染会话）。
   - 单测/e2e：TUI/HTTP 切换设置后重启或 `/resume` 恢复原值；写回失败返回明确错误且不出现半更新状态。
 
-- [ ] **P0-4 缺凭据与坏 resume 行为**
+- [x] **P0-4 缺凭据与坏 resume 行为**
   - 加载历史不要求凭据成功；`auth_missing` 时 TUI/Web 仍可打开并显示 warning，新 turn 返回明确的缺 key 错误与 `jig auth login <provider>` 提示。
   - CLI 带 prompt 且缺 key 时直接报错；显式 `--resume <id>` 找不到会话时报错退出，不静默新建；`-c` 无历史时行为明确。
   - e2e：缺 key 打开历史、新 turn 报错；无效 session id 不产生新 session 文件。
 
-- [ ] **P0-5 Transcript 修复**
+- [x] **P0-5 Transcript 修复**
   - 加载/import 前清理：未完成 `tool_use`（或合成错误结果）、孤立 `tool_result`、只有 thinking/空白的 assistant 消息；末尾 user 无响应标记 interrupted 或注入明确 continuation。
   - 保留消息 ID 与 changes 映射，rewind 仍可用；退化为只读时不覆盖原文件。
   - 单测：各类损坏 transcript 可安全加载并通过 rewind preflight 验证。
@@ -49,7 +49,7 @@
   - server 的 `"web session"` 同样派生；`preview` 取首条非空 user 文本（跳过 tool_result/空白）。
   - 单测：CJK、Markdown、控制字符、长文本、占位标题。
 
-- [ ] **P1-3 TUI `/resume` picker**
+- [x] **P1-3 TUI `/resume` picker**
   - `/resume` 无参数打开 picker，`/resume <id>` 直接恢复（可选唯一前缀），默认按 `updated_ns` 倒序并按当前 cwd 过滤（可 toggle all）。
   - 每项两行：标题或 preview；meta 为 `cwd · 更新时间 · 消息数 · provider/model`；输入过滤 title/preview/cwd/id/model；Enter 恢复、Esc 关闭。
   - 恢复后 hydrate settings、重建 transcript，显示 `Resumed session <shortid> · <title>`；忙碌时禁止切换。

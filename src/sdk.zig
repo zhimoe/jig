@@ -13,6 +13,7 @@ const provider_mod = @import("provider/provider.zig");
 const policy_mod = @import("coding/policy.zig");
 const tools = @import("coding/tools.zig");
 const agent_mod = @import("agent/agent.zig");
+const host_mod = @import("agent/host.zig");
 const session_mod = @import("agent/session.zig");
 
 pub const TurnResult = agent_mod.TurnResult;
@@ -26,13 +27,19 @@ pub const ClientOptions = struct {
     agent_dir: []const u8 = "",
     provider: []const u8 = "",
     model: []const u8 = "",
+    /// Explicit override flags; non-default model/mode/effort/values are also
+    /// treated as explicit when they differ from defaults.
+    model_explicit: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
     mode: []const u8 = "auto",
+    mode_explicit: bool = false,
     effort: []const u8 = "high",
+    effort_explicit: bool = false,
     sandbox: []const u8 = "off",
     sandbox_net: []const u8 = "",
     goal: []const u8 = "",
+    goal_explicit: bool = false,
     max_turns: u32 = 80,
     max_cost: f64 = 0,
     timeout_ms: u32 = 0,
@@ -80,10 +87,15 @@ pub const Client = struct {
             .cwd = cwd,
             .model_ref = opts.model,
             .provider = opts.provider,
+            .model_explicit = opts.model_explicit or opts.model.len > 0 or opts.provider.len > 0,
             .effort = opts.effort,
+            .effort_explicit = opts.effort_explicit or (opts.effort.len > 0 and !std.mem.eql(u8, opts.effort, "high")),
             .api_key = opts.api_key,
             .base_url = opts.base_url,
             .mode = opts.mode,
+            .mode_explicit = opts.mode_explicit or (opts.mode.len > 0 and !std.mem.eql(u8, opts.mode, "auto")),
+            .goal = opts.goal,
+            .goal_explicit = opts.goal_explicit or opts.goal.len > 0,
             .sandbox = opts.sandbox,
             .sandbox_net = opts.sandbox_net,
             .no_mcp = opts.no_mcp,
@@ -102,7 +114,13 @@ pub const Client = struct {
             .browser_tools = opts.browser_tools,
             .codemode = opts.codemode,
         };
-        const resolved = try config.resolveModel(a, env, &auth, cfg_file, settings);
+
+        var existing_session: ?*session_mod.Session = null;
+        if (opts.persist_session and opts.resume_session_id.len > 0) {
+            existing_session = try session_mod.Session.load(gpa, io, agent_dir, opts.resume_session_id);
+        }
+        errdefer if (existing_session) |s| s.deinit();
+        const hydrated = try host_mod.hydrate(a, env, &auth, cfg_file, settings, existing_session);
 
         var child_env = try env.clone(a);
         try child_env.put("AI_AGENT", "jig");
@@ -126,32 +144,33 @@ pub const Client = struct {
             .child_env = &self.child_env,
             .cwd = cwd,
             .agent_dir = agent_dir,
-            .settings = settings,
-            .model = resolved.model,
+            .settings = hydrated.settings,
+            .model = hydrated.model,
         }, &self.cancel_tok);
         errdefer ag.deinit();
+        host_mod.applyToAgent(ag, hydrated);
 
         ag.observer = opts.observer;
-        if (opts.goal.len > 0) {
-            ag.goal = try ag.arena.allocator().dupe(u8, opts.goal);
-        }
         self.agent = ag;
 
         if (opts.persist_session) {
-            var sess: ?*session_mod.Session = null;
-            if (opts.resume_session_id.len > 0) {
-                sess = session_mod.Session.load(gpa, io, agent_dir, opts.resume_session_id) catch null;
-            }
-            if (sess == null) {
-                sess = try session_mod.Session.init(gpa, io, agent_dir, cwd, resolved.model.id, "sdk session");
-            }
-            if (sess) |s| {
-                self.session = s;
-                if (s.messages.items.len > 0) ag.importMessages(s.messages.items);
-                for (s.changes.items) |c| ag.recordTrackedChange(c.id, c.msg_id, c.path);
-                ag.on_change_ctx = self;
-                ag.on_change = Client.onChange;
-            }
+            const sess: *session_mod.Session = existing_session orelse try session_mod.Session.initWith(.{
+                .gpa = gpa,
+                .io = io,
+                .agent_dir = agent_dir,
+                .cwd = cwd,
+                .provider = ag.model.provider,
+                .model = ag.model.id,
+                .settings = host_mod.sessionSettings(hydrated),
+                .title = "sdk session",
+                .preview = "",
+            });
+            existing_session = null; // ownership moves to self.session
+            self.session = sess;
+            if (sess.messages.items.len > 0) ag.importMessages(sess.messages.items);
+            for (sess.changes.items) |c| ag.recordTrackedChange(c.id, c.msg_id, c.path);
+            ag.on_change_ctx = self;
+            ag.on_change = Client.onChange;
         }
         // Finalize arena state after all allocations through `a` completed.
         self.arena = arena;
@@ -179,6 +198,7 @@ pub const Client = struct {
 
     pub fn promptWithImages(self: *Client, text: []const u8, images: []const ImageAttachment) TurnResult {
         self.cancel_tok.reset();
+        if (self.session) |s| s.notePrompt(text);
         const res = self.agent.runTurnWithImages(text, images);
         if (self.session) |s| {
             s.syncMessages(self.agent.messages.items);
@@ -192,7 +212,11 @@ pub const Client = struct {
     }
 
     pub fn setMode(self: *Client, m: Mode) void {
+        if (self.session) |s| {
+            s.updateAndSave(.{ .mode = @tagName(m) }) catch return;
+        }
         self.agent.mode = m;
+        self.agent.settings.mode = @tagName(m);
     }
 
     pub fn compact(self: *Client) bool {

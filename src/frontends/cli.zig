@@ -10,6 +10,7 @@ const config = @import("../provider/config.zig");
 const provider_mod = @import("../provider/provider.zig");
 const http_mod = @import("../provider/http.zig");
 const agent_mod = @import("../agent/agent.zig");
+const host_mod = @import("../agent/host.zig");
 const observer_mod = @import("../agent/observer.zig");
 const policy_mod = @import("../coding/policy.zig");
 const skills_mod = @import("../coding/skills.zig");
@@ -78,9 +79,9 @@ pub const help_text =
     \\
     \\Sessions:
     \\      --no-session          Do not save the session, file checkpoints, or audit log
-    \\  -c, --continue            Resume the latest session for this workspace
-    \\      --resume <id>         Resume a saved session by id
-    \\      --session <id>        Use a specific session id
+    \\  -c, --continue            Resume the latest session for this workspace (starts fresh if none)
+    \\      --resume <id>         Resume a saved session by id (error if it does not exist)
+    \\      --session <id>        Open a saved session by id (error if it does not exist)
     \\
     \\Server options (jig serve):
     \\      --web                 Serve the embedded Web UI at /
@@ -681,12 +682,17 @@ fn buildSettings(o: Options, agent_dir: []const u8, cwd: []const u8) config.Sett
         .cwd = cwd,
         .model_ref = o.model,
         .provider = o.provider,
+        .model_explicit = o.model.len > 0 or o.provider.len > 0,
         .effort = if (o.thinking.len > 0) o.thinking else "high",
+        .effort_explicit = o.thinking.len > 0,
         .max_tokens = 0,
         .api_key = o.api_key,
         .base_url = o.base_url,
         .wire = o.wire,
         .mode = mode,
+        .mode_explicit = o.permission.len > 0 or o.yolo,
+        .goal = o.goal,
+        .goal_explicit = o.goal.len > 0,
         .sandbox = sandbox_mod.defaultForMode(mode, o.sandbox),
         .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
@@ -811,14 +817,58 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
         return 1;
     };
     defer ctx.auth.deinit();
-    if (ctx.auth_missing and ctx.settings.api_key.len == 0) {
-        eprint(io, "error: no API key configured for provider '{s}'. Set the provider environment variable or run `jig auth login {s}`.\n", .{ ctx.model.provider, ctx.model.provider });
-        return 1;
+
+    // Resolve the persisted session before model resolution so restored
+    // provider/model/effort/mode/goal participate in hydration. Explicit
+    // `--resume`/`--session` ids must exist and never silently create a file.
+    var loaded_session: ?*session_mod.Session = null;
+    defer if (loaded_session) |s| s.deinit();
+    if (!o.no_session) {
+        var requested_id: []const u8 = "";
+        var explicit_lookup = false;
+        if (o.resume_id.len > 0) {
+            requested_id = o.resume_id;
+            explicit_lookup = true;
+        } else if (o.session_id.len > 0) {
+            requested_id = o.session_id;
+            explicit_lookup = true;
+        } else if (o.continue_session) {
+            requested_id = session_mod.latestForCwd(a, io, ctx.agent_dir, ctx.cwd) orelse "";
+        }
+        if (requested_id.len > 0) {
+            if (session_mod.Session.load(gpa, io, ctx.agent_dir, requested_id)) |s| {
+                loaded_session = s;
+            } else |e| {
+                if (explicit_lookup) {
+                    eprint(io, "error: cannot resume session '{s}': {s}\n", .{ requested_id, @errorName(e) });
+                    return 1;
+                }
+                // `-c` with no saved history for this workspace starts a fresh session.
+            }
+        }
     }
 
+    const hydrated = host_mod.hydrate(a, env, &ctx.auth, ctx.cfg_file, ctx.settings, loaded_session) catch |e| {
+        eprint(io, "jig: initialization failed: {s}\n", .{@errorName(e)});
+        return 1;
+    };
+    ctx.model = hydrated.model;
+    ctx.settings = hydrated.settings;
+    ctx.auth_missing = hydrated.auth_missing;
+
     // Modes that own stdio must start before any stdin prompt reading.
-    if (std.mem.eql(u8, o.mode_flag, "rpc")) return rpc_mod.run(&ctx);
+    if (std.mem.eql(u8, o.mode_flag, "rpc")) {
+        const init_sess = loaded_session;
+        loaded_session = null;
+        return rpc_mod.run(&ctx, init_sess);
+    }
     if (std.mem.eql(u8, o.mode_flag, "acp")) return acp_mod.run(&ctx);
+
+    if (config.authMissing(ctx.model)) {
+        const msg = config.missingAuthMessage(a, ctx.model.provider) catch "no API key configured for the selected provider";
+        eprint(io, "error: {s}\n", .{msg});
+        return 1;
+    }
 
     // Determine prompt.
     var prompt: []const u8 = "";
@@ -837,7 +887,9 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
     var mode: Mode = .text;
     if (o.mode_flag.len > 0) {
         if (std.mem.eql(u8, o.mode_flag, "json")) mode = .jsonl else if (std.mem.eql(u8, o.mode_flag, "text")) mode = .text else if (std.mem.eql(u8, o.mode_flag, "rpc")) {
-            return rpc_mod.run(&ctx);
+            const init_sess = loaded_session;
+            loaded_session = null;
+            return rpc_mod.run(&ctx, init_sess);
         } else if (std.mem.eql(u8, o.mode_flag, "acp")) {
             return acp_mod.run(&ctx);
         } else {
@@ -880,28 +932,33 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
     defer if (sess) |sp| sp.deinit();
     var sess_hook: SessionHook = undefined;
     if (!o.no_session) {
-        var existing_id: []const u8 = o.resume_id;
-        if (existing_id.len == 0 and o.session_id.len > 0) existing_id = o.session_id;
-        if (existing_id.len == 0 and o.continue_session) existing_id = session_mod.latestForCwd(a, io, ctx.agent_dir, ctx.cwd) orelse "";
-        if (existing_id.len > 0) {
-            if (session_mod.Session.load(gpa, io, ctx.agent_dir, existing_id)) |loaded| {
-                sess = loaded;
-                agent.importMessages(loaded.messages.items);
-                for (loaded.changes.items) |c| agent.recordTrackedChange(c.id, c.msg_id, c.path);
-            } else |_| {}
-        }
-        if (sess == null) {
-            sess = session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, prompt) catch null;
+        if (loaded_session) |loaded| {
+            sess = loaded;
+            loaded_session = null;
+            agent.importMessages(loaded.messages.items);
+            for (loaded.changes.items) |c| agent.recordTrackedChange(c.id, c.msg_id, c.path);
+        } else {
+            const preview = util.firstLine(std.mem.trim(u8, prompt, " \t\r\n"), 160);
+            sess = session_mod.Session.initWith(.{
+                .gpa = gpa,
+                .io = io,
+                .agent_dir = ctx.agent_dir,
+                .cwd = ctx.cwd,
+                .provider = ctx.model.provider,
+                .model = ctx.model.id,
+                .settings = host_mod.sessionSettings(hydrated),
+                .title = prompt,
+                .preview = preview,
+            }) catch null;
         }
         if (sess) |sp| {
             _ = ctx.child_env.put("JIG_SESSION_ID", sp.id) catch {};
+            sp.notePrompt(prompt);
             sess_hook = .{ .sess = sp, .agent = agent };
             agent.on_change_ctx = &sess_hook;
             agent.on_change = SessionHook.onChange;
         }
     }
-
-    if (o.goal.len > 0) agent.goal = a.dupe(u8, o.goal) catch o.goal;
 
     var text_obs: observer_mod.Text = .{ .gpa = gpa, .io = io };
     var jsonl_obs: observer_mod.Jsonl = undefined;

@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
+const config = @import("../provider/config.zig");
 const agent_mod = @import("../agent/agent.zig");
 const provider = @import("../provider/provider.zig");
 const policy_mod = @import("../coding/policy.zig");
@@ -120,6 +121,7 @@ const AcpSession = struct {
     }
 
     fn startPrompt(self: *AcpSession, id: json.Value, text: []const u8, images_in: []const provider.ImageAttachment) enum { started, busy, failed } {
+        if (self.host.session) |s| s.notePrompt(text);
         const id_json = json.stringify(self.gpa, id) catch return .failed;
         defer self.gpa.free(id_json);
         return switch (self.host.submit(.{ .text = text, .images = images_in, .tag = id_json })) {
@@ -127,6 +129,13 @@ const AcpSession = struct {
             .busy, .queued => .busy,
             .failed => .failed,
         };
+    }
+
+    fn onChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
+        const self: *AcpSession = @ptrCast(@alignCast(ctx.?));
+        if (self.host.session) |s| {
+            s.addChangeWithId(ch, self.agent.messageCount(), self.agent.lastMessageId(), self.agent.lastChangeId());
+        }
     }
 
     fn onTurnDone(ctx: ?*anyopaque, host: *host_mod.SessionHost, result: *const agent_mod.TurnResult, tag: []const u8) void {
@@ -175,11 +184,9 @@ const Acp = struct {
     }
 };
 
-fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cwd_resolved: []const u8) !*AcpSession {
+fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, loaded: ?*session_mod.Session, cwd_resolved: []const u8) !*AcpSession {
     const cs = try gpa.create(AcpSession);
     errdefer gpa.destroy(cs);
-    const sid_copy = try gpa.dupe(u8, sid);
-    errdefer gpa.free(sid_copy);
     const cwd_copy = try gpa.dupe(u8, cwd_resolved);
     errdefer gpa.free(cwd_copy);
 
@@ -187,7 +194,7 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
         .gpa = gpa,
         .io = ctx.io,
         .acp = acp,
-        .id = sid_copy,
+        .id = "",
         .cwd = cwd_copy,
         .host = undefined,
         .agent = undefined,
@@ -197,7 +204,34 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
     settings.cwd = cwd_copy;
     if (policy_mod.parseMode(settings.mode) == null) settings.mode = "auto";
     settings.no_session = false;
-    const initial_session = session_mod.Session.init(gpa, ctx.io, ctx.agent_dir, cwd_copy, ctx.model.id, "acp session") catch null;
+    var tmp: std.heap.ArenaAllocator = .init(gpa);
+    defer tmp.deinit();
+    var auth = config.loadAuth(gpa, ctx.io, ctx.env, ctx.agent_dir);
+    defer auth.deinit();
+    const hydrated = host_mod.hydrate(tmp.allocator(), ctx.env, &auth, ctx.cfg_file, settings, loaded) catch |e| {
+        if (loaded) |s| s.deinit();
+        return e;
+    };
+    var sess: *session_mod.Session = undefined;
+    if (loaded) |s| {
+        sess = s;
+    } else {
+        sess = session_mod.Session.initWith(.{
+            .gpa = gpa,
+            .io = ctx.io,
+            .agent_dir = ctx.agent_dir,
+            .cwd = cwd_copy,
+            .provider = hydrated.model.provider,
+            .model = hydrated.model.id,
+            .settings = host_mod.sessionSettings(hydrated),
+            .title = "acp session",
+            .preview = "",
+        }) catch |e| return e;
+    }
+    var session_owned = true;
+    errdefer if (session_owned) sess.deinit();
+    const sid_copy = try gpa.dupe(u8, sess.id);
+    errdefer gpa.free(sid_copy);
     const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = ctx.io,
@@ -205,20 +239,24 @@ fn createAcpSession(ctx: anytype, acp: *Acp, gpa: Allocator, sid: []const u8, cw
         .child_env = &ctx.child_env,
         .cwd = cwd_copy,
         .agent_dir = ctx.agent_dir,
-        .settings = settings,
-        .model = ctx.model,
-        .session = initial_session,
+        .settings = hydrated.settings,
+        .model = hydrated.model,
+        .session = sess,
         .on_done = AcpSession.onTurnDone,
         .on_done_ctx = cs,
         .allow_queue = false,
-    }) catch |e| {
-        if (initial_session) |s| s.deinit();
-        return e;
-    };
+    }) catch |e| return e;
+    session_owned = false;
+    errdefer host.deinit();
+    host_mod.applyToAgent(host.agent, hydrated);
+    cs.id = sid_copy;
     cs.host = host;
     cs.agent = host.agent;
     cs.agent.observer = cs.observer();
-    cs.agent.on_change_ctx = null;
+    cs.agent.on_change_ctx = cs;
+    cs.agent.on_change = AcpSession.onChange;
+    if (sess.messages.items.len > 0) cs.agent.importMessages(sess.messages.items);
+    for (sess.changes.items) |c| cs.agent.recordTrackedChange(c.id, c.msg_id, c.path);
     return cs;
 }
 
@@ -273,11 +311,7 @@ pub fn run(ctx: anytype) u8 {
         if (std.mem.eql(u8, method, "session/new")) {
             const cwd_in = json.str(params, "cwd");
             const cwd = util.canonicalPath(ta, io, ctx.env, ctx.cwd, if (cwd_in.len > 0) cwd_in else ctx.cwd) catch ctx.cwd;
-            const sid = util.newId(ta, io, "acp_") catch {
-                acp.sendError(ta, id_opt orelse .null, -32603, "out of memory");
-                continue;
-            };
-            const cs = createAcpSession(ctx, &acp, gpa, sid, cwd) catch |e| {
+            const cs = createAcpSession(ctx, &acp, gpa, null, cwd) catch |e| {
                 acp.sendError(ta, id_opt orelse .null, -32603, @errorName(e));
                 continue;
             };
@@ -309,16 +343,14 @@ pub fn run(ctx: anytype) u8 {
             }
             const cwd_in = json.str(params, "cwd");
             const cwd = util.canonicalPath(ta, io, ctx.env, ctx.cwd, if (cwd_in.len > 0) cwd_in else ctx.cwd) catch ctx.cwd;
-            const cs = createAcpSession(ctx, &acp, gpa, sid, cwd) catch |e| {
+            const loaded = session_mod.Session.load(gpa, io, ctx.agent_dir, sid) catch {
+                acp.sendError(ta, id_opt orelse .null, -32001, "session not found");
+                continue;
+            };
+            const cs = createAcpSession(ctx, &acp, gpa, loaded, cwd) catch |e| {
                 acp.sendError(ta, id_opt orelse .null, -32603, @errorName(e));
                 continue;
             };
-            if (cs.host.session != null) {
-                if (session_mod.Session.load(gpa, io, ctx.agent_dir, sid)) |loaded| {
-                    cs.host.replaceSession(loaded);
-                    cs.agent.importMessages(loaded.messages.items);
-                } else |_| {}
-            }
             if (sessions.fetchRemove(sid)) |old| {
                 old.value.deinit();
             }
@@ -327,7 +359,12 @@ pub fn run(ctx: anytype) u8 {
                 acp.sendError(ta, id_opt orelse .null, -32603, "out of memory");
                 continue;
             };
-            acp.sendResult(ta, id_opt orelse .null, json.object(ta, .{}) catch json.emptyObject());
+            acp.sendResult(ta, id_opt orelse .null, json.object(ta, .{
+                .modes = .{ .currentModeId = @tagName(cs.agent.mode), .availableModes = .{
+                    .{ .id = "auto", .name = "Auto (safe autonomous)" },
+                    .{ .id = "yolo", .name = "YOLO (full access)" },
+                } },
+            }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "session/prompt")) {
@@ -366,6 +403,11 @@ pub fn run(ctx: anytype) u8 {
                 acp.sendError(ta, id_opt orelse .null, -32602, "active model does not support image input");
                 continue;
             }
+            if (config.authMissing(cs.agent.model)) {
+                const msg = config.missingAuthMessage(ta, cs.agent.model.provider) catch "no API key configured for the selected provider";
+                acp.sendError(ta, id_opt orelse .null, -32603, msg);
+                continue;
+            }
             switch (cs.startPrompt(id_opt orelse .null, text.items, imgs.items)) {
                 .started => {},
                 .busy => acp.sendError(ta, id_opt orelse .null, -32002, "session is busy"),
@@ -394,7 +436,15 @@ pub fn run(ctx: anytype) u8 {
                 continue;
             }
             cs.joinWorker();
+            if (cs.host.session) |sess| {
+                sess.updateAndSave(.{ .mode = @tagName(m) }) catch |e| {
+                    const msg = ta.print("cannot persist mode: {s}", .{@errorName(e)}) catch "cannot persist mode";
+                    if (id_opt) |id| acp.sendError(ta, id, -32603, msg);
+                    continue;
+                };
+            }
             cs.agent.mode = m;
+            cs.agent.settings.mode = @tagName(m);
             if (id_opt) |id| acp.sendResult(ta, id, json.object(ta, .{}) catch json.emptyObject());
             continue;
         }

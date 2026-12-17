@@ -188,6 +188,9 @@ pub const Agent = struct {
             self.codemode.deinit();
         }
         const aa2 = self.arena.allocator();
+        if (opts.settings.goal.len > 0) {
+            self.goal = aa2.dupe(u8, opts.settings.goal) catch "";
+        }
         self.mode = policy_mod.parseMode(opts.settings.mode) orelse return error.InvalidPermissionMode;
         self.sandbox_mode = sandbox_mod.parseMode(opts.settings.sandbox);
         const net_raw = if (opts.settings.sandbox_net.len > 0) opts.settings.sandbox_net else util.trimSpace(util.getenv(opts.env, "JIG_SANDBOX_NET"));
@@ -1854,6 +1857,10 @@ pub const Agent = struct {
         if (images.len > 0 and !self.model.vision) {
             self.observer.status("Selected model does not advertise vision support; images will degrade to text placeholders.");
         }
+        if (config.authMissing(self.model)) {
+            const msg = config.missingAuthMessage(self.arena.allocator(), self.model.provider) catch "no API key configured for the selected provider";
+            return .{ .stop_reason = "error", .err = msg, .model = self.model.id };
+        }
         if (self.audit) |au| au.record("turn_start", "", self.session_id, true, user_text);
         {
             var tmp: std.heap.ArenaAllocator = .init(self.gpa);
@@ -2283,10 +2290,13 @@ pub const Agent = struct {
 
     /// Appends deep copies of canonical messages (session resume), preserving
     /// stable message/checkpoint IDs and stamping IDs on legacy messages.
+    /// Incomplete transcripts are repaired before import.
     pub fn importMessages(self: *Agent, msgs: []const json.Value) void {
         const aa = self.arena.allocator();
-        for (msgs) |m| {
-            var copy = json.clone(aa, m) catch continue;
+        const session_mod = @import("session.zig");
+        const repaired = session_mod.repairTranscript(aa, msgs, &self.next_msg_seq) catch return;
+        for (repaired.items) |m| {
+            var copy = m;
             if (copy == .object) {
                 const cur = json.str(copy, "id");
                 if (cur.len > 0) {

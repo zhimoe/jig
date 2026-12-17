@@ -10,9 +10,11 @@ const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const config = @import("../provider/config.zig");
 const agent_mod = @import("../agent/agent.zig");
+const host_mod = @import("../agent/host.zig");
 const provider = @import("../provider/provider.zig");
 const tools = @import("../coding/tools.zig");
 const skills_mod = @import("../coding/skills.zig");
+const policy_mod = @import("../coding/policy.zig");
 const session_mod = @import("../agent/session.zig");
 const sandbox_mod = @import("../coding/sandbox.zig");
 const term = @import("../tui/term.zig");
@@ -53,7 +55,8 @@ const slash_commands = [_]SlashCmd{
     .{ .name = "/clear", .desc = "Clear transcript and context" },
     .{ .name = "/new", .desc = "Start a fresh session" },
     .{ .name = "/sessions", .desc = "List saved sessions" },
-    .{ .name = "/resume", .desc = "Load a saved session by id", .takes_arg = true },
+    .{ .name = "/resume", .desc = "Resume a session (picker when no id)", .takes_arg = true },
+    .{ .name = "/name", .desc = "Rename the current session", .takes_arg = true },
     .{ .name = "/fork", .desc = "Branch a copy of the current session" },
     .{ .name = "/rewind", .desc = "Revert messages and files to a checkpoint", .takes_arg = true },
     .{ .name = "/export", .desc = "Export transcript as Markdown", .takes_arg = true },
@@ -694,6 +697,24 @@ fn matchSlashCommands(a: Allocator, query: []const u8) []const SlashCmd {
 
 // ---- App state & worker lifecycle ------------------------------------------------------
 
+const PickerItem = struct {
+    id: []const u8,
+    title: []const u8,
+    meta: []const u8,
+    preview: []const u8,
+    cwd: []const u8,
+    provider: []const u8,
+    model: []const u8,
+};
+
+const PickerState = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []PickerItem = &.{},
+    filter: std.ArrayList(u8) = .empty,
+    selected: usize = 0,
+    show_all: bool = false,
+};
+
 const App = struct {
     gpa: Allocator,
     io: Io,
@@ -706,6 +727,8 @@ const App = struct {
     cancel: *Cancel,
     session: ?*session_mod.Session = null,
     no_session: bool = false,
+    /// Composer is in `!` bash mode (input executes directly via tools.bash).
+    bash_mode: bool = false,
     hook: SessionHook = undefined,
     worker: ?std.Thread = null,
     queued: ?[]u8 = null,
@@ -717,6 +740,7 @@ const App = struct {
     show_details: bool = false,
     palette_sel: usize = 0,
     palette_dismissed: bool = false,
+    picker: ?*PickerState = null,
     banner_info: BannerInfo,
     dirty: bool = true,
     quit: bool = false,
@@ -762,12 +786,51 @@ const App = struct {
         self.agent.on_change = SessionHook.onChange;
     }
 
+    const PersistResult = enum { ok, no_session, failed };
+
+    fn persistSessionPatch(self: *App, patch: session_mod.Patch, label: []const u8) PersistResult {
+        const s = self.session orelse return .no_session;
+        s.updateAndSave(patch) catch |e| {
+            var buf: [256]u8 = undefined;
+            const msg = std.mem.print(&buf, "Cannot persist {s}: {s}", .{ label, @errorName(e) }) catch "Cannot persist session settings";
+            self.state.addBlock(.err, "", msg);
+            return .failed;
+        };
+        return .ok;
+    }
+
+    /// Re-resolves model/settings through the shared hydrate path and applies
+    /// them to the live agent (also used by `/resume`).
+    fn applySessionHydration(self: *App, loaded: ?*session_mod.Session) bool {
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        const cfg_file = config.loadConfigFile(ta, self.io, self.agent_dir);
+        var auth = config.loadAuth(self.gpa, self.io, self.env, self.agent_dir);
+        defer auth.deinit();
+        const h = host_mod.hydrate(ta, self.env, &auth, cfg_file, self.model_ctx.settings, loaded) catch return false;
+        host_mod.applyToAgent(self.agent, h);
+        self.agent.settings.effort = if (self.agent.settings.effort.len > 0) self.agent.settings.effort else "high";
+        self.banner_info.provider_name = self.agent.model.provider;
+        self.banner_info.model = self.agent.model.id;
+        self.banner_info.effort = self.agent.settings.effort;
+        return true;
+    }
+
+    fn addAuthWarningIfNeeded(self: *App) void {
+        if (!config.authMissing(self.agent.model)) return;
+        const msg = config.missingAuthMessage(self.gpa, self.agent.model.provider) catch return;
+        defer self.gpa.free(msg);
+        self.state.addBlock(.err, "auth", msg);
+    }
+
     fn deinit(self: *App) void {
         if (self.worker) |t| {
             self.cancel.cancel();
             t.join();
         }
         self.worker = null;
+        closePicker(self);
         if (self.queued) |q| self.gpa.free(q);
         if (self.session) |s| s.deinit();
         for (self.history.items) |h| self.gpa.free(h);
@@ -894,6 +957,7 @@ const App = struct {
         if (self.queued) |q| {
             self.queued = null;
             defer self.gpa.free(q);
+            self.state.addBlock(.user, "", q);
             self.startTurn(q);
         }
     }
@@ -932,13 +996,15 @@ const App = struct {
     const Job = struct { app: *App, prompt: []u8 };
 
     fn startTurn(self: *App, prompt_in: []const u8) void {
+        if (config.authMissing(self.agent.model)) {
+            const msg = config.missingAuthMessage(self.gpa, self.agent.model.provider) catch "no API key configured for the selected provider";
+            defer self.gpa.free(msg);
+            self.state.addBlock(.err, "auth", msg);
+            return;
+        }
         const prompt = self.gpa.dupe(u8, prompt_in) catch return;
         if (self.session) |s| {
-            if (s.messages.items.len == 0) {
-                const sa = s.arena.allocator();
-                const t = util.firstLine(std.mem.trim(u8, prompt, " \t\r\n"), 72);
-                if (t.len > 0) s.title = sa.dupe(u8, t) catch s.title;
-            }
+            s.notePrompt(prompt);
         }
         self.cancel.reset();
         self.state.lock();
@@ -1163,6 +1229,454 @@ fn setAndFlushProgramStatus(app: *App, st: prog.Status) void {
     flushProgramStatus(app);
 }
 
+// ---- Session resume picker --------------------------------------------------------------
+
+fn closePicker(app: *App) void {
+    if (app.picker) |p| {
+        p.filter.deinit(app.gpa);
+        p.arena.deinit();
+        app.gpa.destroy(p);
+        app.picker = null;
+    }
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var ok = true;
+        var j: usize = 0;
+        while (j < needle.len) : (j += 1) {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+fn pickerMatches(app: *const App, p: *const PickerState, item: *const PickerItem) bool {
+    if (!p.show_all and !std.mem.eql(u8, item.cwd, app.cwd)) return false;
+    const q = std.mem.trim(u8, p.filter.items, " \t\r\n");
+    if (q.len == 0) return true;
+    return containsAsciiIgnoreCase(item.title, q) or
+        containsAsciiIgnoreCase(item.preview, q) or
+        containsAsciiIgnoreCase(item.cwd, q) or
+        containsAsciiIgnoreCase(item.id, q) or
+        containsAsciiIgnoreCase(item.provider, q) or
+        containsAsciiIgnoreCase(item.model, q);
+}
+
+fn pickerVisibleCount(app: *const App) usize {
+    const p = app.picker orelse return 0;
+    var n: usize = 0;
+    for (p.items) |*it| {
+        if (pickerMatches(app, p, it)) n += 1;
+    }
+    return n;
+}
+
+fn pickerNthVisible(app: *const App, want: usize) ?*const PickerItem {
+    const p = app.picker orelse return null;
+    var n: usize = 0;
+    for (p.items) |*it| {
+        if (!pickerMatches(app, p, it)) continue;
+        if (n == want) return it;
+        n += 1;
+    }
+    return null;
+}
+
+fn shortSessionId(id: []const u8) []const u8 {
+    if (id.len <= 8) return id;
+    return id[0..8];
+}
+
+fn formatUpdatedNs(buf: *[32]u8, ns: i64) []const u8 {
+    if (ns <= 0) return "—";
+    const secs: i64 = @divTrunc(ns, 1_000_000_000);
+    const days = @divFloor(secs, 86_400);
+    const rem = @mod(secs, 86_400);
+    const z = days + 719468;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36524) - @divTrunc(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100));
+    const mp = @divTrunc(5 * doy + 2, 153);
+    const d = doy - @divTrunc(153 * mp + 2, 5) + 1;
+    const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    const year = y + (if (m <= 2) @as(i64, 1) else @as(i64, 0));
+    const hour = @divTrunc(rem, 3600);
+    const minute = @divTrunc(@mod(rem, 3600), 60);
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        @as(u32, @intCast(@max(year, 0))),
+        @as(u32, @intCast(@max(m, 0))),
+        @as(u32, @intCast(@max(d, 0))),
+        @as(u32, @intCast(@max(hour, 0))),
+        @as(u32, @intCast(@max(minute, 0))),
+    }) catch "—";
+}
+
+fn pickerCleanTitle(a: Allocator, title: []const u8, preview: []const u8, first_prompt: []const u8) []const u8 {
+    var raw: []const u8 = "";
+    if (!session_mod.isGenericTitle(title)) {
+        raw = title;
+    } else if (std.mem.trim(u8, preview, " \t\r\n").len > 0) {
+        raw = preview;
+    } else if (first_prompt.len > 0) {
+        raw = first_prompt;
+    } else if (std.mem.trim(u8, title, " \t\r\n").len > 0) {
+        raw = title;
+    } else {
+        raw = "(untitled)";
+    }
+    const clean = md.sanitizeLine(a, raw) catch raw;
+    var out: std.ArrayList(u8) = .empty;
+    var pending_space = false;
+    for (clean) |ch| {
+        if (ch == '\n' or ch == '\r' or ch == '\t' or ch == ' ') {
+            if (out.items.len > 0) pending_space = true;
+            continue;
+        }
+        if (pending_space) {
+            out.append(a, ' ') catch {};
+            pending_space = false;
+        }
+        out.append(a, ch) catch {};
+    }
+    if (out.items.len == 0) return "(untitled)";
+    return out.toOwnedSlice(a) catch raw;
+}
+
+fn openResumePicker(app: *App) void {
+    const state = app.gpa.create(PickerState) catch {
+        app.state.addBlock(.err, "", "cannot open session picker");
+        return;
+    };
+    state.* = .{ .arena = .init(app.gpa), .items = &.{}, .filter = .empty };
+    const pa = state.arena.allocator();
+    const infos = session_mod.list(pa, app.io, app.agent_dir);
+    if (infos.len == 0) {
+        state.arena.deinit();
+        app.gpa.destroy(state);
+        app.state.addBlock(.info, "resume", "No saved sessions.");
+        return;
+    }
+    var list: std.ArrayList(PickerItem) = .empty;
+    const max_items: usize = 100;
+    for (infos) |inf| {
+        if (list.items.len >= max_items) break;
+        if (inf.id.len == 0) continue;
+        const title = pickerCleanTitle(pa, inf.title, inf.preview, inf.first_prompt);
+        var tbuf: [32]u8 = undefined;
+        const time_str = formatUpdatedNs(&tbuf, inf.updated_ns);
+        const cwd_short = shortenStatusPath(pa, inf.cwd, app.home, 28);
+        const model_ref = if (inf.provider.len > 0 and inf.model.len > 0)
+            (pa.print("{s}/{s}", .{ inf.provider, inf.model }) catch inf.model)
+        else if (inf.model.len > 0)
+            inf.model
+        else
+            "—";
+        const meta = pa.print("{s} · {s} · {s} · {d} msgs · {s}", .{
+            cwd_short, time_str, inf.id, inf.message_count, model_ref,
+        }) catch "";
+        const preview_inf = if (inf.preview.len > 0) inf.preview else inf.first_prompt;
+        list.append(pa, .{
+            .id = inf.id,
+            .title = title,
+            .meta = meta,
+            .preview = preview_inf,
+            .cwd = inf.cwd,
+            .provider = inf.provider,
+            .model = inf.model,
+        }) catch continue;
+    }
+    if (list.items.len == 0) {
+        state.arena.deinit();
+        app.gpa.destroy(state);
+        app.state.addBlock(.info, "resume", "No saved sessions.");
+        return;
+    }
+    state.items = list.items;
+    app.picker = state;
+    app.dirty = true;
+}
+
+fn resumeSessionById(app: *App, id_in: []const u8) bool {
+    if (app.worker != null) {
+        app.state.addBlock(.err, "", "Cannot resume while a turn is running.");
+        return false;
+    }
+    var tmp: std.heap.ArenaAllocator = .init(app.gpa);
+    defer tmp.deinit();
+    const a = tmp.allocator();
+    const id = std.mem.trim(u8, id_in, " \t\r\n");
+    if (id.len == 0) return false;
+
+    var loaded_opt: ?*session_mod.Session = session_mod.Session.load(app.gpa, app.io, app.agent_dir, id) catch null;
+    if (loaded_opt == null) {
+        const infos = session_mod.list(a, app.io, app.agent_dir);
+        var match: []const u8 = "";
+        var count: usize = 0;
+        for (infos) |inf| {
+            if (std.mem.startsWith(u8, inf.id, id)) {
+                match = inf.id;
+                count += 1;
+            }
+        }
+        if (count == 1) {
+            loaded_opt = session_mod.Session.load(app.gpa, app.io, app.agent_dir, match) catch null;
+        } else if (count > 1) {
+            app.state.addBlock(.err, "", a.print("ambiguous session id prefix '{s}' ({d} matches)", .{ id, count }) catch "ambiguous session id prefix");
+            return false;
+        }
+    }
+    const loaded = loaded_opt orelse {
+        app.state.addBlock(.err, "", a.print("cannot resume session '{s}': session not found", .{id}) catch "session not found");
+        return false;
+    };
+    if (!app.applySessionHydration(loaded)) {
+        loaded.deinit();
+        app.state.addBlock(.err, "", "cannot resolve model for session");
+        return false;
+    }
+    if (app.session) |old| old.deinit();
+    app.session = loaded;
+    app.agent.resetConversation();
+    app.agent.importMessages(loaded.messages.items);
+    for (loaded.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
+    app.rebuildFromMessages();
+    const title = pickerCleanTitle(a, loaded.title, loaded.preview, session_mod.firstUserPrompt(a, loaded.messages.items));
+    app.state.addBlock(.info, "resume", a.print("Resumed session {s} · {s}", .{ shortSessionId(loaded.id), title }) catch "");
+    app.addAuthWarningIfNeeded();
+    return true;
+}
+
+fn handlePickerKey(app: *App, key: term.Key) void {
+    const p = app.picker orelse return;
+    switch (key) {
+        .rune => |cp| {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch return;
+            if (p.filter.items.len + n <= 256) p.filter.appendSlice(app.gpa, buf[0..n]) catch {};
+            p.selected = 0;
+            app.dirty = true;
+        },
+        .paste => |s| {
+            const room = if (p.filter.items.len < 256) 256 - p.filter.items.len else 0;
+            if (room > 0) p.filter.appendSlice(app.gpa, s[0..@min(s.len, room)]) catch {};
+            p.selected = 0;
+            app.dirty = true;
+        },
+        .backspace => {
+            if (p.filter.items.len > 0) {
+                var i = p.filter.items.len - 1;
+                while (i > 0 and util.isContinuation(p.filter.items[i])) i -= 1;
+                p.filter.shrinkRetainingCapacity(i);
+                p.selected = 0;
+                app.dirty = true;
+            }
+        },
+        .up, .shift_tab => {
+            const count = pickerVisibleCount(app);
+            if (count > 0) p.selected = if (p.selected == 0) count - 1 else p.selected - 1;
+            app.dirty = true;
+        },
+        .down, .tab => {
+            const count = pickerVisibleCount(app);
+            if (count > 0) p.selected = (p.selected + 1) % count;
+            app.dirty = true;
+        },
+        .page_up => {
+            p.selected -|= 8;
+            app.dirty = true;
+        },
+        .page_down => {
+            const count = pickerVisibleCount(app);
+            if (count > 0) p.selected = @min(p.selected + 8, count - 1);
+            app.dirty = true;
+        },
+        .home => {
+            p.selected = 0;
+            app.dirty = true;
+        },
+        .end => {
+            const count = pickerVisibleCount(app);
+            if (count > 0) p.selected = count - 1;
+            app.dirty = true;
+        },
+        .ctrl_p => {
+            p.show_all = !p.show_all;
+            p.selected = 0;
+            app.dirty = true;
+        },
+        .enter => {
+            const item = pickerNthVisible(app, p.selected) orelse return;
+            const id = app.gpa.dupe(u8, item.id) catch return;
+            defer app.gpa.free(id);
+            closePicker(app);
+            _ = resumeSessionById(app, id);
+            app.dirty = true;
+        },
+        .esc, .ctrl_c => {
+            closePicker(app);
+            app.dirty = true;
+        },
+        else => {},
+    }
+}
+
+fn buildResumePickerCard(a: Allocator, app: *App, p: *PickerState, cols: usize, rows: usize, color: bool) ![]const []const u8 {
+    var visible: std.ArrayList(usize) = .empty;
+    for (p.items, 0..) |*it, i| {
+        if (pickerMatches(app, p, it)) try visible.append(a, i);
+    }
+    if (visible.items.len == 0) {
+        p.selected = 0;
+    } else if (p.selected >= visible.items.len) {
+        p.selected = visible.items.len - 1;
+    }
+
+    const max_items: usize = @min(8, @max(1, (rows -| 12) / 2));
+    const sel = if (visible.items.len == 0) 0 else p.selected;
+    var start: usize = 0;
+    if (sel >= max_items) start = sel - max_items + 1;
+    const end = @min(visible.items.len, start + max_items);
+
+    const box_w: usize = @min(@max(cols -| 4, 44), 120);
+    const content_w: usize = box_w -| 2;
+    const indent = "  ";
+    const bc = sgr(color, theme.sgr.border);
+    const rst = if (color) esc_reset else "";
+
+    var out: std.ArrayList([]const u8) = .empty;
+
+    // Top border with title/scope.
+    {
+        const title_plain = if (p.show_all) " Resume session · all workspaces " else " Resume session · this workspace ";
+        const title_fit = fitLine(a, title_plain, content_w -| 2) catch " Resume session ";
+        const rem = box_w -| (3 + visibleWidth(title_fit));
+        var top: std.ArrayList(u8) = .empty;
+        try top.appendSlice(a, indent);
+        if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+        try top.appendSlice(a, "╭─");
+        try top.appendSlice(a, rst);
+        try top.appendSlice(a, cwrap(a, color, theme.sgr.accent_bold, title_fit));
+        if (bc.len > 0) try top.print(a, "\x1b[{s}", .{bc});
+        for (0..rem) |_| try top.appendSlice(a, "─");
+        try top.appendSlice(a, "╮");
+        try top.appendSlice(a, rst);
+        try out.append(a, try top.toOwnedSlice(a));
+    }
+
+    const pushRow = struct {
+        fn call(alloc: Allocator, dst: *std.ArrayList([]const u8), ind: []const u8, border_code: []const u8, reset_code: []const u8, content: []const u8) !void {
+            var row: std.ArrayList(u8) = .empty;
+            try row.appendSlice(alloc, ind);
+            if (border_code.len > 0) try row.print(alloc, "\x1b[{s}", .{border_code});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset_code);
+            try row.appendSlice(alloc, content);
+            if (border_code.len > 0) try row.print(alloc, "\x1b[{s}", .{border_code});
+            try row.appendSlice(alloc, "│");
+            try row.appendSlice(alloc, reset_code);
+            try dst.append(alloc, try row.toOwnedSlice(alloc));
+        }
+    }.call;
+
+    // Filter line.
+    {
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(a, " ");
+        try content.appendSlice(a, cwrap(a, color, theme.sgr.muted, "Filter: "));
+        const q_trim = std.mem.trim(u8, p.filter.items, " \t\r\n");
+        const room = content_w -| 10;
+        if (q_trim.len == 0) {
+            const hint = fitLine(a, "type to filter", room) catch "type to filter";
+            try content.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, hint));
+        } else {
+            const shown = fitLine(a, p.filter.items, room) catch p.filter.items;
+            try content.appendSlice(a, cwrap(a, color, theme.sgr.text, shown));
+        }
+        try content.appendSlice(a, " ");
+        const padded = try padRight(a, content.items, content_w);
+        try pushRow(a, &out, indent, bc, rst, padded);
+    }
+    // Blank padding row.
+    {
+        var blank: std.ArrayList(u8) = .empty;
+        try blank.appendNTimes(a, ' ', content_w);
+        try pushRow(a, &out, indent, bc, rst, blank.items);
+    }
+
+    if (visible.items.len == 0) {
+        const msg = if (!p.show_all and p.items.len > 0)
+            " No sessions in this workspace · Ctrl+P shows all"
+        else
+            " No matching sessions";
+        const msg_fit = fitLine(a, msg, content_w -| 2) catch msg;
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, msg_fit));
+        const padded = try padRight(a, content.items, content_w);
+        try pushRow(a, &out, indent, bc, rst, padded);
+    } else {
+        for (visible.items[start..end], start..) |item_idx, vis_idx| {
+            const item = p.items[item_idx];
+            const is_sel = (vis_idx == sel);
+            const marker = if (is_sel) "▸ " else "  ";
+            const title_fit = fitLine(a, item.title, content_w -| 4) catch item.title;
+            const title_pad = try padRight(a, title_fit, content_w -| 4);
+            var title_content: std.ArrayList(u8) = .empty;
+            try title_content.appendSlice(a, " ");
+            try title_content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.accent_bold else theme.sgr.muted, marker));
+            try title_content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.text_bold else theme.sgr.text, title_pad));
+            try title_content.appendSlice(a, " ");
+            try pushRow(a, &out, indent, bc, rst, title_content.items);
+
+            const meta_fit = fitLine(a, item.meta, content_w -| 4) catch item.meta;
+            const meta_pad = try padRight(a, meta_fit, content_w -| 4);
+            var meta_content: std.ArrayList(u8) = .empty;
+            try meta_content.appendSlice(a, "   ");
+            try meta_content.appendSlice(a, cwrap(a, color, if (is_sel) theme.sgr.muted else theme.sgr.dim_text, meta_pad));
+            try meta_content.appendSlice(a, " ");
+            try pushRow(a, &out, indent, bc, rst, meta_content.items);
+        }
+    }
+
+    // Blank row + footer hint.
+    {
+        var blank: std.ArrayList(u8) = .empty;
+        try blank.appendNTimes(a, ' ', content_w);
+        try pushRow(a, &out, indent, bc, rst, blank.items);
+        const hint = if (p.show_all)
+            " ↑/↓ select · Enter resume · Esc close · Ctrl+P this workspace"
+        else
+            " ↑/↓ select · Enter resume · Esc close · Ctrl+P all workspaces";
+        const hint_fit = fitLine(a, hint, content_w -| 2) catch hint;
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, hint_fit));
+        const padded = try padRight(a, content.items, content_w);
+        try pushRow(a, &out, indent, bc, rst, padded);
+    }
+
+    // Bottom border.
+    {
+        var bot: std.ArrayList(u8) = .empty;
+        try bot.appendSlice(a, indent);
+        if (bc.len > 0) try bot.print(a, "\x1b[{s}", .{bc});
+        try bot.appendSlice(a, "╰");
+        for (0..content_w) |_| try bot.appendSlice(a, "─");
+        try bot.appendSlice(a, "╯");
+        try bot.appendSlice(a, rst);
+        try out.append(a, try bot.toOwnedSlice(a));
+    }
+    return out.items;
+}
+
 // ---- Slash & local command handlers ----------------------------------------------------
 
 fn handleSlash(app: *App, line: []const u8) void {
@@ -1191,7 +1705,8 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\  /clear                    clear transcript and context
             \\  /new                      start a new session
             \\  /sessions                 list saved sessions
-            \\  /resume <id>              load a saved session
+            \\  /resume [id]              browse saved sessions or resume by id
+            \\  /name <title>             rename the current session
             \\  /fork                     branch a copy of the current session
             \\  /rewind [n]               revert messages and files to before message n
             \\  /export [path]            export transcript as Markdown
@@ -1199,7 +1714,7 @@ fn handleSlash(app: *App, line: []const u8) void {
             \\  /mcp                      list configured MCP servers
             \\  /status                   session, model, usage summary
             \\  /copy                     copy last assistant reply to clipboard
-            \\  !command                  run a local shell command and attach output
+            \\  ! <command>               bash mode: run a local shell command (starts with !)
             \\  @path                     attach a workspace file to the next prompt
             \\  /quit                     exit (/exit and /q aliases)
             \\
@@ -1214,20 +1729,38 @@ fn handleSlash(app: *App, line: []const u8) void {
             app.state.addBlock(.info, "model", m);
             return;
         }
-        const cfg_file = config.loadConfigFile(app.tui_arena.allocator(), app.io, app.agent_dir);
-        var auth = config.loadAuth(app.tui_arena.allocator(), app.io, app.env, app.agent_dir);
+        var cfg_auth_arena: std.heap.ArenaAllocator = .init(app.gpa);
+        defer cfg_auth_arena.deinit();
+        const ca = cfg_auth_arena.allocator();
+        const cfg_file = config.loadConfigFile(ca, app.io, app.agent_dir);
+        var auth = config.loadAuth(app.gpa, app.io, app.env, app.agent_dir);
         defer auth.deinit();
         var s = app.model_ctx.settings;
         s.model_ref = arg;
         s.provider = "";
+        s.model_explicit = true;
         const r = config.resolveModel(app.tui_arena.allocator(), app.env, &auth, cfg_file, s) catch {
             app.state.addBlock(.err, "", "cannot resolve model");
             return;
         };
-        app.agent.model = r.model;
-        app.banner_info.provider_name = r.model.provider;
-        app.banner_info.model = r.model.id;
-        app.state.addBlock(.info, "model", a.print("Switched to {s}/{s}", .{ r.model.provider, r.model.id }) catch "");
+        switch (app.persistSessionPatch(.{ .provider = r.model.provider, .model = r.model.id }, "model")) {
+            .failed => return,
+            else => {},
+        }
+        host_mod.applyToAgent(app.agent, .{
+            .model = r.model,
+            .settings = app.agent.settings,
+            .auth_missing = r.auth_missing,
+            .goal = app.agent.goal,
+        });
+        app.banner_info.provider_name = app.agent.model.provider;
+        app.banner_info.model = app.agent.model.id;
+        var msg: std.ArrayList(u8) = .empty;
+        msg.print(a, "Switched to {s}/{s}", .{ app.agent.model.provider, app.agent.model.id }) catch {};
+        if (config.authMissing(app.agent.model)) {
+            msg.print(a, " · warning: no API key for '{s}' (run `jig auth login {s}`)", .{ app.agent.model.provider, app.agent.model.provider }) catch {};
+        }
+        app.state.addBlock(.info, "model", msg.items);
         return;
     }
     if (std.mem.eql(u8, cmd, "mode")) {
@@ -1236,16 +1769,26 @@ fn handleSlash(app: *App, line: []const u8) void {
             app.state.addBlock(.info, "mode", a.print("Permission mode: {s}", .{@tagName(app.agent.mode)}) catch "");
             return;
         }
-        const m = @import("../coding/policy.zig").parseMode(arg) orelse {
+        const m = policy_mod.parseMode(arg) orelse {
             app.state.addBlock(.err, "", "unknown mode; use auto or yolo");
             return;
         };
+        switch (app.persistSessionPatch(.{ .mode = @tagName(m) }, "mode")) {
+            .failed => return,
+            else => {},
+        }
         app.agent.mode = m;
+        app.agent.settings.mode = @tagName(m);
         app.state.addBlock(.info, "mode", a.print("Permission mode: {s}", .{@tagName(m)}) catch "");
         return;
     }
     if (std.mem.eql(u8, cmd, "yolo")) {
+        switch (app.persistSessionPatch(.{ .mode = "yolo" }, "mode")) {
+            .failed => return,
+            else => {},
+        }
         app.agent.mode = .yolo;
+        app.agent.settings.mode = "yolo";
         app.state.addBlock(.info, "mode", "YOLO mode enabled (catastrophic commands, protected paths, and dangerous patterns still blocked).");
         return;
     }
@@ -1255,7 +1798,11 @@ fn handleSlash(app: *App, line: []const u8) void {
             app.state.addBlock(.info, "thinking", a.print("Thinking effort: {s}", .{app.agent.settings.effort}) catch "");
             return;
         }
-        app.agent.settings.effort = app.tui_arena.allocator().dupe(u8, arg) catch app.agent.settings.effort;
+        switch (app.persistSessionPatch(.{ .effort = arg }, "thinking")) {
+            .failed => return,
+            else => {},
+        }
+        app.agent.settings.effort = if (app.session) |s| s.settings.effort else (app.tui_arena.allocator().dupe(u8, arg) catch app.agent.settings.effort);
         app.banner_info.effort = app.agent.settings.effort;
         app.state.addBlock(.info, "thinking", a.print("Thinking effort: {s}", .{arg}) catch "");
         return;
@@ -1265,10 +1812,18 @@ fn handleSlash(app: *App, line: []const u8) void {
         if (rest.len == 0) {
             app.state.addBlock(.info, "goal", if (app.agent.goal.len > 0) app.agent.goal else "No goal set. Use /goal <condition>.");
         } else if (std.mem.eql(u8, rest, "off") or std.mem.eql(u8, rest, "clear")) {
+            switch (app.persistSessionPatch(.{ .goal = "" }, "goal")) {
+                .failed => return,
+                else => {},
+            }
             app.agent.goal = "";
             app.state.addBlock(.info, "goal", "Goal cleared.");
         } else {
-            app.agent.goal = app.tui_arena.allocator().dupe(u8, rest) catch rest;
+            switch (app.persistSessionPatch(.{ .goal = rest }, "goal")) {
+                .failed => return,
+                else => {},
+            }
+            app.agent.goal = if (app.session) |s| s.settings.goal else (app.tui_arena.allocator().dupe(u8, rest) catch rest);
             app.state.addBlock(.info, "goal", a.print("Goal set (verified after each final answer): {s}", .{rest}) catch "");
         }
         return;
@@ -1309,9 +1864,22 @@ fn handleSlash(app: *App, line: []const u8) void {
         app.agent.resetConversation();
         app.state.clearBlocks();
         if (app.session) |old| old.deinit();
-        app.session = session_mod.Session.init(app.gpa, app.io, app.agent_dir, app.cwd, app.agent.model.id, "") catch null;
+        app.session = session_mod.Session.initWith(.{
+            .gpa = app.gpa,
+            .io = app.io,
+            .agent_dir = app.agent_dir,
+            .cwd = app.cwd,
+            .provider = app.agent.model.provider,
+            .model = app.agent.model.id,
+            .settings = .{
+                .effort = app.agent.settings.effort,
+                .mode = @tagName(app.agent.mode),
+                .goal = app.agent.goal,
+            },
+        }) catch null;
         app.state.addBlock(.banner, "", "");
         app.state.addBlock(.info, "new", "Started a new session.");
+        app.addAuthWarningIfNeeded();
         return;
     }
     if (std.mem.eql(u8, cmd, "sessions")) {
@@ -1325,26 +1893,37 @@ fn handleSlash(app: *App, line: []const u8) void {
         return;
     }
     if (std.mem.eql(u8, cmd, "resume")) {
-        const id = std.mem.trim(u8, it.rest(), " \t");
-        if (id.len == 0) {
-            app.state.addBlock(.err, "", "usage: /resume <session-id>");
-            return;
-        }
         if (app.worker != null) {
             app.state.addBlock(.err, "", "Cannot resume while a turn is running.");
             return;
         }
-        const loaded = session_mod.Session.load(app.gpa, app.io, app.agent_dir, id) catch {
-            app.state.addBlock(.err, "", "session not found");
+        const id = std.mem.trim(u8, it.rest(), " \t");
+        if (id.len == 0) {
+            openResumePicker(app);
+            return;
+        }
+        _ = resumeSessionById(app, id);
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "name")) {
+        const new_title = std.mem.trim(u8, it.rest(), " \t");
+        if (new_title.len == 0) {
+            app.state.addBlock(.err, "", "usage: /name <title>");
+            return;
+        }
+        if (new_title.len > 200) {
+            app.state.addBlock(.err, "", "title is too long (max 200 bytes)");
+            return;
+        }
+        const s = app.session orelse {
+            app.state.addBlock(.info, "name", "No session to rename.");
             return;
         };
-        if (app.session) |old| old.deinit();
-        app.session = loaded;
-        app.agent.resetConversation();
-        app.agent.importMessages(loaded.messages.items);
-        for (loaded.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
-        app.rebuildFromMessages();
-        app.state.addBlock(.info, "resume", a.print("Resumed session {s} ({d} messages)", .{ loaded.id, loaded.messages.items.len }) catch "");
+        switch (app.persistSessionPatch(.{ .title = new_title, .title_source = "user" }, "title")) {
+            .failed => return,
+            else => {},
+        }
+        app.state.addBlock(.info, "name", a.print("Renamed session to: {s}", .{s.title}) catch "");
         return;
     }
     if (std.mem.eql(u8, cmd, "fork")) {
@@ -1505,7 +2084,8 @@ fn handleSlash(app: *App, line: []const u8) void {
 }
 
 fn handleLocalCommand(app: *App, line: []const u8) void {
-    const cmd = std.mem.trim(u8, line[1..], " \t");
+    var cmd = std.mem.trim(u8, line, " \t\r\n");
+    if (cmd.len > 0 and cmd[0] == '!') cmd = std.mem.trim(u8, cmd[1..], " \t\r\n");
     if (cmd.len == 0) return;
     var tmp: std.heap.ArenaAllocator = .init(app.gpa);
     defer tmp.deinit();
@@ -1531,6 +2111,13 @@ fn onInputChanged(app: *App) void {
 }
 
 fn insertRune(app: *App, cp: u21) void {
+    // Typing `!` at the start enters bash mode; the `!` becomes the mode indicator.
+    if (cp == '!' and !app.bash_mode and app.cursor == 0) {
+        app.bash_mode = true;
+        app.scroll = 0;
+        app.dirty = true;
+        return;
+    }
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch return;
     app.input.insertSlice(app.gpa, app.cursor, buf[0..n]) catch return;
@@ -1540,6 +2127,13 @@ fn insertRune(app: *App, cp: u21) void {
 }
 
 fn deleteBefore(app: *App) void {
+    if (app.input.items.len == 0 and app.cursor == 0) {
+        if (app.bash_mode) {
+            app.bash_mode = false;
+            app.dirty = true;
+        }
+        return;
+    }
     if (app.cursor == 0) return;
     var start = app.cursor - 1;
     while (start > 0 and util.isContinuation(app.input.items[start])) start -= 1;
@@ -1598,7 +2192,7 @@ fn completeSlash(app: *App) void {
 
 fn submit(app: *App) void {
     // If slash palette is open with a partial match, complete or execute selected.
-    if (!app.palette_dismissed) {
+    if (!app.bash_mode and !app.palette_dismissed) {
         if (slashQuery(app.input.items)) |q| {
             var tmp: std.heap.ArenaAllocator = .init(app.gpa);
             defer tmp.deinit();
@@ -1625,6 +2219,11 @@ fn submit(app: *App) void {
     setInput(app, "");
     app.hist_pos = app.history.items.len;
     defer app.gpa.free(raw);
+    if (app.bash_mode) {
+        app.bash_mode = false;
+        handleLocalCommand(app, raw);
+        return;
+    }
     if (raw[0] == '/') {
         handleSlash(app, raw);
         return;
@@ -1641,10 +2240,8 @@ fn submit(app: *App) void {
     if (running) {
         if (app.queued) |q| app.gpa.free(q);
         app.queued = app.gpa.dupe(u8, raw) catch null;
-        var tmp: std.heap.ArenaAllocator = .init(app.gpa);
-        defer tmp.deinit();
-        const note = tmp.allocator().print("Queued for next turn: {s}", .{util.firstLine(raw, 80)}) catch "Queued";
-        app.state.addBlock(.info, "queue", note);
+        app.addHistory(raw);
+        app.dirty = true;
         return;
     }
     app.submitText(raw);
@@ -1923,10 +2520,7 @@ fn appendInfoLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Bloc
     const clean = try sanitizeMultiline(a, b.text.items);
     const has_title = b.title.len > 0;
     if (has_title and std.mem.findScalar(u8, clean, '\n') != null) {
-        const hdr = try a.print("  {s} {s}", .{
-            cwrap(a, color, theme.sgr.info_bold, "ℹ"),
-            cwrap(a, color, theme.sgr.info_bold, b.title),
-        });
+        const hdr = try a.print("  {s}", .{cwrap(a, color, theme.sgr.info_bold, b.title)});
         try out.append(a, hdr);
         const rail = try a.print("    {s} ", .{cwrap(a, color, theme.sgr.rail, "│")});
         var wrapped: std.ArrayList([]const u8) = .empty;
@@ -1935,9 +2529,8 @@ fn appendInfoLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Bloc
             try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, theme.sgr.muted, ln) }));
         }
     } else {
-        const first_p = try a.print("  {s} ", .{cwrap(a, color, theme.sgr.info_bold, "ℹ")});
         const styled = cwrap(a, color, theme.sgr.info, clean);
-        try pushWrappedAnsi(a, out, styled, cols -| 2, first_p, "    ", "");
+        try pushWrappedAnsi(a, out, styled, cols -| 2, "  ", "    ", "");
     }
     try out.append(a, "");
 }
@@ -2079,6 +2672,22 @@ fn sanitizeMultiline(a: Allocator, text: []const u8) ![]u8 {
         try out.appendSlice(a, clean);
     }
     return out.toOwnedSlice(a);
+}
+
+/// Full-width highlighted row used by the fixed queued-prompt panel.
+fn queueStyledRow(a: Allocator, color: bool, fg_code: []const u8, plain: []const u8, cols: usize) []const u8 {
+    const fitted = fitLine(a, plain, cols) catch plain;
+    const padded = padRight(a, fitted, cols) catch fitted;
+    if (!color) return padded;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, "\x1b[") catch return padded;
+    out.appendSlice(a, std.mem.trimEnd(u8, fg_code, "m")) catch return padded;
+    out.append(a, ';') catch return padded;
+    out.appendSlice(a, std.mem.trimEnd(u8, theme.sgr.surface, "m")) catch return padded;
+    out.appendSlice(a, "m") catch return padded;
+    out.appendSlice(a, padded) catch return padded;
+    out.appendSlice(a, esc_reset) catch return padded;
+    return out.toOwnedSlice(a) catch padded;
 }
 
 // ---- Overlay card (Slash Command Palette) ----------------------------------------------
@@ -2227,15 +2836,19 @@ fn render(app: *App, frame: u32) void {
 
     // Build dynamic composer lines (auto-grows from 1 to 5 rows).
     const text_room: usize = cols -| 4; // 2-space left margin + 2-space right margin
+    const input_prefix: []const u8 = if (app.bash_mode) "! " else "";
+    const input_cont_prefix: []const u8 = if (app.bash_mode) "  " else "";
     var input_lines: std.ArrayList([]const u8) = .empty;
-    pushWrappedPlain(a, &input_lines, app.input.items, text_room, "❯ ", "  ") catch {};
+    pushWrappedPlain(a, &input_lines, app.input.items, text_room, input_prefix, input_cont_prefix) catch {};
     const total_input_lines = @max(input_lines.items.len, 1);
     const max_input_rows: usize = if (rows >= 22) 5 else 2;
     const input_rows: usize = std.math.clamp(total_input_lines, 1, max_input_rows);
 
-    // Optional slash-command palette overlay.
+    // Optional session picker or slash-command palette overlay (suppressed in bash mode).
     var overlay_rows: []const []const u8 = &.{};
-    if (!app.palette_dismissed) {
+    if (app.picker) |p| {
+        overlay_rows = buildResumePickerCard(a, app, p, cols, rows, app.use_color) catch &.{};
+    } else if (!app.palette_dismissed and !app.bash_mode) {
         if (slashQuery(app.input.items)) |q| {
             const matches = matchSlashCommands(a, q);
             if (matches.len > 0) {
@@ -2245,13 +2858,14 @@ fn render(app: *App, frame: u32) void {
     }
 
     // Activity strip directly above composer (with 1 breathing row below it when active).
-    const show_activity = running or app.queued != null;
+    const show_activity = running;
     const activity_rows: usize = if (show_activity) 2 else 0;
+    const queue_rows: usize = if (app.queued != null) 2 else 0;
     // The banner is the topmost element; no duplicate top header bar.
     const header_rows: usize = 0;
     const composer_rows: usize = input_rows + 2; // top hairline + input_rows + bottom hairline
     const footer_rows: usize = 1;
-    const reserved = header_rows + activity_rows + steps_rows + overlay_rows.len + composer_rows + footer_rows;
+    const reserved = header_rows + activity_rows + steps_rows + overlay_rows.len + queue_rows + composer_rows + footer_rows;
     const vis: usize = if (rows > reserved) rows - reserved else 1;
 
     // Bound kept transcript lines and compute scroll window.
@@ -2322,12 +2936,6 @@ fn render(app: *App, frame: u32) void {
                 cwrap(a, app.use_color, theme.sgr.muted, if (phase == .waiting or phase == .idle) ")" else " · Esc)"),
             }) catch "";
             line = truncateVisible(a, raw_line, cols) catch raw_line;
-        } else if (app.queued) |q| {
-            const raw_line = a.print("  {s} {s}", .{
-                cwrap(a, app.use_color, theme.sgr.accent2, "↳ Queued:"),
-                cwrap(a, app.use_color, theme.sgr.muted, util.firstLine(q, cols -| 14)),
-            }) catch "";
-            line = truncateVisible(a, raw_line, cols) catch raw_line;
         }
         screen_rows.append(a, line) catch {};
         // Clean 1-row breathing space between activity status and composer hairline.
@@ -2340,9 +2948,19 @@ fn render(app: *App, frame: u32) void {
         screen_rows.append(a, fitted) catch {};
     }
 
+    // 3c. Fixed queued-prompt panel (pinned directly above the input box).
+    if (app.queued) |q| {
+        const q_first = util.firstLine(std.mem.trim(u8, q, " \t\r\n"), 1000);
+        const q_line = md.sanitizeLine(a, q_first) catch q_first;
+        const row1_plain = a.print("  Queued for next turn: {s}", .{q_line}) catch "  Queued for next turn";
+        const row2_plain = "    └ Queued · sends automatically when the current turn finishes";
+        screen_rows.append(a, queueStyledRow(a, app.use_color, theme.sgr.text, row1_plain, cols)) catch {};
+        screen_rows.append(a, queueStyledRow(a, app.use_color, theme.sgr.muted, row2_plain, cols)) catch {};
+    }
+
     // 4. Hairline multiline composer (Claude + Agy style).
-    const rule_color = theme.sgr.border;
-    const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + steps_rows + 1;
+    const rule_color = if (app.bash_mode) theme.sgr.warning_plain else theme.sgr.border;
+    const composer_top_row = header_rows + vis + overlay_rows.len + activity_rows + steps_rows + queue_rows + 1;
 
     // Top hairline rule.
     {
@@ -2360,19 +2978,24 @@ fn render(app: *App, frame: u32) void {
         var row_buf: std.ArrayList(u8) = .empty;
         row_buf.appendSlice(a, "  ") catch {};
         if (app.input.items.len == 0 and ir == 0) {
-            const placeholder = "Ask anything · / commands · @ files · ! shell";
-            const ph_fit = fitLine(a, placeholder, text_room -| 2) catch "";
-            row_buf.appendSlice(a, a.print("{s}{s}", .{
-                cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
-                cwrap(a, app.use_color, theme.sgr.dim_text, ph_fit),
-            }) catch "❯ ") catch {};
+            const placeholder = if (app.bash_mode) "Run a bash command…" else "Ask anything · / commands · @ files · ! for bash mode";
+            const ph_room: usize = text_room -| @as(usize, if (app.bash_mode) 2 else 0);
+            const ph_fit = fitLine(a, placeholder, ph_room) catch "";
+            if (app.bash_mode) {
+                row_buf.appendSlice(a, a.print("{s}{s}", .{
+                    cwrap(a, app.use_color, theme.sgr.warning, "! "),
+                    cwrap(a, app.use_color, theme.sgr.dim_text, ph_fit),
+                }) catch "! ") catch {};
+            } else {
+                row_buf.appendSlice(a, cwrap(a, app.use_color, theme.sgr.dim_text, ph_fit)) catch {};
+            }
         } else if (li < input_lines.items.len) {
             const raw_line = input_lines.items[li];
             const fitted = truncateVisible(a, raw_line, text_room) catch raw_line;
-            if (li == 0 and std.mem.startsWith(u8, fitted, "❯ ")) {
-                const rest_txt = fitted["❯ ".len..];
+            if (li == 0 and app.bash_mode and std.mem.startsWith(u8, fitted, "! ")) {
+                const rest_txt = fitted["! ".len..];
                 row_buf.appendSlice(a, a.print("{s}{s}", .{
-                    cwrap(a, app.use_color, theme.sgr.accent_bold, "❯ "),
+                    cwrap(a, app.use_color, theme.sgr.warning, "! "),
                     cwrap(a, app.use_color, theme.sgr.text, rest_txt),
                 }) catch fitted) catch {};
             } else {
@@ -2521,9 +3144,9 @@ fn render(app: *App, frame: u32) void {
     // 6. Cursor placement inside composer.
     {
         var cursor_lines: std.ArrayList([]const u8) = .empty;
-        pushWrappedPlain(a, &cursor_lines, app.input.items[0..app.cursor], text_room, "❯ ", "  ") catch {};
+        pushWrappedPlain(a, &cursor_lines, app.input.items[0..app.cursor], text_room, input_prefix, input_cont_prefix) catch {};
         const c_line = if (cursor_lines.items.len == 0) 0 else cursor_lines.items.len - 1;
-        const c_last = if (cursor_lines.items.len == 0) "❯ " else cursor_lines.items[cursor_lines.items.len - 1];
+        const c_last = if (cursor_lines.items.len == 0) input_prefix else cursor_lines.items[cursor_lines.items.len - 1];
         const rel_row: usize = if (c_line >= show_start and c_line < show_start + input_rows) c_line - show_start else input_rows - 1;
         const cursor_row = composer_top_row + 1 + rel_row;
         // "  " is 2 columns before text starts, 1-indexed -> col 3 + visibleWidth(c_last).
@@ -2553,11 +3176,16 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .cwd = cwd,
         .model_ref = o.model,
         .provider = o.provider,
+        .model_explicit = o.model.len > 0 or o.provider.len > 0,
         .effort = if (o.thinking.len > 0) o.thinking else "high",
+        .effort_explicit = o.thinking.len > 0,
         .api_key = o.api_key,
         .base_url = o.base_url,
         .wire = o.wire,
         .mode = mode_str,
+        .mode_explicit = o.yolo or o.permission.len > 0,
+        .goal = o.goal,
+        .goal_explicit = o.goal.len > 0,
         .sandbox = sandbox_mod.defaultForMode(mode_str, o.sandbox),
         .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
@@ -2572,13 +3200,36 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,
     };
-    const resolved = config.resolveModel(ta, env, &auth, cfg_file, settings) catch return 1;
-    if (resolved.auth_missing and settings.api_key.len == 0) {
-        term.consoleInit();
-        const msg = ta.print("error: no API key configured for provider '{s}'. Run `jig auth login {s}` or set the provider environment variable.\n", .{ resolved.model.provider, resolved.model.provider }) catch "missing API key\n";
-        _ = std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
-        return 1;
+
+    var loaded_session: ?*session_mod.Session = null;
+    defer if (loaded_session) |s| s.deinit();
+    if (!o.no_session) {
+        var sid: []const u8 = "";
+        var explicit_lookup = false;
+        if (o.resume_id.len > 0) {
+            sid = o.resume_id;
+            explicit_lookup = true;
+        } else if (o.session_id.len > 0) {
+            sid = o.session_id;
+            explicit_lookup = true;
+        } else if (o.continue_session) {
+            sid = session_mod.latestForCwd(ta, io, agent_dir, cwd) orelse "";
+        }
+        if (sid.len > 0) {
+            if (session_mod.Session.load(gpa, io, agent_dir, sid)) |s| {
+                loaded_session = s;
+            } else |e| {
+                if (explicit_lookup) {
+                    term.consoleInit();
+                    const msg = ta.print("error: cannot resume session '{s}': {s}\n", .{ sid, @errorName(e) }) catch "cannot resume session\n";
+                    _ = std.Io.File.stderr().writeStreamingAll(io, msg) catch {};
+                    return 1;
+                }
+            }
+        }
     }
+
+    const hydrated = host_mod.hydrate(ta, env, &auth, cfg_file, settings, loaded_session) catch return 1;
     var child_env = env.clone(ta) catch return 1;
     child_env.put("AI_AGENT", "jig") catch {};
     child_env.put("JIG_WORKSPACE", cwd) catch {};
@@ -2595,8 +3246,8 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .child_env = &child_env,
         .cwd = cwd,
         .agent_dir = agent_dir,
-        .settings = settings,
-        .model = resolved.model,
+        .settings = hydrated.settings,
+        .model = hydrated.model,
     }, &cancel) catch |e| {
         term.consoleInit();
         var msg_buf: [256]u8 = undefined;
@@ -2651,8 +3302,8 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .frame_arena = .init(gpa),
         .banner_info = .{
             .version_str = version,
-            .provider_name = resolved.model.provider,
-            .model = resolved.model.id,
+            .provider_name = agent.model.provider,
+            .model = agent.model.id,
             .effort = if (agent.settings.effort.len > 0) agent.settings.effort else "high",
             .cwd = cwd,
             .home = home,
@@ -2667,19 +3318,26 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     app.loadHistory();
 
     // Load or create a session.
+    var resumed_at_startup = false;
     if (!o.no_session) {
-        var sid: []const u8 = o.resume_id;
-        if (sid.len == 0 and o.session_id.len > 0) sid = o.session_id;
-        if (sid.len == 0 and o.continue_session) sid = session_mod.latestForCwd(ta, io, agent_dir, cwd) orelse "";
-        if (sid.len > 0) {
-            if (session_mod.Session.load(gpa, io, agent_dir, sid)) |s| {
-                app.session = s;
-                app.agent.importMessages(s.messages.items);
-                for (s.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
-            } else |_| {}
-        }
-        if (app.session == null) {
-            app.session = session_mod.Session.init(gpa, io, agent_dir, cwd, resolved.model.id, "") catch null;
+        if (loaded_session) |s| {
+            app.session = s;
+            loaded_session = null;
+            resumed_at_startup = true;
+            app.agent.importMessages(s.messages.items);
+            for (s.changes.items) |c| app.agent.recordTrackedChange(c.id, c.msg_id, c.path);
+        } else {
+            app.session = session_mod.Session.initWith(.{
+                .gpa = gpa,
+                .io = io,
+                .agent_dir = agent_dir,
+                .cwd = cwd,
+                .provider = agent.model.provider,
+                .model = agent.model.id,
+                .settings = host_mod.sessionSettings(hydrated),
+                .title = "",
+                .preview = "",
+            }) catch null;
         }
         if (app.session) |s| {
             _ = child_env.put("JIG_SESSION_ID", s.id) catch {};
@@ -2690,6 +3348,12 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
     } else {
         state.addBlock(.banner, "", "");
     }
+    if (resumed_at_startup) {
+        if (app.session) |s| {
+            app.state.addBlock(.info, "resume", ta.print("Resumed session {s} · {s}", .{ s.id, s.title }) catch "");
+        }
+    }
+    app.addAuthWarningIfNeeded();
 
     var kr: term.KeyReader = .{ .tty = tty, .gpa = gpa };
     defer kr.deinit();
@@ -2712,28 +3376,47 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             break :blk state.running;
         };
 
-        switch (key) {
+        if (app.picker != null) {
+            switch (key) {
+                .eof => app.quit = true,
+                .none => {},
+                else => handlePickerKey(&app, key),
+            }
+        } else switch (key) {
             .none => {},
             .eof => app.quit = true,
             .rune => |cp| insertRune(&app, cp),
             .paste => |s| {
-                app.input.insertSlice(app.gpa, app.cursor, s) catch {};
-                app.cursor += s.len;
+                var text = s;
+                if (!app.bash_mode and app.cursor == 0 and text.len > 0 and text[0] == '!') {
+                    app.bash_mode = true;
+                    text = text[1..];
+                }
+                app.input.insertSlice(app.gpa, app.cursor, text) catch {};
+                app.cursor += text.len;
                 app.scroll = 0;
                 onInputChanged(&app);
             },
             .enter => submit(&app),
             .newline => insertRune(&app, '\n'),
-            .tab => completeSlash(&app),
+            .tab => {
+                if (!app.bash_mode) completeSlash(&app);
+            },
             .shift_tab => {
-                const next: @import("../coding/policy.zig").Mode = switch (app.agent.mode) {
+                const next: policy_mod.Mode = switch (app.agent.mode) {
                     .auto => .yolo,
                     .yolo => .auto,
                 };
-                app.agent.mode = next;
-                var mbuf: [64]u8 = undefined;
-                const msg = std.mem.print(&mbuf, "Permission mode: {s}", .{@tagName(next)}) catch "mode updated";
-                app.state.addBlock(.info, "mode", msg);
+                switch (app.persistSessionPatch(.{ .mode = @tagName(next) }, "mode")) {
+                    .failed => {},
+                    else => {
+                        app.agent.mode = next;
+                        app.agent.settings.mode = @tagName(next);
+                        var mbuf: [64]u8 = undefined;
+                        const msg = std.mem.print(&mbuf, "Permission mode: {s}", .{@tagName(next)}) catch "mode updated";
+                        app.state.addBlock(.info, "mode", msg);
+                    },
+                }
             },
             .ctrl_o => {
                 app.show_details = !app.show_details;
@@ -2765,7 +3448,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                 }
             },
             .up => {
-                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                if (!app.bash_mode and !app.palette_dismissed and slashQuery(app.input.items) != null) {
                     var tmp: std.heap.ArenaAllocator = .init(app.gpa);
                     defer tmp.deinit();
                     const matches = matchSlashCommands(tmp.allocator(), slashQuery(app.input.items).?);
@@ -2775,11 +3458,12 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                     }
                 } else if (app.history.items.len > 0) {
                     if (app.hist_pos > 0) app.hist_pos -= 1;
+                    app.bash_mode = false;
                     setInput(&app, app.history.items[app.hist_pos]);
                 }
             },
             .down => {
-                if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
+                if (!app.bash_mode and !app.palette_dismissed and slashQuery(app.input.items) != null) {
                     var tmp: std.heap.ArenaAllocator = .init(app.gpa);
                     defer tmp.deinit();
                     const matches = matchSlashCommands(tmp.allocator(), slashQuery(app.input.items).?);
@@ -2789,6 +3473,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                     }
                 } else if (app.hist_pos + 1 <= app.history.items.len) {
                     app.hist_pos += 1;
+                    app.bash_mode = false;
                     if (app.hist_pos < app.history.items.len) setInput(&app, app.history.items[app.hist_pos]) else setInput(&app, "");
                 }
             },
@@ -2852,6 +3537,9 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
                     app.dragging = false;
                     app.selecting_history = false;
                     app.dirty = true;
+                } else if (app.bash_mode) {
+                    app.bash_mode = false;
+                    app.dirty = true;
                 } else if (!app.palette_dismissed and slashQuery(app.input.items) != null) {
                     app.palette_dismissed = true;
                     app.dirty = true;
@@ -2863,6 +3551,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
             .ctrl_u => {
                 app.input.clearRetainingCapacity();
                 app.cursor = 0;
+                app.bash_mode = false;
                 onInputChanged(&app);
             },
             .ctrl_k => {

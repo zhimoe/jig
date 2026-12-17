@@ -21,6 +21,11 @@ const version = @import("build_options").version;
 const Rpc = struct {
     gpa: Allocator,
     io: Io,
+    env: *const std.process.Environ.Map,
+    agent_dir: []const u8,
+    cwd: []const u8,
+    cfg_file: config.ConfigFile,
+    base_settings: config.Settings,
     host: *host_mod.SessionHost,
     out_mutex: Io.Mutex = .init,
 
@@ -124,7 +129,14 @@ const Rpc = struct {
     }
 };
 
-pub fn run(ctx: anytype) u8 {
+fn rpcOnChange(ctx: ?*anyopaque, ch: @import("../coding/tools.zig").Change) void {
+    const self: *Rpc = @ptrCast(@alignCast(ctx.?));
+    if (self.host.session) |s| {
+        s.addChangeWithId(ch, self.host.agent.messageCount(), self.host.agent.lastMessageId(), self.host.agent.lastChangeId());
+    }
+}
+
+pub fn run(ctx: anytype, initial_from_cli: ?*session_mod.Session) u8 {
     // RPC runs the agent on a worker thread while the main thread reads stdin;
     // ctx.gpa is a single-threaded arena, so use a thread-safe allocator here.
     const gpa: Allocator = std.heap.c_allocator;
@@ -133,12 +145,31 @@ pub fn run(ctx: anytype) u8 {
     var rpc: Rpc = .{
         .gpa = gpa,
         .io = io,
+        .env = ctx.env,
+        .agent_dir = ctx.agent_dir,
+        .cwd = ctx.cwd,
+        .cfg_file = ctx.cfg_file,
+        .base_settings = ctx.settings,
         .host = undefined,
     };
-    const initial_session: ?*session_mod.Session = if (!ctx.settings.no_session)
-        session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, ctx.model.id, "rpc session") catch null
-    else
-        null;
+    var initial_session: ?*session_mod.Session = initial_from_cli;
+    if (initial_session == null and !ctx.settings.no_session) {
+        initial_session = session_mod.Session.initWith(.{
+            .gpa = gpa,
+            .io = io,
+            .agent_dir = ctx.agent_dir,
+            .cwd = ctx.cwd,
+            .provider = ctx.model.provider,
+            .model = ctx.model.id,
+            .settings = .{
+                .effort = ctx.settings.effort,
+                .mode = ctx.settings.mode,
+                .goal = ctx.settings.goal,
+            },
+            .title = "rpc session",
+            .preview = "",
+        }) catch null;
+    }
     const host = host_mod.SessionHost.init(.{
         .gpa = gpa,
         .io = io,
@@ -162,6 +193,14 @@ pub fn run(ctx: anytype) u8 {
     rpc.host = host;
     defer host.deinit();
     const agent = host.agent;
+    if (host.session) |s| {
+        agent.on_change_ctx = &rpc;
+        agent.on_change = rpcOnChange;
+        if (s.messages.items.len > 0) {
+            agent.importMessages(s.messages.items);
+            for (s.changes.items) |c| agent.recordTrackedChange(c.id, c.msg_id, c.path);
+        }
+    }
     agent.observer = rpc.observer();
 
     var stdin_buf: [64 * 1024]u8 = undefined;
@@ -217,11 +256,17 @@ pub fn run(ctx: anytype) u8 {
                 rpc.respondErr(ta, id, "text is required");
                 continue;
             }
+            if (config.authMissing(agent.model)) {
+                const msg = config.missingAuthMessage(ta, agent.model.provider) catch "no API key configured for the selected provider";
+                rpc.respondErr(ta, id, msg);
+                continue;
+            }
             const tag = json.stringify(gpa, id) catch {
                 rpc.respondErr(ta, id, "out of memory");
                 continue;
             };
             defer gpa.free(tag);
+            if (rpc.host.session) |s| s.notePrompt(text);
             switch (rpc.host.submit(.{ .text = text, .images = imgs.items, .tag = tag })) {
                 .started => rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .accepted = true }) catch return 1),
                 .queued => rpc.emitValue(ta, json.object(ta, .{ .type = "ack", .id = id, .queued = true }) catch return 1),
@@ -241,6 +286,9 @@ pub fn run(ctx: anytype) u8 {
                 .running = running,
                 .model = .{ .provider = agent.model.provider, .id = agent.model.id },
                 .mode = @tagName(agent.mode),
+                .effort = agent.settings.effort,
+                .goal = agent.goal,
+                .auth_missing = config.authMissing(agent.model),
                 .messages = agent.messageCount(),
                 .usage = .{ .input = agent.usage_in, .output = agent.usage_out, .cache_read = agent.usage_cache_read, .cost_usd = agent.usage_cost },
                 .session_id = if (rpc.host.session) |s| s.id else null,
@@ -259,8 +307,58 @@ pub fn run(ctx: anytype) u8 {
                 continue;
             }
             rpc.host.joinWorker();
+            if (rpc.host.session) |s| {
+                s.updateAndSave(.{ .mode = @tagName(m) }) catch |e| {
+                    const msg = ta.print("cannot persist mode: {s}", .{@errorName(e)}) catch "cannot persist mode";
+                    rpc.respondErr(ta, id, msg);
+                    continue;
+                };
+            }
             agent.mode = m;
+            agent.settings.mode = @tagName(m);
             rpc.respond(ta, id, json.object(ta, .{ .ok = true, .mode = @tagName(m) }) catch json.emptyObject());
+            continue;
+        }
+        if (std.mem.eql(u8, method, "load_session") or std.mem.eql(u8, method, "resume")) {
+            if (rpc.host.isBusy()) {
+                rpc.respondErr(ta, id, "session is busy");
+                continue;
+            }
+            rpc.host.joinWorker();
+            const sid = if (json.str(params, "session_id").len > 0) json.str(params, "session_id") else json.str(params, "id");
+            if (sid.len == 0) {
+                rpc.respondErr(ta, id, "session_id is required");
+                continue;
+            }
+            const loaded = session_mod.Session.load(gpa, io, rpc.agent_dir, sid) catch |e| {
+                const msg = ta.print("cannot load session '{s}': {s}", .{ sid, @errorName(e) }) catch "session not found";
+                rpc.respondErr(ta, id, msg);
+                continue;
+            };
+            var hyd_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer hyd_arena.deinit();
+            const ta2 = hyd_arena.allocator();
+            var auth = config.loadAuth(gpa, io, rpc.env, rpc.agent_dir);
+            defer auth.deinit();
+            const h = host_mod.hydrate(ta2, rpc.env, &auth, rpc.cfg_file, rpc.base_settings, loaded) catch {
+                loaded.deinit();
+                rpc.respondErr(ta, id, "cannot resolve model for session");
+                continue;
+            };
+            host_mod.applyToAgent(agent, h);
+            rpc.host.replaceSession(loaded);
+            agent.resetConversation();
+            agent.importMessages(loaded.messages.items);
+            for (loaded.changes.items) |c| agent.recordTrackedChange(c.id, c.msg_id, c.path);
+            rpc.respond(ta, id, json.object(ta, .{
+                .ok = true,
+                .session_id = loaded.id,
+                .title = loaded.title,
+                .model = .{ .provider = agent.model.provider, .id = agent.model.id },
+                .mode = @tagName(agent.mode),
+                .effort = agent.settings.effort,
+                .messages = agent.messageCount(),
+            }) catch json.emptyObject());
             continue;
         }
         if (std.mem.eql(u8, method, "compact")) {
@@ -284,7 +382,21 @@ pub fn run(ctx: anytype) u8 {
             }
             rpc.host.joinWorker();
             const new_session: ?*session_mod.Session = if (!ctx.settings.no_session)
-                session_mod.Session.init(gpa, io, ctx.agent_dir, ctx.cwd, agent.model.id, "rpc session") catch null
+                session_mod.Session.initWith(.{
+                    .gpa = gpa,
+                    .io = io,
+                    .agent_dir = ctx.agent_dir,
+                    .cwd = ctx.cwd,
+                    .provider = agent.model.provider,
+                    .model = agent.model.id,
+                    .settings = .{
+                        .effort = agent.settings.effort,
+                        .mode = @tagName(agent.mode),
+                        .goal = agent.goal,
+                    },
+                    .title = "rpc session",
+                    .preview = "",
+                }) catch null
             else
                 null;
             rpc.host.replaceSession(new_session);
@@ -298,7 +410,7 @@ pub fn run(ctx: anytype) u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "help")) {
-            rpc.respond(ta, id, json.object(ta, .{ .methods = .{ "initialize", "prompt", "cancel", "status", "set_mode", "compact", "new_session", "shutdown" } }) catch json.emptyObject());
+            rpc.respond(ta, id, json.object(ta, .{ .methods = .{ "initialize", "prompt", "cancel", "status", "set_mode", "load_session", "compact", "new_session", "shutdown" } }) catch json.emptyObject());
             continue;
         }
         rpc.respondErr(ta, id, "unknown method");
