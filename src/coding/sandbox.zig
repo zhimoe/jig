@@ -73,6 +73,22 @@ pub fn describe(buf: []u8) []const u8 {
     };
 }
 
+extern "c" fn confstr(name: c_int, buf: [*]u8, len: usize) usize;
+
+/// Per-user temporary root on macOS. `/usr/bin/mktemp` ignores `$TMPDIR` and
+/// uses this directory, so sandboxed shell tools need write access to it.
+fn darwinUserTempDir(a: Allocator, io: Io, env: *const std.process.Environ.Map, cwd: []const u8) ?[]const u8 {
+    if (comptime os_tag == .macos) {
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = confstr(65537, buf[0..].ptr, buf.len);
+        if (n > 1 and n <= buf.len) {
+            const raw = std.mem.trimEnd(u8, buf[0..n], "\x00");
+            if (raw.len > 0) return util.canonicalPath(a, io, env, cwd, raw) catch raw;
+        }
+    }
+    return null;
+}
+
 /// Wraps `argv` in the sandbox helper for `mode`. On platforms without a
 /// backend the command runs unchanged (use --sandbox require? not offered).
 pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe: []const u8, cwd: []const u8, mode: Mode, net_policy: Net, argv: []const []const u8) Allocator.Error![]const []const u8 {
@@ -82,6 +98,18 @@ pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe:
     // and trailing slashes in $TMPDIR break `(subpath ...)`.
     const tmp = util.canonicalPath(a, io, env, cwd, util.tempDir(env)) catch util.tempDir(env);
     try roots.append(a, tmp);
+    if (comptime os_tag == .macos) {
+        if (darwinUserTempDir(a, io, env, cwd)) |sys_tmp| {
+            var dup = false;
+            for (roots.items) |r| {
+                if (std.mem.eql(u8, r, sys_tmp)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) try roots.append(a, sys_tmp);
+        }
+    }
     const net = networkEnabled(mode, net_policy);
     switch (mode) {
         .off => return argv,
@@ -273,6 +301,46 @@ const seatbelt = struct {
         return execArgv(a, io, argv.items);
     }
 };
+
+test "sandbox wrap includes workspace and temp roots" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const ws = try util.join(a, &.{ root, "ws" });
+    try Io.Dir.cwd().createDirPath(io, ws);
+    const tmpdir = try util.join(a, &.{ root, "tmp" });
+    try Io.Dir.cwd().createDirPath(io, tmpdir);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("TMPDIR", tmpdir);
+
+    const argv = try wrap(a, io, &env, "/bin/true", ws, .workspace_write, .auto, &.{"echo hi"});
+    var writes: usize = 0;
+    var saw_ws = false;
+    var saw_tmp = false;
+    var i: usize = 2; // skip exe and __sandbox
+    while (i < argv.len) : (i += 1) {
+        if (std.mem.eql(u8, argv[i], "--write") and i + 1 < argv.len) {
+            writes += 1;
+            i += 1;
+            if (std.mem.eql(u8, argv[i], ws)) saw_ws = true;
+            if (std.mem.eql(u8, argv[i], tmpdir)) saw_tmp = true;
+        }
+    }
+    try std.testing.expect(saw_ws and saw_tmp);
+    if (comptime os_tag == .macos) {
+        try std.testing.expect(writes >= 3);
+        try std.testing.expect(darwinUserTempDir(a, io, &env, ws) != null);
+    } else {
+        try std.testing.expectEqual(@as(usize, 2), writes);
+    }
+}
 
 test "sandbox network policy defaults and overrides" {
     try std.testing.expectEqual(Net.auto, parseNet(""));

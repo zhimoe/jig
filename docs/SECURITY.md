@@ -31,10 +31,18 @@ Hard denials that apply in every mode and cannot be relaxed by policy rules:
   `<agent-dir>/auth.json`, and `<agent-dir>/credentials.json`.
 - Shell commands that name a protected credential path or the agent directory
   are blocked, so shell commands cannot exfiltrate stored credentials either.
+  Paths beneath `<agent-dir>/skills` are the sole exception (bundled skill
+  helper scripts and references that skills instruct the agent to run/read);
+  path traversal (`..`) out of that subtree and every other agent-dir path
+  remain hard-denied.
 - Catastrophic shell patterns (`rm -rf /`, `rm -rf ~`/`$HOME`, `mkfs`, raw `dd`
-  to devices, `shutdown`/`reboot`, `halt`/`poweroff`, fork bombs), writes to
-  system directories (`/etc/`, `/usr/`, `/bin/`, `/sbin/`, `/boot/`), remote or
-  encoded payloads piped into a shell (`curl … | sh`), and `git push --force`.
+  to devices, `shutdown`/`reboot`, `halt`/`poweroff`, fork bombs) are matched
+  at command position and against their target: recursively deleting `/`, `~`,
+  or `$HOME` is blocked while ordinary absolute paths such as `/tmp/...` are
+  allowed, and nested shell strings (`sh -c`, `su -c`) are inspected as well.
+  Writes to system directories (`/etc/`, `/usr/`, `/bin/`, `/sbin/`, `/boot/`),
+  remote or encoded payloads piped into a shell (`curl … | sh`), and
+  `git push --force` remain blocked.
 - Read-only sub-agent profiles (`task` profile `explore`) deny every
   state-changing tool regardless of mode.
 
@@ -63,7 +71,7 @@ the tool error and the redacted audit log.
 
 Shell commands run through `jig __sandbox` (the binary re-executed as a helper):
 
-- **macOS**: `/usr/bin/sandbox-exec` with a generated SBPL profile. Writes are denied outside the canonical workspace and temp roots; outbound network is denied when the network policy is off.
+- **macOS**: `/usr/bin/sandbox-exec` with a generated SBPL profile. Writes are denied outside the canonical workspace and temp roots; the roots include `$TMPDIR` and macOS's per-user temp directory from `confstr` (`/usr/bin/mktemp` uses the latter even when `$TMPDIR` is set). Outbound network is denied when the network policy is off.
 - **Linux**: Landlock ruleset (ABI 1–4) granting write-class rights only beneath the same roots; ABI ≥ 4 denies TCP bind/connect when the network policy is off (older kernels lack network rules).
 - **Windows**: no OS backend yet; sandbox modes fall back to unconfined execution (documented gap).
 
