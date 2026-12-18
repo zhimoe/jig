@@ -1434,6 +1434,27 @@ def test_sandbox_helper(tmp: Path, base: str, env: dict):
     assert bad.returncode != 0 and "--sandbox-net must be on, off, or auto" in (bad.stderr + bad.stdout), bad.stdout + bad.stderr
 
     # Agent bash tool honors the policy end to end.
+    # Regression guard: a workspace located inside TMPDIR must still not be
+    # able to write to a sibling via `../escape.txt` (temp root confinement).
+    esc_ws = tmp / "sbx_escape_ws"; esc_ws.mkdir()
+    esc_tmp = esc_ws / ".eval-cache" / "tmp"; esc_tmp.mkdir(parents=True)
+    ad_esc = tmp / "agent_sbx_esc"; ad_esc.mkdir()
+    esc_env = dict(env, TMPDIR=str(esc_tmp))
+    esc_run = run(base_args(ad_esc, base) + ["--permission", "auto", "--sandbox", "workspace-write",
+                                             "--no-session", "--mode", "json", "-p", "bash_escape_task"],
+                  esc_ws, esc_env, timeout=60)
+    assert esc_run.returncode == 0, esc_run.stderr
+    esc_ev = [json.loads(l) for l in esc_run.stdout.splitlines() if l.strip()]
+    assert esc_ev[-1]["finalText"] == "BASH_ESCAPE_BLOCKED", esc_ev[-1]
+    assert not (tmp / "escape.txt").exists(), "bash escaped the workspace via a temp root"
+    esc_tool = [e for e in esc_ev if e["type"] == "tool_execution_end"][0]
+    assert esc_tool["isError"] and "sandbox hint" in esc_tool["result"]["content"][0]["text"], esc_tool
+    if sys.platform == "darwin":
+        sys_tmp = str(Path(subprocess.check_output(["getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()).resolve())
+        mk = run([str(BIN), "__sandbox", "--write", real_cwd, "--mktemp", sys_tmp, "--net", "on", "--",
+                  "/bin/sh", "-c", 'd=$(mktemp -d) && echo mk-ok > "$d/f" && cat "$d/f" && rm -rf "$d"'],
+                 Path(real_cwd), env)
+        assert mk.returncode == 0 and "mk-ok" in mk.stdout, (mk.stdout, mk.stderr)
     srv2 = socket.socket()
     srv2.bind(("127.0.0.1", 0))
     srv2.listen(5)
@@ -3849,7 +3870,19 @@ def test_bench_optimizations(tmp: Path, base: str, env: dict):
             assert proxied["hits"] >= 1, "HTTP_PROXY was not used"
         finally:
             proxy_srv.shutdown()
-    print("PASS benchmark optimizations (test-failure gate + HTTP_PROXY)")
+
+    # 3. Identical consecutive tool calls are blocked instead of executed twice.
+    w_rep = tmp / "work_rep"; w_rep.mkdir()
+    ad_rep = tmp / "agent_rep"; ad_rep.mkdir()
+    r3 = run(base_args(ad_rep, base) + ["--yolo", "--no-session", "--mode", "json", "-p", "repeat_tool_task"], w_rep, env)
+    assert r3.returncode == 0, r3.stderr
+    ev3 = [json.loads(l) for l in r3.stdout.splitlines() if l.strip()]
+    assert ev3[-1]["finalText"] == "REPEAT_BLOCKED", ev3[-1]
+    rep_ends = [e for e in ev3 if e["type"] == "tool_execution_end"]
+    assert len(rep_ends) == 2 and not rep_ends[0]["isError"] and rep_ends[1]["isError"], rep_ends
+    assert "Repeated identical tool call" in rep_ends[1]["result"]["content"][0]["text"], rep_ends[1]
+    assert (w_rep / "repeat_count.txt").read_text() == "run\n"
+    print("PASS benchmark optimizations (test-failure gate + HTTP_PROXY + repeated-call guard)")
 
 
 CASES = {case.__name__.removeprefix("test_"): case for case in (

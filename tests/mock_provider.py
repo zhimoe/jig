@@ -830,6 +830,22 @@ class MockHandler(BaseHTTPRequestHandler):
                     ]
                 self._send_sse(chunks)
                 return
+        if "repeat_tool_task" in all_user_text:
+            tool_out = _content_text(last.get("content", ""))
+            if last.get("role") == "tool" and "Repeated identical tool call" in tool_out:
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"content": "REPEAT_BLOCKED"}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
+            else:
+                aj = json.dumps({"command": "echo run >> repeat_count.txt"})
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_repeat", "type": "function", "function": {"name": "bash", "arguments": aj}}]}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
+            return
         if "budget_task" in all_user_text:
             if last.get("role") == "tool":
                 reply = "BUDGET_TOOL_RAN"
@@ -1347,6 +1363,23 @@ return { content: `blocked=${blocked};write=${w};after-write=${backOk};shell=${s
                     {**base, "choices": [], "usage": usage},
                 ]
             self._send_sse(chunks)
+            return
+        if "bash_escape_task" in all_user_text:
+            if last.get("role") == "tool":
+                tool_out = _content_text(last.get("content", ""))
+                reply = "BASH_ESCAPE_WRITTEN" if "[exit code 0]" in tool_out else "BASH_ESCAPE_BLOCKED"
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
+            else:
+                aj = json.dumps({"command": "echo escaped > ../escape.txt"})
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_bash_escape", "type": "function", "function": {"name": "bash", "arguments": aj}}]}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
             return
         if "escape_task" in all_user_text:
             if last.get("role") == "tool":

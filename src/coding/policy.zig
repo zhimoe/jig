@@ -587,27 +587,86 @@ fn containsGitSlashPath(s: []const u8) bool {
     return false;
 }
 
+fn referencesGitName(tok_in: []const u8) bool {
+    var tok = tok_in;
+    while (tok.len > 1 and (tok[tok.len - 1] == '/' or tok[tok.len - 1] == '\\')) tok = tok[0 .. tok.len - 1];
+    if (tok.len == 0) return false;
+    if (std.mem.findScalarLast(u8, tok, '/')) |i| {
+        return std.mem.eql(u8, tok[i + 1 ..], ".git");
+    }
+    if (std.mem.findScalarLast(u8, tok, '\\')) |i| {
+        return std.mem.eql(u8, tok[i + 1 ..], ".git");
+    }
+    return std.mem.eql(u8, tok, ".git");
+}
+
+fn isExclusionOption(tok: []const u8) bool {
+    if (tok.len < 2 or tok[0] != '-') return false;
+    return std.mem.startsWith(u8, tok, "--exclude") or std.mem.startsWith(u8, tok, "--ignore") or
+        std.mem.startsWith(u8, tok, "--skip");
+}
+
 fn tokenReferencesGitDir(raw: []const u8) bool {
     const tok = stripShellQuotes(raw);
+    if (isExclusionOption(tok)) return false;
+    if (tok.len > 0 and tok[0] == '!') return false; // glob negation such as !.git/**
     if (containsGitSlashPath(tok)) return true;
-    if (std.mem.eql(u8, tok, ".git")) return true;
+    if (referencesGitName(tok)) return true;
     if (std.mem.findScalar(u8, tok, '=')) |eq| {
         const rhs = tok[eq + 1 ..];
-        if (std.mem.eql(u8, rhs, ".git") or std.mem.startsWith(u8, rhs, ".git/") or std.mem.startsWith(u8, rhs, ".git\\")) return true;
+        if (referencesGitName(rhs) or std.mem.startsWith(u8, rhs, ".git/") or std.mem.startsWith(u8, rhs, ".git\\")) return true;
     }
     return false;
 }
 
-/// Returns true when a shell command references a `.git` metadata path
-/// (such as `.git/config`, `.git/hooks/...`, or a `GIT_DIR=.git` assignment).
-/// `.gitignore`/`.github` and commit messages merely mentioning `.git` are not
-/// matched; normal `git` subcommands that do not name metadata paths are unaffected.
+fn isTestOperator(tok: []const u8) bool {
+    const ops = [_][]const u8{ "-d", "-e", "-f", "-s", "-r", "-w", "-x", "-L", "-h", "-a", "-b", "-c", "-p", "-S" };
+    for (ops) |op| if (std.mem.eql(u8, tok, op)) return true;
+    return false;
+}
+
+/// Returns true when a shell command accesses a `.git` metadata path (such as
+/// `.git/config`, `.git/hooks/...`, or a `GIT_DIR=.git` assignment).
+/// `.gitignore`/`.github`, commit messages mentioning `.git`, exclusion flags
+/// (`--exclude-dir=.git`), `find -name .git -prune`, and `[ -d .git ]` tests
+/// are not matched; normal `git` subcommands are unaffected.
 pub fn commandTouchesGitMetadata(cmd: []const u8) bool {
     var seg_pos: usize = 0;
     while (nextShellSegment(cmd, &seg_pos)) |seg| {
+        var seg_has_prune = false;
+        var scan_pos: usize = 0;
+        while (nextShellToken(seg, &scan_pos)) |raw| {
+            if (std.mem.eql(u8, stripShellQuotes(raw), "-prune")) {
+                seg_has_prune = true;
+                break;
+            }
+        }
         var tok_pos: usize = 0;
+        var prev: []const u8 = "";
+        var saw_test = false;
         while (nextShellToken(seg, &tok_pos)) |raw| {
+            const tok = stripShellQuotes(raw);
+            if (std.mem.eql(u8, tok, "[") or std.mem.eql(u8, tok, "[[") or std.mem.eql(u8, tok, "test")) saw_test = true;
+            if (isExclusionOption(prev)) {
+                prev = tok;
+                continue;
+            }
+            if ((std.mem.eql(u8, prev, "-g") or std.mem.eql(u8, prev, "--glob") or std.mem.eql(u8, prev, "--iglob")) and
+                tok.len > 0 and tok[0] == '!')
+            {
+                prev = tok;
+                continue;
+            }
+            if (seg_has_prune and (std.mem.eql(u8, prev, "-name") or std.mem.eql(u8, prev, "-path")) and referencesGitName(tok)) {
+                prev = tok;
+                continue;
+            }
+            if (saw_test and isTestOperator(prev) and referencesGitName(tok)) {
+                prev = tok;
+                continue;
+            }
             if (tokenReferencesGitDir(raw)) return true;
+            prev = tok;
         }
     }
     return false;
@@ -1184,9 +1243,17 @@ test "protected credential paths are hard-denied for reads and shell in every mo
     try std.testing.expect(!commandTouchesGitMetadata("git status -- .gitignore"));
     try std.testing.expect(!commandTouchesGitMetadata("ls .github/workflows"));
     try std.testing.expect(!commandTouchesGitMetadata("git commit -m 'update .git handling'"));
+    try std.testing.expect(!commandTouchesGitMetadata("grep -rn PublicLink . --exclude-dir=.git"));
+    try std.testing.expect(!commandTouchesGitMetadata("grep -rn foo . --exclude-dir .git --exclude=.git"));
+    try std.testing.expect(!commandTouchesGitMetadata("rg -n foo . -g '!.git/**'"));
+    try std.testing.expect(!commandTouchesGitMetadata("find . -name .git -prune -o -type f -print"));
+    try std.testing.expect(!commandTouchesGitMetadata("[ -d .git ] && echo repo"));
     try std.testing.expect(commandTouchesGitMetadata("echo x >> .git/config"));
     try std.testing.expect(commandTouchesGitMetadata("GIT_DIR=.git git log"));
+    try std.testing.expect(commandTouchesGitMetadata("git --git-dir=.git status"));
     try std.testing.expect(commandTouchesGitMetadata("cd .git && rm config"));
+    try std.testing.expect(commandTouchesGitMetadata("cat .git"));
+    try std.testing.expect(commandTouchesGitMetadata("find .git -name config"));
 }
 
 test "dangerous command matching allows safe absolute paths and blocks catastrophic targets" {

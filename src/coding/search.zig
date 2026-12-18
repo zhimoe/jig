@@ -11,7 +11,7 @@ const json = @import("../support/json.zig");
 const max_file_bytes: usize = 8 << 20;
 const max_files: usize = 20_000;
 const max_matches: usize = 200;
-const max_output_bytes: usize = 28_000;
+const max_output_bytes: usize = 16_000;
 
 pub const skip_dirs = [_][]const u8{
     ".git",        ".hg",         ".svn",       "node_modules", "target", "build",   "dist",   "__pycache__",

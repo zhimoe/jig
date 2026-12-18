@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const provider = @import("provider.zig");
+const history = @import("history.zig");
 const http_mod = @import("http.zig");
 const config = @import("config.zig");
 
@@ -17,7 +18,8 @@ const max_args_bytes: usize = 8 << 20;
 
 fn buildInput(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var input = json.emptyArray(a);
-    for (req.messages) |msg| {
+    const cut = history.cutoffs(req.messages);
+    for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");
         if (eql(u8, role, "assistant")) {
@@ -42,7 +44,11 @@ fn buildInput(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
             }
             for (blocks) |b| {
                 if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
-                const inp = json.get(b, "input") orelse json.emptyObject();
+                const raw_inp = json.get(b, "input") orelse json.emptyObject();
+                const inp = if (msg_idx < cut.tool_args_before)
+                    try history.compactToolInput(a, json.str(b, "name"), raw_inp)
+                else
+                    raw_inp;
                 try json.push(&input, try json.object(a, .{
                     .type = "function_call",
                     .call_id = json.str(b, "id"),
@@ -57,6 +63,8 @@ fn buildInput(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
                 const t = json.str(b, "type");
                 if (eql(u8, t, "tool_result")) {
                     var content = json.str(b, "content");
+                    if (msg_idx < cut.tool_results_before)
+                        content = try history.compactToolResult(a, content);
                     if (json.boolean(b, "is_error")) content = try a.print("[tool error]\n{s}", .{content});
                     try json.push(&input, try json.object(a, .{
                         .type = "function_call_output",

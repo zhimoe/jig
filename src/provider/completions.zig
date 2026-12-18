@@ -8,6 +8,7 @@ const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const sse = @import("sse.zig");
 const provider = @import("provider.zig");
+const history = @import("history.zig");
 const http_mod = @import("http.zig");
 
 const eql = std.mem.eql;
@@ -25,40 +26,26 @@ fn effectiveEffort(effort: []const u8, provider_name: []const u8) []const u8 {
     return effort;
 }
 
-fn isUserTurnMessage(msg: json.Value) bool {
-    if (!eql(u8, json.str(msg, "role"), "user")) return false;
-    for (json.arr(msg, "content")) |b| {
-        if (eql(u8, json.str(b, "type"), "tool_result")) return false;
-    }
-    return true;
-}
-
 fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var msgs = json.emptyArray(a);
     try json.push(&msgs, try json.object(a, .{ .role = "system", .content = req.system }));
-    const replay_reasoning = std.mem.find(u8, req.model.base_url, "deepseek") != null;
-    // Only replay `reasoning_content` inside the active user turn (after the
-    // last non-tool-result user message) so multi-step tool loops keep their
-    // reasoning chain without re-uploading stale thinking from prior turns.
-    var active_turn_start: usize = 0;
-    for (req.messages, 0..) |m, idx| {
-        if (isUserTurnMessage(m)) active_turn_start = idx;
-    }
+    const cut = history.cutoffs(req.messages);
     for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");
         if (eql(u8, role, "assistant")) {
             var text: std.ArrayList(u8) = .empty;
-            var thinking: std.ArrayList(u8) = .empty;
             var calls = json.emptyArray(a);
             for (blocks) |b| {
                 const t = json.str(b, "type");
                 if (eql(u8, t, "text")) {
                     try text.appendSlice(a, json.str(b, "text"));
-                } else if (eql(u8, t, "thinking")) {
-                    try thinking.appendSlice(a, json.str(b, "thinking"));
                 } else if (eql(u8, t, "tool_use")) {
-                    const input = json.get(b, "input") orelse json.emptyObject();
+                    const raw_input = json.get(b, "input") orelse json.emptyObject();
+                    const input = if (msg_idx < cut.tool_args_before)
+                        try history.compactToolInput(a, json.str(b, "name"), raw_input)
+                    else
+                        raw_input;
                     try json.push(&calls, try json.object(a, .{
                         .id = json.str(b, "id"),
                         .type = "function",
@@ -69,14 +56,12 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                     }));
                 }
             }
-            if (text.items.len == 0 and json.items(calls).len == 0 and thinking.items.len == 0) continue;
+            if (text.items.len == 0 and json.items(calls).len == 0) continue;
             var o = try json.object(a, .{ .role = "assistant" });
             if (text.items.len > 0)
                 try o.object.put(a, "content", .{ .string = text.items })
             else
                 try o.object.put(a, "content", .null);
-            if (replay_reasoning and msg_idx >= active_turn_start)
-                try o.object.put(a, "reasoning_content", .{ .string = thinking.items });
             if (json.items(calls).len > 0)
                 try o.object.put(a, "tool_calls", calls);
             try json.push(&msgs, o);
@@ -89,6 +74,8 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                 const t = json.str(b, "type");
                 if (eql(u8, t, "tool_result")) {
                     var content = json.str(b, "content");
+                    if (msg_idx < cut.tool_results_before)
+                        content = try history.compactToolResult(a, content);
                     if (json.boolean(b, "is_error")) content = try a.print("[tool error]\n{s}", .{content});
                     try json.push(&msgs, try json.object(a, .{
                         .role = "tool",
@@ -434,7 +421,52 @@ test "build request carries thinking, tools, tool results" {
     try std.testing.expectEqualStrings("high", json.str(v, "reasoning_effort"));
     try std.testing.expectEqual(@as(usize, 4), json.arr(v, "messages").len);
     try std.testing.expectEqualStrings("tool", json.str(json.arr(v, "messages")[3], "role"));
-    try std.testing.expect(std.mem.find(u8, body, "reasoning_content") != null);
+    // DeepSeek ignores replayed reasoning_content; never upload historical thinking.
+    try std.testing.expect(std.mem.find(u8, body, "reasoning_content") == null);
+}
+
+test "historical tool arguments and results are compacted in requests" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msgs = json.emptyArray(a);
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "go" }} }));
+    const old_body = try a.alloc(u8, 900);
+    @memset(old_body, 'O');
+    const new_body = try a.alloc(u8, 900);
+    @memset(new_body, 'N');
+    const old_out = try a.alloc(u8, 4000);
+    @memset(old_out, 'R');
+    const new_out = try a.alloc(u8, 4000);
+    @memset(new_out, 'S');
+    for ([_]usize{ 0, 1, 2 }) |round| {
+        const cid = try a.print("c{d}", .{round});
+        const body_s = if (round == 0) old_body else new_body;
+        const out_s = if (round == 0) old_out else new_out;
+        try json.push(&msgs, try json.object(a, .{ .role = "assistant", .content = .{
+            .{ .type = "tool_use", .id = cid, .name = "write", .input = .{ .path = try a.print("f{d}.txt", .{round}), .content = body_s } },
+        } }));
+        try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{
+            .{ .type = "tool_result", .tool_use_id = cid, .content = out_s, .is_error = false },
+        } }));
+    }
+    const model: @import("config.zig").Model = .{
+        .provider = "deepseek",
+        .id = "deepseek-flash",
+        .base_url = "https://api.deepseek.com/v1",
+        .api_key = "k",
+        .reasoning = true,
+    };
+    const req: provider.Request = .{ .model = model, .system = "sys", .messages = msgs.array.items };
+    const body = try buildBody(a, req);
+    try std.testing.expect(std.mem.find(u8, body, "_compacted") != null);
+    try std.testing.expect(std.mem.find(u8, body, "write content elided from history") != null);
+    // The two most recent turns stay verbatim; the oldest turn is elided.
+    try std.testing.expect(std.mem.find(u8, body, old_body) == null);
+    try std.testing.expect(std.mem.find(u8, body, new_body) != null);
+    try std.testing.expect(std.mem.find(u8, body, old_out) == null);
+    try std.testing.expect(std.mem.find(u8, body, new_out) != null);
+    try std.testing.expect(std.mem.find(u8, body, "bytes elided") != null);
 }
 
 test "completions serializes image_url when vision enabled and degrades when disabled" {

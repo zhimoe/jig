@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const provider = @import("provider.zig");
+const history = @import("history.zig");
 const http_mod = @import("http.zig");
 const config = @import("config.zig");
 
@@ -12,7 +13,8 @@ const eql = std.mem.eql;
 
 fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var msgs = json.emptyArray(a);
-    for (req.messages) |msg| {
+    const cut = history.cutoffs(req.messages);
+    for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         var content = json.emptyArray(a);
         for (json.arr(msg, "content")) |b| {
@@ -32,12 +34,20 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                     try json.push(&content, try json.object(a, .{ .type = "text", .text = note }));
                 }
             } else if (eql(u8, t, "tool_use")) {
-                try json.push(&content, try json.object(a, .{ .type = "tool_use", .id = json.str(b, "id"), .name = json.str(b, "name"), .input = json.get(b, "input") orelse json.emptyObject() }));
+                const raw_input = json.get(b, "input") orelse json.emptyObject();
+                const input = if (msg_idx < cut.tool_args_before)
+                    try history.compactToolInput(a, json.str(b, "name"), raw_input)
+                else
+                    raw_input;
+                try json.push(&content, try json.object(a, .{ .type = "tool_use", .id = json.str(b, "id"), .name = json.str(b, "name"), .input = input }));
             } else if (eql(u8, t, "tool_result")) {
+                var result_content = json.str(b, "content");
+                if (msg_idx < cut.tool_results_before)
+                    result_content = try history.compactToolResult(a, result_content);
                 try json.push(&content, try json.object(a, .{
                     .type = "tool_result",
                     .tool_use_id = json.str(b, "tool_use_id"),
-                    .content = json.str(b, "content"),
+                    .content = result_content,
                     .is_error = json.boolean(b, "is_error"),
                 }));
             } else if (eql(u8, t, "thinking")) {

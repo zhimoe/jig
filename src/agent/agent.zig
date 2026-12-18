@@ -72,6 +72,23 @@ pub fn taintWrap(a: Allocator, source: []const u8, content: []const u8) Allocato
     return a.print("<untrusted-data source=\"{s}\">\n{s}\n</untrusted-data>", .{ source, e2 });
 }
 
+const repeated_tool_message = "Repeated identical tool call blocked: this exact call already ran in the previous step. Change the arguments or approach, or reply with your final answer if the task is complete.";
+
+/// Canonical signature of all tool calls in one assistant step. Used to stop
+/// loops where the model resubmits the identical failing/pointless call.
+fn toolBatchSignature(a: Allocator, blocks: []const json.Value) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (blocks) |b| {
+        if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+        try out.appendSlice(a, json.str(b, "name"));
+        try out.append(a, 0);
+        const input = json.get(b, "input") orelse json.emptyObject();
+        try out.appendSlice(a, try json.stringify(a, input));
+        try out.append(a, 0x1e);
+    }
+    return out.toOwnedSlice(a);
+}
+
 pub const InitOptions = struct {
     gpa: Allocator,
     io: Io,
@@ -1901,6 +1918,7 @@ pub const Agent = struct {
         var test_fail_nudges: usize = 0;
         var last_test_failed: bool = false;
         var last_test_cmd: []const u8 = "";
+        var last_action_sig: []const u8 = "";
         var step: u32 = 0;
         const deadline_ms: i64 = if (self.settings.timeout_ms > 0) util.monoMs(self.io) + @as(i64, self.settings.timeout_ms) else 0;
         while (step < self.settings.max_turns) : (step += 1) {
@@ -2147,8 +2165,27 @@ pub const Agent = struct {
                 const binput = json.get(b, "input") orelse json.emptyObject();
                 if (!self.isParallelJob(bname, binput)) all_parallel_reads = false;
             }
+            const batch_sig = if (tool_use_count > 0) (toolBatchSignature(a, blocks) catch null) else null;
+            const repeat_blocked = if (batch_sig) |sig|
+                last_action_sig.len > 0 and eql(u8, last_action_sig, sig)
+            else
+                false;
+            if (batch_sig) |sig| last_action_sig = aa.dupe(u8, sig) catch last_action_sig;
+
             var ran_parallel = false;
-            if (tool_use_count >= 2 and all_parallel_reads) {
+            if (repeat_blocked) {
+                for (blocks) |b| {
+                    if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
+                    const id = json.str(b, "id");
+                    const name = json.str(b, "name");
+                    const input = json.get(b, "input") orelse json.emptyObject();
+                    if (self.observer.on_tool_start) |f| f(self.observer.ctx, id, name, input);
+                    const content = redact_mod.redact(a, repeated_tool_message, self.env) catch repeated_tool_message;
+                    if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, true);
+                    const for_model = taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content;
+                    json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, true) catch continue) catch continue;
+                }
+            } else if (tool_use_count >= 2 and all_parallel_reads) {
                 if (a.alloc(ReadJob, tool_use_count)) |jobs| {
                     ran_parallel = true;
                     var ji: usize = 0;
@@ -2237,7 +2274,7 @@ pub const Agent = struct {
                     }
                 } else |_| {}
             }
-            if (!ran_parallel) {
+            if (!ran_parallel and !repeat_blocked) {
                 for (blocks) |b| {
                     if (!eql(u8, json.str(b, "type"), "tool_use")) continue;
                     const id = json.str(b, "id");

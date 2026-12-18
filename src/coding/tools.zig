@@ -32,7 +32,7 @@ pub const Output = struct {
     }
 };
 
-pub const max_output: usize = 20_000;
+pub const max_output: usize = 16_000;
 pub const read_default_limit: usize = 500;
 const max_read_file: usize = 64 << 20;
 
@@ -51,7 +51,7 @@ pub const Env = struct {
 
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 20 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
+    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 16 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the exact given content. Parent directories are created. Existing line endings and bytes elsewhere are untouched because the whole file is replaced.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true. All bytes outside the replacement are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
     \\{"name":"bash","description":"Run a shell command in the workspace (bash -c). Returns combined stdout/stderr and the exit code. Use it to run tests, builds, git, scripts and searches that need shell tools. Commands time out after timeout_ms (default 120000, max 600000). Use non-interactive flags; stdin is closed. Set run_in_background for servers/watchers: returns an id for bash_output and bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"milliseconds (default 120000, max 600000)"},"run_in_background":{"type":"boolean","description":"start a background job and return its id immediately"}},"required":["command"]}},
@@ -286,10 +286,30 @@ pub const Capture = struct {
     }
 };
 
+/// Strips a leading `cd <workspace> &&` prefix because the shell already
+/// starts in the workspace root. Any other `cd` is left untouched.
+fn stripRedundantCwd(a: Allocator, e: Env, cmd: []const u8) []const u8 {
+    const trimmed = std.mem.trimStart(u8, cmd, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "cd ")) return cmd;
+    const after_cd = trimmed[3..];
+    const sep = std.mem.find(u8, after_cd, " && ") orelse return cmd;
+    var target = std.mem.trim(u8, after_cd[0..sep], " \t");
+    if (target.len >= 2 and ((target[0] == '\'' and target[target.len - 1] == '\'') or (target[0] == '"' and target[target.len - 1] == '"')))
+        target = target[1 .. target.len - 1];
+    if (target.len == 0) return cmd;
+    const target_canon = util.canonicalPath(a, e.io, e.env, e.cwd, target) catch return cmd;
+    const cwd_canon = util.canonicalPath(a, e.io, e.env, e.cwd, ".") catch return cmd;
+    if (!std.mem.eql(u8, target_canon, cwd_canon)) return cmd;
+    const rest = std.mem.trimStart(u8, after_cd[sep + 4 ..], " \t");
+    if (rest.len == 0) return cmd;
+    return rest;
+}
+
 /// Runs a shell command with stdout/stderr captured under a deadline.
 pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
-    const cmd = json.str(input, "command");
-    if (cmd.len == 0) return .{ .content = "command is required", .is_error = true };
+    const raw_cmd = json.str(input, "command");
+    if (raw_cmd.len == 0) return .{ .content = "command is required", .is_error = true };
+    const cmd = stripRedundantCwd(a, e, raw_cmd);
     var timeout_ms: u32 = 120_000;
     const raw_to = json.intOr(input, "timeout_ms", 120_000);
     if (raw_to > 0) timeout_ms = @intCast(@min(raw_to, 600_000));
@@ -363,6 +383,13 @@ pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
         else => -1,
     } else -1;
     const sep = if (text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
+    if (code != 0 and (std.mem.find(u8, text, "Operation not permitted") != null or
+        std.mem.find(u8, text, "Read-only file system") != null or
+        std.mem.find(u8, text, "Permission denied") != null))
+    {
+        const hint = "\n[sandbox hint: writes outside the workspace and $TMPDIR are denied; write scratch files inside the workspace or $TMPDIR]";
+        return .{ .content = a.print("{s}{s}[exit code {d}]{s}", .{ text, sep, code, hint }) catch text, .is_error = true };
+    }
     return .{ .content = a.print("{s}{s}[exit code {d}]", .{ text, sep, code }) catch text, .is_error = code != 0 };
 }
 
@@ -597,4 +624,24 @@ test "update_focus collapses whitespace and rejects empty" {
     try std.testing.expectEqualStrings("Focus set: Reading the parser", out.content);
     const bad = update_focus(a, try json.parse(a, "{\"focus\":\"   \"}"));
     try std.testing.expect(bad.is_error);
+}
+
+test "stripRedundantCwd removes only the workspace cd prefix" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+    const cd = try a.print("cd {s} && ", .{cwd});
+    try std.testing.expectEqualStrings("echo hi && ls", stripRedundantCwd(a, e, try a.print("{s}echo hi && ls", .{cd})));
+    try std.testing.expectEqualStrings("cd /tmp && echo hi", stripRedundantCwd(a, e, "cd /tmp && echo hi"));
+    try std.testing.expectEqualStrings("echo hi", stripRedundantCwd(a, e, "echo hi"));
 }

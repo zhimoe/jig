@@ -51,6 +51,10 @@ pub const Policy = struct {
     write_roots: []const []const u8,
     network: bool = true,
     require: bool = false,
+    /// macOS per-user temp dir where `/usr/bin/mktemp` creates `tmp.*` entries.
+    /// Granted via a narrow Seatbelt regex instead of a full write root so
+    /// sibling directories under the shared temp dir stay protected.
+    mktemp_root: []const u8 = "",
 };
 
 pub fn available() bool {
@@ -89,25 +93,51 @@ fn darwinUserTempDir(a: Allocator, io: Io, env: *const std.process.Environ.Map, 
     return null;
 }
 
+fn pathWithin(child_in: []const u8, parent_in: []const u8) bool {
+    if (child_in.len == 0 or parent_in.len == 0) return false;
+    var child = child_in;
+    while (child.len > 1 and (child[child.len - 1] == '/' or child[child.len - 1] == '\\')) child = child[0 .. child.len - 1];
+    var parent = parent_in;
+    while (parent.len > 1 and (parent[parent.len - 1] == '/' or parent[parent.len - 1] == '\\')) parent = parent[0 .. parent.len - 1];
+    if (!std.mem.startsWith(u8, child, parent)) return false;
+    if (child.len == parent.len) return true;
+    return child[parent.len] == '/' or child[parent.len] == '\\';
+}
+
+/// A temp root that contains (or equals) the workspace must not be added as a
+/// write root: it would re-authorize every sibling of the workspace, allowing
+/// escapes like `../escape.txt` whenever the workspace lives under TMPDIR.
+fn tempRootAllowed(ws: []const u8, root: []const u8) bool {
+    return !pathWithin(ws, root);
+}
+
 /// Wraps `argv` in the sandbox helper for `mode`. On platforms without a
 /// backend the command runs unchanged (use --sandbox require? not offered).
 pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe: []const u8, cwd: []const u8, mode: Mode, net_policy: Net, argv: []const []const u8) Allocator.Error![]const []const u8 {
     if (mode == .off or self_exe.len == 0) return argv;
     var roots: std.ArrayList([]const u8) = .empty;
+    const real_cwd = util.canonicalPath(a, io, env, cwd, cwd) catch cwd;
     // Canonicalize roots: Seatbelt matches resolved paths (/private/var vs /var),
     // and trailing slashes in $TMPDIR break `(subpath ...)`.
     const tmp = util.canonicalPath(a, io, env, cwd, util.tempDir(env)) catch util.tempDir(env);
-    try roots.append(a, tmp);
+    if (tempRootAllowed(real_cwd, tmp)) try roots.append(a, tmp);
+    var mktemp_root: []const u8 = "";
     if (comptime os_tag == .macos) {
         if (darwinUserTempDir(a, io, env, cwd)) |sys_tmp| {
-            var dup = false;
+            // Never add the whole user temp dir as a write root: if the
+            // workspace lives under it, that would re-authorize sibling
+            // directories and allow escapes like `../escape.txt`. Instead
+            // grant only the `tmp.*` entries mktemp creates. When TMPDIR is
+            // already the full temp dir root (workspace elsewhere), the
+            // broad root already covers mktemp and no narrow rule is needed.
+            var sys_is_root = false;
             for (roots.items) |r| {
                 if (std.mem.eql(u8, r, sys_tmp)) {
-                    dup = true;
+                    sys_is_root = true;
                     break;
                 }
             }
-            if (!dup) try roots.append(a, sys_tmp);
+            if (!sys_is_root) mktemp_root = sys_tmp;
         }
     }
     const net = networkEnabled(mode, net_policy);
@@ -115,13 +145,13 @@ pub fn wrap(a: Allocator, io: Io, env: *const std.process.Environ.Map, self_exe:
         .off => return argv,
         .read_only => {},
         .workspace_write => {
-            const real_cwd = util.canonicalPath(a, io, env, cwd, cwd) catch cwd;
             try roots.append(a, real_cwd);
         },
     }
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(a, &.{ self_exe, "__sandbox" });
     for (roots.items) |r| try out.appendSlice(a, &.{ "--write", r });
+    if (mktemp_root.len > 0) try out.appendSlice(a, &.{ "--mktemp", mktemp_root });
     try out.appendSlice(a, &.{ "--net", if (net) "on" else "off", "--" });
     try out.appendSlice(a, argv);
     return out.items;
@@ -140,6 +170,9 @@ pub fn helperMain(a: Allocator, io: Io, args_in: []const []const u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--write")) {
             if (i + 1 < args_in.len) roots.append(a, args_in[i + 1]) catch return 1;
+            i += 2;
+        } else if (std.mem.eql(u8, arg, "--mktemp")) {
+            if (i + 1 < args_in.len) pol.mktemp_root = args_in[i + 1];
             i += 2;
         } else if (std.mem.eql(u8, arg, "--net")) {
             pol.network = i + 1 < args_in.len and std.mem.eql(u8, args_in[i + 1], "on");
@@ -293,6 +326,14 @@ const seatbelt = struct {
         var b: std.ArrayList(u8) = .empty;
         b.appendSlice(a, "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n") catch return "out of memory";
         for (pol.write_roots) |r| b.print(a, "  (subpath \"{s}\")\n", .{r}) catch return "out of memory";
+        if (pol.mktemp_root.len > 0) {
+            b.appendSlice(a, "  (regex #\"^") catch return "out of memory";
+            for (pol.mktemp_root) |ch| {
+                if (std.mem.findScalar(u8, ".^$*+?()[]{}|\\", ch) != null) b.append(a, '\\') catch return "out of memory";
+                b.append(a, ch) catch return "out of memory";
+            }
+            b.appendSlice(a, "/tmp\\.[^/]+(/|$)\")\n") catch return "out of memory";
+        }
         b.appendSlice(a, "  (literal \"/dev/null\") (regex #\"^/dev/tty\") (regex #\"^/dev/fd/\"))\n") catch return "out of memory";
         if (!pol.network) b.appendSlice(a, "(deny network-outbound (remote ip))\n") catch return "out of memory";
         var argv: std.ArrayList([]const u8) = .empty;
@@ -334,12 +375,47 @@ test "sandbox wrap includes workspace and temp roots" {
         }
     }
     try std.testing.expect(saw_ws and saw_tmp);
+    var saw_mktemp = false;
+    var mi: usize = 2;
+    while (mi < argv.len) : (mi += 1) {
+        if (std.mem.eql(u8, argv[mi], "--write") and mi + 1 < argv.len) {
+            mi += 1;
+            if (std.mem.eql(u8, argv[mi], darwinUserTempDir(a, io, &env, ws) orelse "")) {
+                return error.TestUnexpectedResult;
+            }
+        } else if (std.mem.eql(u8, argv[mi], "--mktemp") and mi + 1 < argv.len) {
+            saw_mktemp = true;
+            mi += 1;
+        }
+    }
     if (comptime os_tag == .macos) {
-        try std.testing.expect(writes >= 3);
+        try std.testing.expectEqual(@as(usize, 2), writes);
         try std.testing.expect(darwinUserTempDir(a, io, &env, ws) != null);
+        try std.testing.expect(saw_mktemp);
     } else {
         try std.testing.expectEqual(@as(usize, 2), writes);
+        try std.testing.expect(!saw_mktemp);
     }
+
+    // A temp root that is an ancestor of the workspace must be skipped so
+    // sibling directories (for example `../escape.txt`) stay denied.
+    const ancestor_tmp = try util.join(a, &.{ root, "ancestor" });
+    const nested_ws = try util.join(a, &.{ ancestor_tmp, "ws" });
+    try Io.Dir.cwd().createDirPath(io, nested_ws);
+    var env2 = std.process.Environ.Map.init(a);
+    try env2.put("TMPDIR", ancestor_tmp);
+    const argv2 = try wrap(a, io, &env2, "/bin/true", nested_ws, .workspace_write, .auto, &.{"true"});
+    var ai: usize = 2;
+    while (ai < argv2.len) : (ai += 1) {
+        if (std.mem.eql(u8, argv2[ai], "--write") and ai + 1 < argv2.len) {
+            ai += 1;
+            if (std.mem.eql(u8, argv2[ai], ancestor_tmp)) {
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try std.testing.expect(!tempRootAllowed(nested_ws, ancestor_tmp));
+    try std.testing.expect(tempRootAllowed(nested_ws, ws));
 }
 
 test "sandbox network policy defaults and overrides" {

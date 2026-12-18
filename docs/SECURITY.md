@@ -76,7 +76,7 @@ the tool error and the redacted audit log.
 
 Shell commands run through `jig __sandbox` (the binary re-executed as a helper):
 
-- **macOS**: `/usr/bin/sandbox-exec` with a generated SBPL profile. Writes are denied outside the canonical workspace and temp roots; the roots include `$TMPDIR` and macOS's per-user temp directory from `confstr` (`/usr/bin/mktemp` uses the latter even when `$TMPDIR` is set). Outbound network is denied when the network policy is off.
+- **macOS**: `/usr/bin/sandbox-exec` with a generated SBPL profile. Writes are denied outside the canonical workspace and temp roots. A temp root that contains the workspace is skipped so sibling directories (for example `../escape.txt` when the workspace lives under `TMPDIR`) stay protected. `$TMPDIR` is granted when it is a safe root. For `/usr/bin/mktemp` (which ignores `$TMPDIR` and creates `tmp.*` entries in macOS's per-user temp directory from `confstr`), only those `tmp.*` entries are granted via a narrow Seatbelt regex, never the whole directory. Outbound network is denied when the network policy is off.
 - **Linux**: Landlock ruleset (ABI 1–4) granting write-class rights only beneath the same roots; ABI ≥ 4 denies TCP bind/connect when the network policy is off (older kernels lack network rules).
 - **Windows**: no OS backend yet; sandbox modes fall back to unconfined execution (documented gap).
 

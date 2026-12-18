@@ -356,7 +356,7 @@ pub const Settings = struct {
     timeout_ms: u32 = 0,
     connect_timeout_ms: u32 = 30_000,
     idle_timeout_ms: u32 = 90_000,
-    compact_at_tokens: u32 = 120_000,
+    compact_at_tokens: u32 = 80_000,
     hook_allow_project: bool = false,
     /// Skip loading JS/TS plugins from `<agent_dir>/plugins`.
     no_plugins: bool = false,
