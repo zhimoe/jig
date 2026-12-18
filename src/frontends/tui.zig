@@ -92,6 +92,13 @@ const Block = struct {
     done: bool = true,
     started_ms: i64 = 0,
     duration_ms: i64 = 0,
+    act_searches: u32 = 0,
+    act_reads: u32 = 0,
+    act_listings: u32 = 0,
+    act_shell: u32 = 0,
+    act_edits: u32 = 0,
+    act_other: u32 = 0,
+    act_failed: u32 = 0,
 };
 
 const BannerInfo = struct {
@@ -143,6 +150,8 @@ const State = struct {
     cost: f64 = 0,
     stream_idx: ?usize = null,
     stream_kind: ?BlockKind = null,
+    /// Thinking block that subsequent tool activity is attributed to.
+    thought_idx: ?usize = null,
     turn_started_ms: i64 = 0,
     final_stop: []u8 = &.{},
 
@@ -172,6 +181,7 @@ const State = struct {
         self.clearChecklistLocked();
         self.stream_idx = null;
         self.stream_kind = null;
+        self.thought_idx = null;
         self.active_tool_len = 0;
         self.unlock();
         self.bump();
@@ -226,8 +236,56 @@ const State = struct {
         self.addBlockLocked(kind, title, text, kind == .err);
         self.stream_idx = null;
         self.stream_kind = null;
+        self.thought_idx = null;
         self.unlock();
         self.bump();
+    }
+
+    /// Appends a completed historical block (used when restoring a session).
+    fn addHistoryBlock(self: *State, kind: BlockKind, title: []const u8, text: []const u8) ?usize {
+        self.lock();
+        self.finishOpenThinkingLocked();
+        var b: Block = .{ .kind = kind, .done = true };
+        if (title.len > 0) b.title = self.gpa.dupe(u8, title) catch &.{};
+        if (text.len > 0) b.text.appendSlice(self.gpa, text) catch {};
+        self.blocks.append(self.gpa, b) catch {
+            self.freeBlock(&b);
+            self.unlock();
+            return null;
+        };
+        const idx = self.blocks.items.len - 1;
+        self.thought_idx = null;
+        self.unlock();
+        self.bump();
+        return idx;
+    }
+
+    fn addToolActivityToLocked(self: *State, think_idx: ?usize, name: []const u8) void {
+        const idx = think_idx orelse return;
+        if (idx >= self.blocks.items.len or isChecklistTool(name)) return;
+        const b = &self.blocks.items[idx];
+        if (b.kind != .thinking) return;
+        if (std.mem.eql(u8, name, "read")) {
+            b.act_reads += 1;
+        } else if (std.mem.eql(u8, name, "grep")) {
+            b.act_searches += 1;
+        } else if (std.mem.eql(u8, name, "glob")) {
+            b.act_listings += 1;
+        } else if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "bash_output") or std.mem.eql(u8, name, "bash_kill")) {
+            b.act_shell += 1;
+        } else if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) {
+            b.act_edits += 1;
+        } else {
+            b.act_other += 1;
+        }
+    }
+
+    fn addToolFailureToLocked(self: *State, think_idx: ?usize) void {
+        const idx = think_idx orelse return;
+        if (idx >= self.blocks.items.len) return;
+        const b = &self.blocks.items[idx];
+        if (b.kind != .thinking) return;
+        b.act_failed += 1;
     }
 
     fn appendStream(self: *State, kind: BlockKind, s: []const u8) void {
@@ -239,6 +297,7 @@ const State = struct {
             self.addBlockLocked(kind, "", "", false);
             self.stream_idx = if (self.blocks.items.len > 0) self.blocks.items.len - 1 else null;
             self.stream_kind = kind;
+            if (kind == .thinking) self.thought_idx = self.stream_idx;
             if (self.stream_idx) |idx| {
                 self.blocks.items[idx].done = false;
                 self.blocks.items[idx].started_ms = now;
@@ -288,6 +347,7 @@ const State = struct {
 
         self.lock();
         self.finishOpenThinkingLocked();
+        self.addToolActivityToLocked(self.thought_idx, name);
         var b: Block = .{
             .kind = .tool,
             .done = false,
@@ -332,6 +392,7 @@ const State = struct {
         const now = util.monoMs(self.io);
 
         self.lock();
+        if (is_error) self.addToolFailureToLocked(self.thought_idx);
         var matched: ?*Block = null;
         var idx = self.blocks.items.len;
         while (idx > 0) {
@@ -1175,8 +1236,20 @@ const App = struct {
     fn rebuildFromMessages(self: *App) void {
         self.state.clearBlocks();
         if (self.session) |s| {
+            var last_thinking_idx: ?usize = null;
             for (s.messages.items) |m| {
                 const role = json.str(m, "role");
+                const is_assistant = role.len > 0 and std.mem.eql(u8, role, "assistant");
+                if (is_assistant) {
+                    var msg_has_thinking = false;
+                    for (json.arr(m, "content")) |b| {
+                        if (std.mem.eql(u8, json.str(b, "type"), "thinking")) {
+                            msg_has_thinking = true;
+                            break;
+                        }
+                    }
+                    if (!msg_has_thinking) last_thinking_idx = null;
+                }
                 var tmp: std.heap.ArenaAllocator = .init(self.gpa);
                 defer tmp.deinit();
                 const a = tmp.allocator();
@@ -1185,12 +1258,14 @@ const App = struct {
                     if (std.mem.eql(u8, t, "text")) {
                         const txt = json.str(b, "text");
                         if (role.len > 0 and std.mem.eql(u8, role, "user")) {
-                            self.state.addBlock(.user, "", txt);
+                            _ = self.state.addHistoryBlock(.user, "", txt);
                         } else {
-                            self.state.addBlock(.assistant, "", txt);
+                            _ = self.state.addHistoryBlock(.assistant, "", txt);
                         }
                     } else if (std.mem.eql(u8, t, "thinking")) {
-                        self.state.addBlock(.thinking, "", json.str(b, "thinking"));
+                        if (self.state.addHistoryBlock(.thinking, "", json.str(b, "thinking"))) |idx| {
+                            last_thinking_idx = idx;
+                        }
                     } else if (std.mem.eql(u8, t, "tool_use")) {
                         const name = json.str(b, "name");
                         const id = json.str(b, "id");
@@ -1203,7 +1278,12 @@ const App = struct {
                         if (id.len > 0) tb.tool_id = self.gpa.dupe(u8, id) catch &.{};
                         if (summary.len > 0) tb.summary = self.gpa.dupe(u8, summary) catch &.{};
                         if (diff.len > 0) tb.diff_preview = self.gpa.dupe(u8, diff) catch &.{};
-                        self.state.blocks.append(self.gpa, tb) catch self.state.freeBlock(&tb);
+                        self.state.blocks.append(self.gpa, tb) catch {
+                            self.state.freeBlock(&tb);
+                            self.state.unlock();
+                            continue;
+                        };
+                        self.state.addToolActivityToLocked(last_thinking_idx, name);
                         self.state.unlock();
                     } else if (std.mem.eql(u8, t, "tool_result")) {
                         const id = json.str(b, "tool_use_id");
@@ -1223,6 +1303,7 @@ const App = struct {
                         if (matched) |tb| {
                             tb.is_error = is_err;
                             tb.text.appendSlice(self.gpa, util.cutUtf8(content, 6000)) catch {};
+                            if (is_err) self.state.addToolFailureToLocked(last_thinking_idx);
                         }
                         self.state.unlock();
                     }
@@ -3068,6 +3149,296 @@ fn appendUserLines(a: Allocator, out: *std.ArrayList([]const u8), raw_text: []co
     try out.append(a, "");
 }
 
+const ToolCategory = enum { other, explore, command, edit };
+
+fn toolCategoryOf(name: []const u8) ToolCategory {
+    if (std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "glob")) return .explore;
+    if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "bash_output") or std.mem.eql(u8, name, "bash_kill")) return .command;
+    if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) return .edit;
+    return .other;
+}
+
+fn isGroupableTool(b: *const Block) bool {
+    return b.kind == .tool and !b.is_error and toolCategoryOf(b.title) != .other;
+}
+
+fn toolFileKey(summary: []const u8) []const u8 {
+    var s = summary;
+    if (std.mem.find(u8, s, " (L")) |i| s = s[0..i];
+    if (std.mem.findScalarLast(u8, s, '/')) |i| {
+        if (i + 1 < s.len) s = s[i + 1 ..];
+    }
+    if (std.mem.findScalarLast(u8, s, '\\')) |i| {
+        if (i + 1 < s.len) s = s[i + 1 ..];
+    }
+    return std.mem.trim(u8, s, " \t");
+}
+
+fn appendActivityPhrase(a: Allocator, out: *std.ArrayList(u8), label: []const u8, n: u32, singular: []const u8, plural: []const u8) !void {
+    if (n == 0) return;
+    if (out.items.len > 0) try out.appendSlice(a, ", ");
+    try out.print(a, "{s}{d} {s}", .{ label, n, if (n == 1) singular else plural });
+}
+
+fn blockActivitySummary(a: Allocator, b: *const Block) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try appendActivityPhrase(a, &out, "searched for ", b.act_searches, "pattern", "patterns");
+    try appendActivityPhrase(a, &out, "read ", b.act_reads, "file", "files");
+    try appendActivityPhrase(a, &out, "listed ", b.act_listings, "directory", "directories");
+    try appendActivityPhrase(a, &out, "ran ", b.act_shell, "shell command", "shell commands");
+    try appendActivityPhrase(a, &out, "edited ", b.act_edits, "file", "files");
+    try appendActivityPhrase(a, &out, "ran ", b.act_other, "other tool", "other tools");
+    if (b.act_failed > 0) {
+        if (out.items.len > 0) try out.appendSlice(a, " · ");
+        try out.print(a, "{d} failed", .{b.act_failed});
+    }
+    return out.items;
+}
+
+fn thoughtPreviewLine(a: Allocator, raw: []const u8) []const u8 {
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return "";
+    var tail = text;
+    if (text.len > 600) {
+        var start = text.len - 600;
+        while (start < text.len and util.isContinuation(text[start])) start += 1;
+        tail = text[start..];
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var pending_space = false;
+    var lit = std.mem.splitScalar(u8, tail, '\n');
+    while (lit.next()) |raw_line| {
+        const clean = md.sanitizeLine(a, std.mem.trimEnd(u8, raw_line, "\r")) catch raw_line;
+        for (clean) |ch| {
+            if (ch == '\r' or ch == '\t' or ch == ' ') {
+                if (out.items.len > 0) pending_space = true;
+                continue;
+            }
+            if (pending_space) {
+                out.append(a, ' ') catch return "";
+                pending_space = false;
+            }
+            out.append(a, ch) catch return "";
+        }
+        if (out.items.len > 0) pending_space = true;
+    }
+    if (out.items.len == 0) return "";
+    return fitLine(a, out.items, 160) catch out.items;
+}
+
+fn appendGroupCount(a: Allocator, out: *std.ArrayList(u8), n: usize, singular: []const u8, plural: []const u8) !void {
+    if (n == 0) return;
+    if (out.items.len > 0) try out.appendSlice(a, ", ");
+    try out.print(a, "{d} {s}", .{ n, if (n == 1) singular else plural });
+}
+
+fn groupAddFile(a: Allocator, files: *std.ArrayList([]const u8), raw: []const u8) void {
+    const key = toolFileKey(raw);
+    if (key.len == 0) return;
+    for (files.items) |f| {
+        if (std.mem.eql(u8, f, key)) return;
+    }
+    files.append(a, key) catch {};
+}
+
+fn groupAddPreview(a: Allocator, previews: *std.ArrayList([]const u8), raw: []const u8) void {
+    if (previews.items.len >= 2) return;
+    const line = util.firstLine(std.mem.trim(u8, raw, " \t\r\n"), 120);
+    if (line.len == 0) return;
+    const clean = md.sanitizeLine(a, line) catch line;
+    const fit = fitLine(a, clean, 44) catch clean;
+    for (previews.items) |pr| {
+        if (std.mem.eql(u8, pr, fit)) return;
+    }
+    previews.append(a, fit) catch {};
+}
+
+fn appendToolGroupItemLines(a: Allocator, out: *std.ArrayList([]const u8), blk: *const Block, cols: usize, color: bool, frame: u32) !void {
+    const icon = if (!blk.done)
+        cwrap(a, color, theme.sgr.accent_bold, spinner_frames[frame % spinner_frames.len])
+    else if (blk.is_error)
+        cwrap(a, color, theme.sgr.danger_bold, "✗")
+    else
+        cwrap(a, color, theme.sgr.success_plain, "✓");
+    const name = displayToolName(blk.title);
+    var row: std.ArrayList(u8) = .empty;
+    try row.appendSlice(a, "    ");
+    try row.appendSlice(a, icon);
+    try row.appendSlice(a, " ");
+    try row.appendSlice(a, cwrap(a, color, theme.sgr.text_bold, name));
+    const clean_summary = md.sanitizeLine(a, blk.summary) catch blk.summary;
+    if (clean_summary.len > 0) {
+        const room = cols -| (visibleWidth(row.items) + 14);
+        const fit = fitLine(a, clean_summary, @max(room, 12)) catch clean_summary;
+        const styled_sum = a.print(" · {s}", .{fit}) catch fit;
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.muted, styled_sum));
+    }
+    if (blk.done and blk.duration_ms > 0) {
+        var dbuf: [32]u8 = undefined;
+        const dur = util.humanDuration(&dbuf, blk.duration_ms);
+        const dtext = a.print(" ({s})", .{dur}) catch "";
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, dtext));
+    }
+    try out.append(a, truncateVisible(a, row.items, cols) catch row.items);
+
+    if (!blk.done) return;
+    const rail = try a.print("      {s} ", .{cwrap(a, color, theme.sgr.rail, "│")});
+    const body_w = cols -| 8;
+    if (blk.diff_preview.len > 0) {
+        var dit = std.mem.splitScalar(u8, blk.diff_preview, '\n');
+        while (dit.next()) |raw_d| {
+            const dline = md.sanitizeLine(a, raw_d) catch raw_d;
+            const fitted = fitLine(a, dline, @max(body_w, 12)) catch dline;
+            const dstyle = if (std.mem.startsWith(u8, fitted, "+ "))
+                theme.sgr.diff_add
+            else if (std.mem.startsWith(u8, fitted, "- "))
+                theme.sgr.diff_del
+            else
+                theme.sgr.dim_text;
+            try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, dstyle, fitted) }));
+        }
+    }
+    const body = std.mem.trim(u8, blk.text.items, "\r\n");
+    if (body.len > 0) {
+        const clean_body = try sanitizeMultiline(a, body);
+        var wrapped: std.ArrayList([]const u8) = .empty;
+        try pushWrappedAnsi(a, &wrapped, clean_body, @max(body_w, 12), "", "", "");
+        const show_n = @min(wrapped.items.len, 24);
+        for (wrapped.items[0..show_n]) |ln| {
+            const lstyle = if (blk.is_error)
+                theme.sgr.danger
+            else if (std.mem.startsWith(u8, ln, "+") and !std.mem.startsWith(u8, ln, "+++"))
+                theme.sgr.diff_add
+            else if (std.mem.startsWith(u8, ln, "-") and !std.mem.startsWith(u8, ln, "---"))
+                theme.sgr.diff_del
+            else
+                theme.sgr.dim_text;
+            try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, lstyle, ln) }));
+        }
+        if (wrapped.items.len > show_n) {
+            const more = try a.print("+{d} more lines · Ctrl+O to collapse", .{wrapped.items.len - show_n});
+            try out.append(a, try a.print("      {s} {s}", .{
+                cwrap(a, color, theme.sgr.accent2, "▸"),
+                cwrap(a, color, theme.sgr.dim_text, more),
+            }));
+        }
+    }
+}
+
+fn appendToolGroupLines(a: Allocator, out: *std.ArrayList([]const u8), blocks: []const Block, cat: ToolCategory, cols: usize, color: bool, expanded: bool, frame: u32) !void {
+    if (blocks.len == 0) return;
+    var any_running = false;
+    var any_expandable = false;
+    var total_dur: i64 = 0;
+    var files: std.ArrayList([]const u8) = .empty;
+    var previews: std.ArrayList([]const u8) = .empty;
+    var unknown_files: usize = 0;
+    var searches: usize = 0;
+    var listings: usize = 0;
+    var commands: usize = 0;
+    for (blocks) |*blk| {
+        if (!blk.done) any_running = true;
+        if (blk.done and blk.duration_ms > 0) total_dur += blk.duration_ms;
+        if (blk.text.items.len > 0 or blk.diff_preview.len > 0) any_expandable = true;
+        if (std.mem.eql(u8, blk.title, "read") or std.mem.eql(u8, blk.title, "write") or std.mem.eql(u8, blk.title, "edit")) {
+            const key = toolFileKey(blk.summary);
+            if (key.len > 0) {
+                groupAddFile(a, &files, blk.summary);
+                groupAddPreview(a, &previews, key);
+            } else {
+                unknown_files += 1;
+            }
+        } else if (std.mem.eql(u8, blk.title, "grep")) {
+            searches += 1;
+            groupAddPreview(a, &previews, blk.summary);
+        } else if (std.mem.eql(u8, blk.title, "glob")) {
+            listings += 1;
+            groupAddPreview(a, &previews, blk.summary);
+        } else if (toolCategoryOf(blk.title) == .command) {
+            commands += 1;
+            groupAddPreview(a, &previews, blk.summary);
+        }
+    }
+
+    var row: std.ArrayList(u8) = .empty;
+    try row.appendSlice(a, "  ");
+    if (any_running) {
+        const sp = spinner_frames[frame % spinner_frames.len];
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.accent_bold, sp));
+        try row.appendSlice(a, " ");
+        const label: []const u8 = switch (cat) {
+            .explore => "Exploring…",
+            .command => "Running command…",
+            .edit => "Editing files…",
+            .other => "Running tool…",
+        };
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.text_bold, label));
+        var running_summary: []const u8 = "";
+        for (blocks) |*blk| {
+            if (!blk.done and blk.summary.len > 0) {
+                running_summary = blk.summary;
+                break;
+            }
+        }
+        if (running_summary.len > 0) {
+            const clean = md.sanitizeLine(a, running_summary) catch running_summary;
+            const fit = fitLine(a, clean, 48) catch clean;
+            const ptext = a.print("({s})", .{fit}) catch fit;
+            row.print(a, " {s}", .{cwrap(a, color, theme.sgr.muted, ptext)}) catch {};
+        }
+    } else {
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.success_plain, "✓"));
+        try row.appendSlice(a, " ");
+        var parts: std.ArrayList(u8) = .empty;
+        if (cat == .command) {
+            try appendGroupCount(a, &parts, commands, "command", "commands");
+        } else {
+            try appendGroupCount(a, &parts, files.items.len + unknown_files, "file", "files");
+            try appendGroupCount(a, &parts, searches, "search", "searches");
+            try appendGroupCount(a, &parts, listings, "listing", "listings");
+        }
+        const label: []const u8 = switch (cat) {
+            .explore => "Explored",
+            .command => "Ran",
+            .edit => "Edited",
+            .other => "Ran",
+        };
+        try row.appendSlice(a, cwrap(a, color, theme.sgr.text_bold, label));
+        if (parts.items.len > 0) {
+            try row.appendSlice(a, " ");
+            try row.appendSlice(a, cwrap(a, color, theme.sgr.text, parts.items));
+        }
+        if (previews.items.len > 0) {
+            const joined = try std.mem.join(a, ", ", previews.items);
+            const ptext = try a.print("({s})", .{joined});
+            try row.appendSlice(a, " ");
+            try row.appendSlice(a, cwrap(a, color, theme.sgr.muted, ptext));
+        }
+        if (total_dur > 0) {
+            var dbuf: [32]u8 = undefined;
+            const dur_str = util.humanDuration(&dbuf, total_dur);
+            const dtext = try a.print(" · {s}", .{dur_str});
+            try row.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, dtext));
+        }
+    }
+    if (any_expandable) {
+        const hint_text = if (expanded) " · Ctrl+O to collapse" else " · Ctrl+O to expand";
+        const hint_styled = cwrap(a, color, theme.sgr.dim_text, hint_text);
+        const hint_w = visibleWidth(hint_styled);
+        if (cols > hint_w + 8) {
+            const body_fit = truncateVisible(a, row.items, cols - hint_w) catch row.items;
+            try out.append(a, try a.print("{s}{s}", .{ body_fit, hint_styled }));
+        } else {
+            try out.append(a, truncateVisible(a, row.items, cols) catch row.items);
+        }
+    } else {
+        try out.append(a, truncateVisible(a, row.items, cols) catch row.items);
+    }
+    if (expanded) {
+        for (blocks) |*blk| try appendToolGroupItemLines(a, out, blk, cols, color, frame);
+    }
+}
+
 fn appendThinkingLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Block, cols: usize, color: bool, expanded: bool, frame: u32) !void {
     const text = std.mem.trim(u8, b.text.items, " \t\r\n");
     if (text.len == 0) return;
@@ -3078,25 +3449,43 @@ fn appendThinkingLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const 
         try a.print(" for {s}", .{util.humanDuration(&dbuf, b.duration_ms)})
     else
         "";
+    const activity = try blockActivitySummary(a, b);
+    const summary_label = if (activity.len > 0)
+        try a.print("Thought{s}, {s}", .{ dur_part, activity })
+    else
+        try a.print("Thought{s} ({d} {s})", .{ dur_part, line_count, if (line_count == 1) "line" else "lines" });
 
     if (b.done and !expanded) {
-        const summary = try a.print("  {s} {s}{s}", .{
-            cwrap(a, color, theme.sgr.accent2, "▸"),
-            cwrap(a, color, theme.sgr.thinking, try a.print("Thought{s} ({d} {s})", .{ dur_part, line_count, if (line_count == 1) "line" else "lines" })),
-            cwrap(a, color, theme.sgr.dim_text, " · Ctrl+O to expand"),
-        });
-        try out.append(a, summary);
-        try out.append(a, "");
+        var line: std.ArrayList(u8) = .empty;
+        try line.appendSlice(a, "  ");
+        try line.appendSlice(a, cwrap(a, color, theme.sgr.accent2, "▸"));
+        try line.appendSlice(a, " ");
+        try line.appendSlice(a, cwrap(a, color, theme.sgr.thinking, summary_label));
+        const hint_styled = cwrap(a, color, theme.sgr.dim_text, " · Ctrl+O to expand");
+        const preview = thoughtPreviewLine(a, text);
+        if (preview.len > 0) {
+            const fixed_w = visibleWidth(line.items) + visibleWidth(hint_styled);
+            if (cols > fixed_w + 18) {
+                const room = cols - fixed_w - 5;
+                const preview_fit = fitLine(a, preview, room) catch preview;
+                if (preview_fit.len > 0) {
+                    try line.appendSlice(a, cwrap(a, color, theme.sgr.dim_text, " · "));
+                    try line.appendSlice(a, cwrap(a, color, theme.sgr.muted, preview_fit));
+                }
+            }
+        }
+        try line.appendSlice(a, hint_styled);
+        try out.append(a, truncateVisible(a, line.items, cols) catch line.items);
         return;
     }
 
     if (b.done) {
         const head = try a.print("  {s} {s}{s}", .{
             cwrap(a, color, theme.sgr.accent2, "▾"),
-            cwrap(a, color, theme.sgr.thinking, try a.print("Thought{s} ({d} {s})", .{ dur_part, line_count, if (line_count == 1) "line" else "lines" })),
+            cwrap(a, color, theme.sgr.thinking, summary_label),
             cwrap(a, color, theme.sgr.dim_text, " · Ctrl+O to collapse"),
         });
-        try out.append(a, head);
+        try out.append(a, truncateVisible(a, head, cols) catch head);
     } else {
         const sp = spinner_frames[frame % spinner_frames.len];
         const head = try a.print("  {s} {s}", .{
@@ -3122,7 +3511,6 @@ fn appendThinkingLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const 
     for (wrapped.items[start_idx..]) |ln| {
         try out.append(a, try a.print("{s}{s}", .{ rail, cwrap(a, color, theme.sgr.thinking, ln) }));
     }
-    try out.append(a, "");
 }
 
 fn appendToolLines(a: Allocator, out: *std.ArrayList([]const u8), b: *const Block, cols: usize, color: bool, expanded: bool, frame: u32) !void {
@@ -3519,17 +3907,37 @@ fn render(app: *App, frame: u32) void {
         }
     }
 
-    for (app.state.blocks.items) |*b| {
+    var bi: usize = 0;
+    const blocks = app.state.blocks.items;
+    while (bi < blocks.len) {
+        const b = &blocks[bi];
+        if (b.kind == .tool and isGroupableTool(b)) {
+            const cat = toolCategoryOf(b.title);
+            var gend = bi + 1;
+            while (gend < blocks.len and blocks[gend].kind == .tool and isGroupableTool(&blocks[gend]) and toolCategoryOf(blocks[gend].title) == cat) gend += 1;
+            appendToolGroupLines(a, &lines, blocks[bi..gend], cat, cols, app.use_color, app.show_details, frame) catch {};
+            bi = gend;
+            const next_activity = bi < blocks.len and (blocks[bi].kind == .thinking or blocks[bi].kind == .tool);
+            if (!next_activity) lines.append(a, "") catch {};
+            continue;
+        }
         switch (b.kind) {
             .banner => appendBannerLines(a, &lines, app.banner_info, cols, app.use_color) catch {},
             .user => appendUserLines(a, &lines, b.text.items, cols, app.use_color) catch {},
-            .thinking => appendThinkingLines(a, &lines, b, cols, app.use_color, app.show_details, frame) catch {},
+            .thinking => {
+                appendThinkingLines(a, &lines, b, cols, app.use_color, app.show_details, frame) catch {};
+                if (std.mem.trim(u8, b.text.items, " \t\r\n").len > 0) {
+                    const next_activity = bi + 1 < blocks.len and (blocks[bi + 1].kind == .thinking or blocks[bi + 1].kind == .tool);
+                    if (!next_activity) lines.append(a, "") catch {};
+                }
+            },
             .tool => appendToolLines(a, &lines, b, cols, app.use_color, app.show_details, frame) catch {},
             .assistant => appendAssistantLines(a, &lines, b.text.items, cols, app.use_color) catch {},
             .info => appendInfoLines(a, &lines, b, cols, app.use_color) catch {},
             .err => appendErrLines(a, &lines, b.text.items, cols, app.use_color) catch {},
             .status => appendStatusLines(a, &lines, b.text.items, cols, app.use_color) catch {},
         }
+        bi += 1;
     }
     app.state.unlock();
 
@@ -4432,7 +4840,7 @@ test "thinking block collapses and expands with Agy disclosure arrows" {
     const cstr = try std.mem.join(a, "\n", collapsed.items);
     try std.testing.expect(std.mem.find(u8, cstr, "▸ Thought") != null);
     try std.testing.expect(std.mem.find(u8, cstr, "Ctrl+O to expand") != null);
-    try std.testing.expect(std.mem.find(u8, cstr, "step two") == null);
+    try std.testing.expect(std.mem.find(u8, cstr, "step one step two step three") != null);
 
     var expanded: std.ArrayList([]const u8) = .empty;
     try appendThinkingLines(a, &expanded, &b, 90, false, true, 0);
@@ -4445,6 +4853,175 @@ test "thinking block collapses and expands with Agy disclosure arrows" {
     try appendThinkingLines(a, &streaming, &b, 90, false, false, 0);
     const sstr = try std.mem.join(a, "\n", streaming.items);
     try std.testing.expect(std.mem.find(u8, sstr, "⣟ Thinking…") != null);
+}
+
+test "thinking summary merges tool activity and preview like Agy" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: Block = .{
+        .kind = .thinking,
+        .done = true,
+        .duration_ms = 12_000,
+        .act_searches = 1,
+        .act_reads = 1,
+        .act_shell = 1,
+        .act_failed = 1,
+    };
+    try b.text.appendSlice(a, "Let me inspect main.go before editing.\nSecond line.");
+
+    var collapsed: std.ArrayList([]const u8) = .empty;
+    try appendThinkingLines(a, &collapsed, &b, 140, false, false, 0);
+    const cstr = try std.mem.join(a, "\n", collapsed.items);
+    try std.testing.expect(std.mem.find(u8, cstr, "Thought for 12s, searched for 1 pattern, read 1 file, ran 1 shell command · 1 failed") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "Let me inspect main.go") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "Ctrl+O to expand") != null);
+
+    var expanded: std.ArrayList([]const u8) = .empty;
+    try appendThinkingLines(a, &expanded, &b, 140, false, true, 0);
+    const estr = try std.mem.join(a, "\n", expanded.items);
+    try std.testing.expect(std.mem.find(u8, estr, "▾ Thought for 12s, searched for 1 pattern, read 1 file, ran 1 shell command · 1 failed") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "Ctrl+O to collapse") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "step") == null);
+    try std.testing.expect(std.mem.find(u8, estr, "Second line.") != null);
+}
+
+test "consecutive tools render as compact grouped activity rows" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var r1: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "read"),
+        .summary = try a.dupe(u8, "a.go"),
+        .duration_ms = 12,
+    };
+    try r1.text.appendSlice(a, "package a");
+    var r2: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "read"),
+        .summary = try a.dupe(u8, "b.go"),
+        .duration_ms = 8,
+    };
+    try r2.text.appendSlice(a, "package b");
+    var g1: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "grep"),
+        .summary = try a.dupe(u8, "\"foo\" in ."),
+        .duration_ms = 5,
+    };
+    try g1.text.appendSlice(a, "a.go:1:foo");
+    const group = [_]Block{ r1, r2, g1 };
+
+    var collapsed: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &collapsed, &group, .explore, 120, false, false, 0);
+    const cstr = try std.mem.join(a, "\n", collapsed.items);
+    try std.testing.expect(std.mem.find(u8, cstr, "Explored 2 files, 1 search") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "(a.go, b.go)") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "25ms") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "Ctrl+O to expand") != null);
+    try std.testing.expect(std.mem.find(u8, cstr, "package a") == null);
+    try std.testing.expect(std.mem.find(u8, cstr, "a.go:1:foo") == null);
+    try std.testing.expect(std.mem.find(u8, cstr, "Read") == null);
+
+    var expanded: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &expanded, &group, .explore, 120, false, true, 0);
+    const estr = try std.mem.join(a, "\n", expanded.items);
+    try std.testing.expect(std.mem.find(u8, estr, "Explored 2 files, 1 search") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "Ctrl+O to collapse") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "Read") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "Grep") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "package a") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "package b") != null);
+    try std.testing.expect(std.mem.find(u8, estr, "a.go:1:foo") != null);
+}
+
+test "command and edit tool groups summarize and expand" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cmd: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "bash"),
+        .summary = try a.dupe(u8, "go test ./..."),
+        .duration_ms = 30,
+    };
+    try cmd.text.appendSlice(a, "ok example");
+    const cmds = [_]Block{cmd};
+    var lines: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &lines, &cmds, .command, 120, false, false, 0);
+    const joined = try std.mem.join(a, "\n", lines.items);
+    try std.testing.expect(std.mem.find(u8, joined, "Ran 1 command") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "go test ./...") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "30ms") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "ok example") == null);
+
+    const edit: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "edit"),
+        .summary = try a.dupe(u8, "src/main.zig"),
+        .diff_preview = try a.dupe(u8, "- old\n+ new"),
+        .duration_ms = 7,
+    };
+    const edits = [_]Block{edit};
+    var elines: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &elines, &edits, .edit, 120, false, false, 0);
+    const ejoined = try std.mem.join(a, "\n", elines.items);
+    try std.testing.expect(std.mem.find(u8, ejoined, "Edited 1 file") != null);
+    try std.testing.expect(std.mem.find(u8, ejoined, "(main.zig)") != null);
+    try std.testing.expect(std.mem.find(u8, ejoined, "Ctrl+O to expand") != null);
+
+    var eexpanded: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &eexpanded, &edits, .edit, 120, false, true, 0);
+    const exp_joined = try std.mem.join(a, "\n", eexpanded.items);
+    try std.testing.expect(std.mem.find(u8, exp_joined, "Ctrl+O to collapse") != null);
+    try std.testing.expect(std.mem.find(u8, exp_joined, "- old") != null);
+    try std.testing.expect(std.mem.find(u8, exp_joined, "+ new") != null);
+
+    const running: Block = .{
+        .kind = .tool,
+        .title = try a.dupe(u8, "bash"),
+        .summary = try a.dupe(u8, "sleep 1"),
+        .done = false,
+    };
+    const rblocks = [_]Block{running};
+    var rlines: std.ArrayList([]const u8) = .empty;
+    try appendToolGroupLines(a, &rlines, &rblocks, .command, 120, false, false, 0);
+    const rjoined = try std.mem.join(a, "\n", rlines.items);
+    try std.testing.expect(std.mem.find(u8, rjoined, "Running command…") != null);
+    try std.testing.expect(std.mem.find(u8, rjoined, "sleep 1") != null);
+}
+
+test "live tool activity attaches to the preceding thinking block" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: State = .{ .gpa = gpa, .io = threaded.io() };
+    defer st.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(gpa);
+    defer tmp.deinit();
+    const ta = tmp.allocator();
+
+    State.thinkingRune(&st, "check files");
+    State.toolStart(&st, "c1", "read", try json.object(ta, .{ .path = "a.go" }));
+    State.toolStart(&st, "c2", "grep", try json.object(ta, .{ .pattern = "main" }));
+    State.toolStart(&st, "c3", "bash", try json.object(ta, .{ .command = "ls" }));
+    State.toolEnd(&st, "c1", "read", "package a", false);
+    State.toolEnd(&st, "c2", "grep", "missing", true);
+    State.toolEnd(&st, "c3", "bash", "ok", false);
+
+    try std.testing.expectEqual(@as(usize, 4), st.blocks.items.len);
+    const think = &st.blocks.items[0];
+    try std.testing.expect(think.done);
+    try std.testing.expectEqual(@as(u32, 1), think.act_reads);
+    try std.testing.expectEqual(@as(u32, 1), think.act_searches);
+    try std.testing.expectEqual(@as(u32, 1), think.act_shell);
+    try std.testing.expectEqual(@as(u32, 1), think.act_failed);
+
+    st.addBlock(.user, "", "next");
+    try std.testing.expect(st.thought_idx == null);
 }
 
 test "assistant lines render markdown without raw markers" {

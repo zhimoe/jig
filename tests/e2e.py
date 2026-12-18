@@ -3667,6 +3667,117 @@ def test_tui_login_logout(tmp: Path, base: str, env: dict):
     print("PASS TUI /login and /logout (hidden key input, live agent update, provider switch + session persistence, pickers)")
 
 
+def test_tui_history_compact(tmp: Path, base: str, env: dict):
+    w = tmp / "work_history_compact"; w.mkdir()
+    ad = tmp / "agent_history_compact"; ad.mkdir()
+    sdir = ad / "sessions"; sdir.mkdir()
+    (ad / "config.json").write_text(json.dumps({
+        "provider": "deepseek", "model": "deepseek/mock-model", "base_url": base,
+        "api_key": "test-key", "effort": "high",
+    }))
+    sid = "s_history_compact"
+    session = {
+        "version": 1, "id": sid, "title": "history", "cwd": str(w),
+        "provider": "deepseek", "model": "mock-model",
+        "settings": {"effort": "high", "mode": "auto", "goal": ""},
+        "created_ns": 1, "updated_ns": 1,
+        "messages": [
+            {"id": "m1", "role": "user", "content": [{"type": "text", "text": "inspect the code"}]},
+            {"id": "m2", "role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Let me inspect main.go before editing.\nThe entry point is small."},
+                {"type": "tool_use", "id": "c1", "name": "read", "input": {"path": "main.go"}},
+                {"type": "tool_use", "id": "c2", "name": "grep", "input": {"pattern": "main", "path": "."}},
+                {"type": "tool_use", "id": "c3", "name": "bash", "input": {"command": "go test ./..."}},
+            ]},
+            {"id": "m3", "role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": "package main\nfunc main() {}", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "c2", "content": "main.go:1: package main", "is_error": False},
+                {"type": "tool_result", "tool_use_id": "c3", "content": "ok example", "is_error": False},
+            ]},
+            {"id": "m4", "role": "assistant", "content": [{"type": "text", "text": "Looks good."}]},
+        ],
+        "changes": [],
+    }
+    (sdir / f"{sid}.json").write_text(json.dumps(session))
+
+    master, slave = pty.openpty()
+    import fcntl
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 44, 140, 0, 0))
+    tenv = env.copy(); tenv["TERM"] = "xterm-256color"; tenv.pop("NO_COLOR", None)
+    proc = subprocess.Popen(
+        [str(BIN), "--agent-dir", str(ad), "--no-mcp", "--no-skills", "--resume", sid],
+        cwd=w, env=tenv, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    os.close(slave)
+    buf = b""
+
+    def drain(t):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+
+    def wait_for(needle, timeout=8):
+        deadline = time.time() + timeout
+        while time.time() < deadline and needle not in buf:
+            drain(0.2)
+        assert needle in buf, (needle, buf[-1600:])
+
+    drain(1.4)
+    wait_for(b"inspect the code")
+    wait_for(b"Looks good.")
+    # Historical thinking is completed/collapsed, with merged tool activity and a preview.
+    wait_for(b"Thought, searched for 1 pattern, read 1 file, ran 1 shell command")
+    wait_for(b"Let me inspect main.go before editing.")
+    wait_for(b"Ctrl+O to expand")
+    # Consecutive explore calls collapse into one activity row; commands group separately.
+    wait_for(b"Explored")
+    wait_for(b"1 file, 1 search")
+    wait_for(b'(main.go, "main" in .)')
+    wait_for(b"Ran")
+    wait_for(b"1 command")
+    wait_for(b"(go test ./...)")
+    assert b"Thinking\xe2\x80\xa6" not in buf, "historical thinking should not render as streaming"
+    assert b"package main" not in buf, "historical tool output should start collapsed"
+    assert b"ok example" not in buf, "historical tool output should start collapsed"
+
+    # Ctrl+O expands thinking and grouped tool details in place.
+    os.write(master, b"\x0f")
+    wait_for(b"Ctrl+O to collapse")
+    wait_for(b"package main")
+    wait_for(b"ok example")
+    wait_for(b"Read")
+    wait_for(b"Grep")
+    wait_for(b"Bash")
+
+    # Collapse again, then run a live turn with thinking + write tool:
+    # live activity attaches to the thinking summary and the edit tool groups.
+    os.write(master, b"\x0f")
+    drain(0.3)
+    os.write(master, b"tool_task\r")
+    wait_for(b"Done writing hello.txt.", timeout=10)
+    wait_for(b"edited 1 file")
+    wait_for(b"Edited")
+    wait_for(b"1 file")
+    wait_for(b"(hello.txt)")
+
+    os.write(master, b"\x04")
+    end = time.time() + 4
+    while time.time() < end and proc.poll() is None:
+        drain(0.1)
+    if proc.poll() is None:
+        proc.kill(); proc.wait(); raise AssertionError("tui history compact did not exit")
+    assert_no_leaks(buf, "tui compact history over PTY")
+    print("PASS TUI compact history (collapsed thinking with activity summary + preview, grouped explore/command rows, Ctrl+O expansion)")
+
+
 def test_bench_optimizations(tmp: Path, base: str, env: dict):
     w = tmp / "work_opt"; w.mkdir()
     ad = tmp / "agent_opt"; ad.mkdir()
@@ -3771,6 +3882,7 @@ CASES = {case.__name__.removeprefix("test_"): case for case in (
     test_tui_queue_panel,
     test_tui_bash_mode,
     test_tui_login_logout,
+    test_tui_history_compact,
 )}
 
 
