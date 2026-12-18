@@ -154,5 +154,5 @@ node --test test/*.test.ts
 ```
 
 Set `JIG_BIN` to point at a `jig` binary for the RPC end-to-end tests; the test
-also checks `../../zig-out/bin/jig` and `../../zig-out-safe/bin/jig` and skips
+also checks `../../zig-out/bin/jig` and `../../zig-out/safe/bin/jig` and skips
 the end-to-end tests when no binary is available.

@@ -2657,7 +2657,7 @@ def test_c_abi(tmp: Path, base: str, env: dict):
     candidates.extend([
         BIN.parent.parent / "lib" / lib_name,
         ROOT / "zig-out" / "lib" / lib_name,
-        ROOT / "zig-out-safe" / "lib" / lib_name,
+        ROOT / "zig-out/safe" / "lib" / lib_name,
     ])
     lib_path = next((p for p in candidates if p.is_file()), None)
     if lib_path is None:

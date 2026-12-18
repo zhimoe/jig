@@ -1,7 +1,7 @@
 """In-process FFI client over the libjig C ABI shared library (ctypes, stdlib only).
 
 Build the shared library first with `zig build lib` (or `-Doptimize=ReleaseSafe
---prefix zig-out-safe`). This avoids a subprocess/HTTP hop when Python and jig
+--prefix zig-out/safe`). This avoids a subprocess/HTTP hop when Python and jig
 run in the same process; the wire transports (`HttpTransport`, `RpcSession`)
 remain the default for isolation and remote use.
 
@@ -67,9 +67,9 @@ def find_library(path: str | None = None) -> Path:
         pkg_dir / name,
         pkg_dir / "lib" / name,
         Path.cwd() / "zig-out" / "lib" / name,
-        Path.cwd() / "zig-out-safe" / "lib" / name,
-        pkg_dir.parents[3] / "zig-out" / "lib" / name,
-        pkg_dir.parents[3] / "zig-out-safe" / "lib" / name,
+        Path.cwd() / "zig-out/safe" / "lib" / name,
+        pkg_dir.parents[2] / "zig-out" / "lib" / name,
+        pkg_dir.parents[2] / "zig-out/safe" / "lib" / name,
     ])
     for candidate in candidates:
         if candidate.is_file():

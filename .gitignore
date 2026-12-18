@@ -1,6 +1,5 @@
 # Build outputs
 zig-out/
-zig-out-safe/
 .zig-cache/
 tests/__pycache__/
 *.pyc

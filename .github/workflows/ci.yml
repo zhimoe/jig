@@ -93,22 +93,22 @@ jobs:
           node-version: "24"
       - name: Build ReleaseSafe binary and C ABI library (leak reporting enabled)
         run: |
-          zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-          zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
+          zig build -Doptimize=ReleaseSafe --prefix zig-out/safe
+          zig build lib -Doptimize=ReleaseSafe --prefix zig-out/safe
       - name: Run end-to-end suite (asserts stderr has no leaks)
-        run: python3 tests/e2e.py zig-out-safe/bin/jig
+        run: python3 tests/e2e.py zig-out/safe/bin/jig
       - name: C ABI header smoke test
         run: |
-          cc -std=c11 -I zig-out-safe/include tests/c_abi_smoke.c \
-            -L zig-out-safe/lib -ljig -Wl,-rpath,"$PWD/zig-out-safe/lib" \
+          cc -std=c11 -I zig-out/safe/include tests/c_abi_smoke.c \
+            -L zig-out/safe/lib -ljig -Wl,-rpath,"$PWD/zig-out/safe/lib" \
             -o "$RUNNER_TEMP/jig-c-abi-smoke"
           "$RUNNER_TEMP/jig-c-abi-smoke"
       - name: Run Python SDK tests (HTTP/SSE, RPC, and libjig FFI)
         env:
-          JIG_BIN: ${{ github.workspace }}/zig-out-safe/bin/jig
+          JIG_BIN: ${{ github.workspace }}/zig-out/safe/bin/jig
         run: |
-          lib="zig-out-safe/lib/libjig.dylib"
-          if [ "$RUNNER_OS" = "Linux" ]; then lib="zig-out-safe/lib/libjig.so"; fi
+          lib="zig-out/safe/lib/libjig.dylib"
+          if [ "$RUNNER_OS" = "Linux" ]; then lib="zig-out/safe/lib/libjig.so"; fi
           JIG_LIB="$PWD/$lib" python3 -m unittest discover -s sdk/python/tests -v
 
   tsan:
@@ -188,17 +188,17 @@ jobs:
         with:
           version: "0.17.1"
       - name: Build ReleaseFast for ${{ matrix.target }}
-        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --prefix dist
+        run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} --prefix zig-out/${{ matrix.target }}
       - name: Verify artifact
         run: |
-          test -s "dist/bin/${{ matrix.binary }}"
-          file "dist/bin/${{ matrix.binary }}" || true
-          ls -lh "dist/bin/${{ matrix.binary }}"
+          test -s "zig-out/${{ matrix.target }}/bin/${{ matrix.binary }}"
+          file "zig-out/${{ matrix.target }}/bin/${{ matrix.binary }}" || true
+          ls -lh "zig-out/${{ matrix.target }}/bin/${{ matrix.binary }}"
       - name: Smoke run (linux-x64)
         if: matrix.target == 'x86_64-linux'
-        run: ./dist/bin/jig --version
+        run: ./zig-out/${{ matrix.target }}/bin/jig --version
       - uses: actions/upload-artifact@v4
         with:
           name: jig-${{ matrix.label }}
-          path: dist/bin/${{ matrix.binary }}
+          path: zig-out/${{ matrix.target }}/bin/${{ matrix.binary }}
           if-no-files-found: error

@@ -21,10 +21,10 @@ python3 scripts/check_arch.py
 python3 scripts/check_arch_ratchet.py
 zig build test
 zig build test-core
-zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
-python3 tests/e2e.py zig-out-safe/bin/jig
-JIG_BIN=$PWD/zig-out-safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
+zig build -Doptimize=ReleaseSafe --prefix zig-out/safe
+zig build lib -Doptimize=ReleaseSafe --prefix zig-out/safe
+python3 tests/e2e.py zig-out/safe/bin/jig
+JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
 make c-abi-smoke
 python3 scripts/mutation_gate.py
 zig build fuzz
@@ -33,4 +33,4 @@ zig build -Doptimize=ReleaseFast
 for t in x86_64-windows x86_64-linux aarch64-linux aarch64-macos x86_64-macos; do zig build check -Dtarget=$t; done
 ```
 
-E2E leak assertions require the ReleaseSafe binary (`zig-out-safe/bin/jig`); keep `zig-out/bin/jig` as ReleaseFast for benchmarks. Architecture boundaries are enforced by `scripts/check_arch.py` (`zig build arch`) plus `scripts/check_arch_ratchet.py`: kernel/sdk/lib never import frontends or TUI, frontends share `src/agent/host.zig` for turn orchestration, and the Python SDK stays standard-library only. C ABI changes must update `include/jig.h`, `src/lib.zig`, the C smoke test, and the SDK FFI tests together.
+E2E leak assertions require the ReleaseSafe binary (`zig-out/safe/bin/jig`); keep `zig-out/bin/jig` as ReleaseFast for benchmarks. Architecture boundaries are enforced by `scripts/check_arch.py` (`zig build arch`) plus `scripts/check_arch_ratchet.py`: kernel/sdk/lib never import frontends or TUI, frontends share `src/agent/host.zig` for turn orchestration, and the Python SDK stays standard-library only. C ABI changes must update `include/jig.h`, `src/lib.zig`, the C smoke test, and the SDK FFI tests together.

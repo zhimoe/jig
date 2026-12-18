@@ -55,6 +55,12 @@ printenv MOONSHOT_API_KEY | ./zig-out/bin/jig login moonshot --base-url https://
 ./zig-out/bin/jig --mode acp          # Agent Client Protocol v1
 ```
 
+All build outputs live under `zig-out/`:
+
+- `zig-out/bin/jig` (plus `zig-out/lib/`, `zig-out/include/`) — native default build (`zig build -Doptimize=ReleaseFast`)
+- `zig-out/safe/` — ReleaseSafe binary + libjig used by E2E leak checks (`make e2e`)
+- `zig-out/<target>/` — cross-target release binaries, e.g. `make dist TARGET=x86_64-windows` → `zig-out/x86_64-windows/bin/jig.exe`
+
 Credentials are read from `<agent-dir>/auth.json` (pi-compatible shape), `credentials.json` (mote-compatible), or provider environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, plus configured custom-provider variables). Preset providers are `deepseek`, `openai`, and `anthropic`; custom providers support any base URL, API key, model ID, wire adapter (`completions`, `anthropic`, `responses`), and optional metadata (`context_window`, `max_output`, `reasoning`, `vision`, `env`) under `providers.<name>` in `<agent-dir>/config.json`:
 
 ```json

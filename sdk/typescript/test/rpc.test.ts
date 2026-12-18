@@ -26,7 +26,7 @@ function findJigBinary(): string | null {
   const candidates: string[] = [];
   if (process.env.JIG_BIN) candidates.push(process.env.JIG_BIN);
   candidates.push(join(REPO_ROOT, "zig-out", "bin", "jig"));
-  candidates.push(join(REPO_ROOT, "zig-out-safe", "bin", "jig"));
+  candidates.push(join(REPO_ROOT, "zig-out/safe", "bin", "jig"));
   for (const candidate of candidates) {
     try {
       if (statSync(candidate).isFile()) return candidate;

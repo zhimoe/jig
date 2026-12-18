@@ -75,9 +75,9 @@ python3 scripts/check_arch.py
 python3 scripts/check_arch_ratchet.py
 zig build test
 zig build test-core
-zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-python3 tests/e2e.py zig-out-safe/bin/jig
-JIG_BIN=$PWD/zig-out-safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
+zig build -Doptimize=ReleaseSafe --prefix zig-out/safe
+python3 tests/e2e.py zig-out/safe/bin/jig
+JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
 ```
 
 补充测试要求：旧 session v1 兼容、跨会话隔离（A/B model/effort/mode）、缺凭据可读历史、无效 resume 报错、TUI picker、transcript 修复；协议/字段变化同步更新 HTTP/STDIO/Web 文档。

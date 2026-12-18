@@ -74,8 +74,8 @@ with JigClient.spawn(SpawnOptions(cwd=".", permission="auto")) as session:
 
 ## In-process FFI Mode (`FfiClient`, libjig C ABI)
 
-Build the shared library (`zig build lib`, or install into `zig-out-safe/` with
-`zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe`) and point
+Build the shared library (`zig build lib`, or install into `zig-out/safe/` with
+`zig build lib -Doptimize=ReleaseSafe --prefix zig-out/safe`) and point
 `JIG_LIB` at it (or pass `library_path=`):
 
 ```python
@@ -118,5 +118,5 @@ lives in [`sdk/typescript`](../typescript/README.md).
 ## Tests
 
 ```bash
-JIG_BIN=$PWD/zig-out-safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
+JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
 ```

@@ -10,11 +10,11 @@ make check                 # zig fmt --check, deprecated-API scan, architecture 
 zig build test             # unit tests (Debug, std.testing.allocator leak checks)
 zig build test-core        # kernel-only tests (no TUI/frontends)
 zig build test -Doptimize=ReleaseSafe
-zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
-python3 tests/e2e.py zig-out-safe/bin/jig   # asserts stderr/PTY has no leak reports
-JIG_BIN=$PWD/zig-out-safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
-cd sdk/typescript && JIG_BIN=$PWD/../../zig-out-safe/bin/jig node --test test/*.test.ts
+zig build -Doptimize=ReleaseSafe --prefix zig-out/safe
+zig build lib -Doptimize=ReleaseSafe --prefix zig-out/safe
+python3 tests/e2e.py zig-out/safe/bin/jig   # asserts stderr/PTY has no leak reports
+JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
+cd sdk/typescript && JIG_BIN=$PWD/../../zig-out/safe/bin/jig node --test test/*.test.ts
 zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all
 zig build fuzz             # replay inline fuzz seeds
 zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000   # search inputs
@@ -26,8 +26,10 @@ python3 scripts/mutation_gate.py
 make compare               # startup/footprint + full-task comparison harness
 ```
 
-`make e2e` builds the ReleaseSafe binary into `zig-out-safe/` so `zig-out/bin/jig`
-remains available for ReleaseFast benchmarks. `make fuzz`, `make tsan`, `make arch`,
+`make e2e` builds the ReleaseSafe binary into `zig-out/safe/` so `zig-out/bin/jig`
+remains available for ReleaseFast benchmarks. All outputs stay under `zig-out/`;
+cross-target release binaries go to `zig-out/<target>/` (for example
+`make dist TARGET=x86_64-windows`). `make fuzz`, `make tsan`, `make arch`,
 and `make e2e-sdk` wrap the commands above.
 
 ## CI matrix (`.github/workflows/ci.yml`)

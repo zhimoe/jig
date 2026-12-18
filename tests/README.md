@@ -10,17 +10,17 @@ zig build test -Doptimize=ReleaseSafe --summary all
 zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all
 zig build fuzz               # replay parser fuzz seeds
 zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000
-zig build lib -Doptimize=ReleaseSafe --prefix zig-out-safe
-zig build -Doptimize=ReleaseSafe --prefix zig-out-safe
-python3 tests/e2e.py zig-out-safe/bin/jig
-JIG_BIN=$PWD/zig-out-safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
-JIG_BIN=$PWD/zig-out-safe/bin/jig node --test sdk/typescript/test/*.ts
+zig build lib -Doptimize=ReleaseSafe --prefix zig-out/safe
+zig build -Doptimize=ReleaseSafe --prefix zig-out/safe
+python3 tests/e2e.py zig-out/safe/bin/jig
+JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tests -v
+JIG_BIN=$PWD/zig-out/safe/bin/jig node --test sdk/typescript/test/*.ts
 make c-abi-smoke            # compile/run tests/c_abi_smoke.c against include/jig.h
 python3 scripts/mutation_gate.py
 make cross                  # five compile targets without installing
 ~~~
 
-Use `make e2e` to build the ReleaseSafe binary and libjig into `zig-out-safe/` and run the
+Use `make e2e` to build the ReleaseSafe binary and libjig into `zig-out/safe/` and run the
 suite; `make e2e-sdk` also runs the Python SDK unittests (HTTP/SSE, RPC, and `FfiClient`).
 E2E scans every child's stderr/PTY output for allocator leak reports; ReleaseFast builds
 emit no leak report, so use the ReleaseSafe binary for leak coverage. Direct Python runs

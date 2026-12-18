@@ -148,7 +148,7 @@ Tool results for the model are wrapped in `<untrusted-data source="tool:NAME">` 
   full-history copy per turn; tests assert repeated syncs do not grow capacity.
 - `SessionHost` owns the Agent and optional Session; `LiveSession`/RPC/ACP hold thin
   references to them and deinitialize the host instead of duplicating worker/cancel state.
-- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit. E2E runs a ReleaseSafe binary (`zig-out-safe/bin/jig`) and `tests/e2e.py` scans every child's stderr/PTY output for `memory address … leaked:` lines; the Python RPC transport raises if its subprocess reports a leak. Unit tests run with `std.testing.allocator`, include `checkAllAllocationFailures` sweeps for session parsing/saving and rewind planning/journal recovery, and assert bounded arena/ring capacity.
+- `std.process.Init.gpa` (SafeAllocator in Debug/ReleaseSafe) reports leaks at exit. E2E runs a ReleaseSafe binary (`zig-out/safe/bin/jig`) and `tests/e2e.py` scans every child's stderr/PTY output for `memory address … leaked:` lines; the Python RPC transport raises if its subprocess reports a leak. Unit tests run with `std.testing.allocator`, include `checkAllAllocationFailures` sweeps for session parsing/saving and rewind planning/journal recovery, and assert bounded arena/ring capacity.
 
 ## Concurrency
 
