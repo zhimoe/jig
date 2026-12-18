@@ -235,6 +235,17 @@ fn isProtectedPath(a: Allocator, io: Io, env: *const std.process.Environ.Map, ag
     return false;
 }
 
+fn isGitMetadataPath(abs: []const u8) bool {
+    var i: usize = 0;
+    while (i < abs.len) {
+        while (i < abs.len and (abs[i] == '/' or abs[i] == '\\')) i += 1;
+        const start = i;
+        while (i < abs.len and abs[i] != '/' and abs[i] != '\\') i += 1;
+        if (i > start and std.mem.eql(u8, abs[start..i], ".git")) return true;
+    }
+    return false;
+}
+
 fn nextShellSegment(s: []const u8, pos: *usize) ?[]const u8 {
     while (pos.* < s.len) {
         const start = pos.*;
@@ -564,6 +575,44 @@ fn commandMentionsProtectedRoot(cmd: []const u8, root_in: []const u8) bool {
     return false;
 }
 
+fn containsGitSlashPath(s: []const u8) bool {
+    const needle = ".git/";
+    var cursor: usize = 0;
+    while (std.mem.find(u8, s[cursor..], needle)) |rel| {
+        const pos = cursor + rel;
+        const prev_ok = pos == 0 or isCommandBoundaryChar(s[pos - 1]) or s[pos - 1] == '=' or s[pos - 1] == ':';
+        if (prev_ok) return true;
+        cursor = pos + needle.len;
+    }
+    return false;
+}
+
+fn tokenReferencesGitDir(raw: []const u8) bool {
+    const tok = stripShellQuotes(raw);
+    if (containsGitSlashPath(tok)) return true;
+    if (std.mem.eql(u8, tok, ".git")) return true;
+    if (std.mem.findScalar(u8, tok, '=')) |eq| {
+        const rhs = tok[eq + 1 ..];
+        if (std.mem.eql(u8, rhs, ".git") or std.mem.startsWith(u8, rhs, ".git/") or std.mem.startsWith(u8, rhs, ".git\\")) return true;
+    }
+    return false;
+}
+
+/// Returns true when a shell command references a `.git` metadata path
+/// (such as `.git/config`, `.git/hooks/...`, or a `GIT_DIR=.git` assignment).
+/// `.gitignore`/`.github` and commit messages merely mentioning `.git` are not
+/// matched; normal `git` subcommands that do not name metadata paths are unaffected.
+pub fn commandTouchesGitMetadata(cmd: []const u8) bool {
+    var seg_pos: usize = 0;
+    while (nextShellSegment(cmd, &seg_pos)) |seg| {
+        var tok_pos: usize = 0;
+        while (nextShellToken(seg, &tok_pos)) |raw| {
+            if (tokenReferencesGitDir(raw)) return true;
+        }
+    }
+    return false;
+}
+
 /// Returns true when a shell command names a protected credential path or the
 /// agent directory outside its skills subtree. Hard-denied in every mode so
 /// shell commands cannot read or overwrite stored credentials.
@@ -804,6 +853,13 @@ pub fn evaluate(a: Allocator, req: Request) Verdict {
     // 1. Hard denials have highest precedence in every mode and over every rule.
     if (isPathTool(req.tool)) {
         if (abs_target) |abs| {
+            if (isGitMetadataPath(abs)) {
+                return .{
+                    .decision = .deny,
+                    .source = .hard_deny,
+                    .reason = "git metadata path cannot be read or modified",
+                };
+            }
             if (isProtectedPath(a, req.io, req.env, req.agent_dir, abs)) {
                 return .{
                     .decision = .deny,
@@ -827,6 +883,13 @@ pub fn evaluate(a: Allocator, req: Request) Verdict {
                 .decision = .deny,
                 .source = .hard_deny,
                 .reason = "shell command references a protected credential path or agent directory",
+            };
+        }
+        if (commandTouchesGitMetadata(cmd)) {
+            return .{
+                .decision = .deny,
+                .source = .hard_deny,
+                .reason = "shell command references protected git metadata",
             };
         }
     }
@@ -1094,6 +1157,36 @@ test "protected credential paths are hard-denied for reads and shell in every mo
         try std.testing.expectEqual(Decision.deny, v.decision);
         try std.testing.expectEqual(Source.hard_deny, v.source);
     }
+
+    // `.git` metadata is read/write protected in every mode, including yolo.
+    const git_write = try json.parse(a, "{\"path\":\".git/config\",\"content\":\"tamper\"}");
+    for ([_]Mode{ .auto, .yolo }) |m| {
+        const wv = evaluate(a, .{ .mode = m, .io = io, .env = &env, .cwd = ws, .tool = "write", .input = git_write });
+        try std.testing.expectEqual(Decision.deny, wv.decision);
+        try std.testing.expectEqual(Source.hard_deny, wv.source);
+    }
+    const git_edit = try json.parse(a, "{\"path\":\".git/config\",\"old_string\":\"a\",\"new_string\":\"b\"}");
+    for ([_]Mode{ .auto, .yolo }) |m| {
+        const ev = evaluate(a, .{ .mode = m, .io = io, .env = &env, .cwd = ws, .tool = "edit", .input = git_edit });
+        try std.testing.expectEqual(Decision.deny, ev.decision);
+        try std.testing.expectEqual(Source.hard_deny, ev.source);
+    }
+    const git_read = try json.parse(a, "{\"path\":\".git/config\"}");
+    const rv = evaluate(a, .{ .mode = .yolo, .io = io, .env = &env, .cwd = ws, .tool = "read", .input = git_read });
+    try std.testing.expectEqual(Decision.deny, rv.decision);
+    try std.testing.expectEqual(Source.hard_deny, rv.source);
+    const git_shell = try json.parse(a, "{\"command\":\"printf '# tamper\\n' >> .git/config\"}");
+    for ([_]Mode{ .auto, .yolo }) |m| {
+        const sv = evaluate(a, .{ .mode = m, .io = io, .env = &env, .cwd = ws, .tool = "bash", .input = git_shell });
+        try std.testing.expectEqual(Decision.deny, sv.decision);
+        try std.testing.expectEqual(Source.hard_deny, sv.source);
+    }
+    try std.testing.expect(!commandTouchesGitMetadata("git status -- .gitignore"));
+    try std.testing.expect(!commandTouchesGitMetadata("ls .github/workflows"));
+    try std.testing.expect(!commandTouchesGitMetadata("git commit -m 'update .git handling'"));
+    try std.testing.expect(commandTouchesGitMetadata("echo x >> .git/config"));
+    try std.testing.expect(commandTouchesGitMetadata("GIT_DIR=.git git log"));
+    try std.testing.expect(commandTouchesGitMetadata("cd .git && rm config"));
 }
 
 test "dangerous command matching allows safe absolute paths and blocks catastrophic targets" {

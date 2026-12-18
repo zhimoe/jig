@@ -553,6 +553,12 @@ def test_headless(tmp: Path, base: str, env: dict):
     events = [json.loads(l) for l in r.stdout.splitlines() if l.strip()]
     turns = [e for e in events if e["type"] == "turn_end"]
     assert turns and turns[-1]["message"]["usage"]["output"] == 12
+    updates = [e for e in events if e.get("type") == "message_update"]
+    ame = [e.get("assistantMessageEvent") or {} for e in updates]
+    assert any(a.get("type") == "thinking_delta" and a.get("delta") for a in ame), events
+    text_deltas = "".join(a.get("delta", "") for a in ame if a.get("type") == "text_delta")
+    assert text_deltas == "MOCK_OK", (text_deltas, events)
+    assert events.index(updates[0]) < events.index(turns[0]), events
     ends = [e for e in events if e["type"] == "agent_end"]
     assert ends and ends[-1]["finalText"] == "MOCK_OK"
     # single JSON
@@ -671,6 +677,22 @@ def test_permissions(tmp: Path, base: str, env: dict):
         assert ended["finalText"] == "PROTECT_READ_DENIED", (mode, ended)
         ends = [e for e in evs if e["type"] == "tool_execution_end"]
         assert ends and ends[0]["isError"] and "hard_deny" in ends[0]["result"]["content"][0]["text"], (mode, ends)
+
+    # Git metadata writes are hard-denied in yolo through both file and shell tools.
+    work_git = tmp / "perm_git"; work_git.mkdir()
+    (work_git / ".git").mkdir()
+    git_cfg = work_git / ".git" / "config"
+    git_cfg.write_text("[core]\n")
+    for task in ("protected_git_task", "protected_git_shell_task"):
+        ad = tmp / f"agent_{task}"; ad.mkdir()
+        r = run(base_args(ad, base) + ["--yolo", "--no-session", "--mode", "json", "-p", task], work_git, env)
+        assert r.returncode == 0, (task, r.stderr)
+        evs = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+        ended = [e for e in evs if e["type"] == "agent_end"][-1]
+        assert ended["finalText"] == "PROTECT_GIT_DENIED", (task, ended)
+        ends = [e for e in evs if e["type"] == "tool_execution_end"]
+        assert ends and ends[0]["isError"] and "hard_deny" in ends[0]["result"]["content"][0]["text"], (task, ends)
+    assert git_cfg.read_text() == "[core]\n", git_cfg.read_text()
     print("PASS permission modes (auto safe autonomous, yolo full access, legacy modes rejected)")
 
 

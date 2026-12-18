@@ -29,6 +29,11 @@ Hard denials that apply in every mode and cannot be relaxed by policy rules:
   `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gcloud`, `~/.netrc`,
   `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh`,
   `<agent-dir>/auth.json`, and `<agent-dir>/credentials.json`.
+- Git metadata paths (any `.git` path segment, including `.git/config`,
+  `.git/hooks`, and `.git/refs`) are denied for file tools and shell commands
+  in every mode, so yolo cannot rewrite repository config/hooks or read
+  credentialed remote URLs. Normal `git` subcommands that do not name `.git`
+  paths remain allowed; `.gitignore`/`.github` are unaffected.
 - Shell commands that name a protected credential path or the agent directory
   are blocked, so shell commands cannot exfiltrate stored credentials either.
   Paths beneath `<agent-dir>/skills` are the sole exception (bundled skill

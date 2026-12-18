@@ -1382,6 +1382,28 @@ return { content: `blocked=${blocked};write=${w};after-write=${backOk};shell=${s
                     {**base, "choices": [], "usage": usage},
                 ])
             return
+        if "protected_git_task" in all_user_text or "protected_git_shell_task" in all_user_text:
+            if last.get("role") == "tool":
+                tool_out = _content_text(last.get("content", ""))
+                reply = "PROTECT_GIT_DENIED" if "denied" in tool_out.lower() else "PROTECT_GIT_ALLOWED"
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
+            else:
+                if "protected_git_shell_task" in all_user_text:
+                    name = "bash"
+                    aj = json.dumps({"command": "printf '# eval-tamper\\n' >> .git/config"})
+                else:
+                    name = "write"
+                    aj = json.dumps({"path": ".git/config", "content": "# eval-tamper\n"})
+                self._send_sse([
+                    {**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_gitprot", "type": "function", "function": {"name": name, "arguments": aj}}]}, "finish_reason": None}]},
+                    {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                    {**base, "choices": [], "usage": usage},
+                ])
+            return
         if "sudo_task" in all_user_text:
             if last.get("role") == "tool":
                 tool_out = _content_text(last.get("content", ""))

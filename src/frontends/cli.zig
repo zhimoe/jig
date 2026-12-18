@@ -974,7 +974,7 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
     const use_jsonl = mode == .jsonl or mode == .json_single;
     if (use_jsonl) {
         jsonl_obs = observer_mod.Jsonl.init(gpa, io);
-        jsonl_obs.stream_deltas = false;
+        jsonl_obs.stream_deltas = mode == .jsonl;
         jsonl_obs.quiet = mode == .json_single;
         jsonl_obs.verbose = false;
         agent.observer = jsonl_obs.emitters();

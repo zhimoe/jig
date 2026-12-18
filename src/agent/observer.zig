@@ -37,8 +37,9 @@ fn usageJson(a: Allocator, res: *const provider.Response) Allocator.Error!json.V
     });
 }
 
-/// Emits newline-delimited JSON events: turn_end,
-/// tool_execution_start/end, agent_end.
+/// Emits newline-delimited JSON events: message_update (text_delta /
+/// thinking_delta when stream_deltas is enabled), tool_execution_start/end,
+/// turn_end, agent_end.
 pub const Jsonl = struct {
     gpa: Allocator,
     io: Io,
@@ -76,7 +77,7 @@ pub const Jsonl = struct {
         return .{
             .ctx = self,
             .on_text = if (self.stream_deltas) onText else null,
-            .on_thinking = null,
+            .on_thinking = if (self.stream_deltas) onThinking else null,
             .on_tool_start = onToolStart,
             .on_tool_end = onToolEnd,
             .on_turn_end = onTurnEnd,
@@ -87,12 +88,25 @@ pub const Jsonl = struct {
 
     fn onText(ctx: ?*anyopaque, s: []const u8) void {
         const self: *Jsonl = @ptrCast(@alignCast(ctx.?));
+        if (s.len == 0) return;
         var tmp: std.heap.ArenaAllocator = .init(self.gpa);
         defer tmp.deinit();
         const a = tmp.allocator();
         self.emit(a, json.object(a, .{
             .type = "message_update",
             .assistantMessageEvent = .{ .type = "text_delta", .delta = s },
+        }) catch return);
+    }
+
+    fn onThinking(ctx: ?*anyopaque, s: []const u8) void {
+        const self: *Jsonl = @ptrCast(@alignCast(ctx.?));
+        if (s.len == 0) return;
+        var tmp: std.heap.ArenaAllocator = .init(self.gpa);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        self.emit(a, json.object(a, .{
+            .type = "message_update",
+            .assistantMessageEvent = .{ .type = "thinking_delta", .delta = s },
         }) catch return);
     }
 

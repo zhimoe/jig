@@ -12,7 +12,7 @@ Legend: ✅ available in the comparison snapshot; ◐ partial or opt-in; ❌ not
 | Interactive TUI | ✅ | ✅ | ✅ | ✅ full-screen, Markdown and collapsible blocks (boxed code fences), streaming, tool cards, step checklist, CJK wrapping, fixed queued-prompt panel above the composer, `/resume` session picker with preview/metadata/filter, `/name` rename, `/login [provider]` and `/logout` with hidden key input, mote/Agy-style compact history (collapsed thinking summaries with tool activity counts + preview, consecutive explore/command/edit tools grouped into expandable activity rows) |
 | Headless text output | ✅ | ✅ | ✅ | ✅ `-p` |
 | Single-object JSON result | ✅ | ❌ | ❌ | ✅ `--json` |
-| JSONL event stream | ✅ | ✅ | ✅ | ✅ `--mode json` (Pi-compatible subset) |
+| JSONL event stream | ✅ | ✅ | ✅ | ✅ `--mode json` (Pi-compatible subset with streamed `text_delta` / `thinking_delta` updates) |
 | Bidirectional RPC | ✅ | ✅ | ✅ | ✅ `--mode rpc` (follow-up queueing, cancel, auto/yolo modes) |
 | ACP editor protocol | ✅ | ✅ | ❌ | ✅ [v1 text sessions, async worker turns, concurrent cancel, busy checks](STDIO.md) |
 | HTTP + SSE server | ✅ | ✅ | ❌ | ✅ `jig serve` |
