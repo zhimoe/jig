@@ -71,6 +71,21 @@ pub fn humanTokens(buf: []u8, n: i64) []const u8 {
         std.mem.print(buf, "{d}", .{n})) catch "?";
 }
 
+/// Compact status-line token count shared with mote/ris:
+/// 1.2k below 10k, integer k below 1M, one decimal M above.
+pub fn humanTokensCompact(buf: []u8, n: i64) []const u8 {
+    if (n <= 0) return "0";
+    const f: f64 = @floatFromInt(n);
+    return (if (n >= 1_000_000)
+        std.mem.print(buf, "{d:.1}M", .{f / 1e6})
+    else if (n >= 10_000)
+        std.mem.print(buf, "{d}k", .{@divTrunc(n, 1000)})
+    else if (n >= 1_000)
+        std.mem.print(buf, "{d:.1}k", .{f / 1e3})
+    else
+        std.mem.print(buf, "{d}", .{n})) catch "?";
+}
+
 pub fn humanDuration(buf: []u8, ms_in: i64) []const u8 {
     const ms = @max(ms_in, 0);
     if (ms < 1000) return std.mem.print(buf, "{d}ms", .{ms}) catch "?";
@@ -264,4 +279,9 @@ test "text shaping" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("1.2s", humanDuration(&buf, 1200));
     try std.testing.expectEqualStrings("2m 15s", humanDuration(&buf, 135_000));
+    try std.testing.expectEqualStrings("0", humanTokensCompact(&buf, 0));
+    try std.testing.expectEqualStrings("999", humanTokensCompact(&buf, 999));
+    try std.testing.expectEqualStrings("3.4k", humanTokensCompact(&buf, 3_400));
+    try std.testing.expectEqualStrings("12k", humanTokensCompact(&buf, 12_000));
+    try std.testing.expectEqualStrings("1.2M", humanTokensCompact(&buf, 1_200_000));
 }

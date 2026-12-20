@@ -145,6 +145,7 @@ const State = struct {
     turns: u32 = 0,
     tokens_in: i64 = 0,
     tokens_out: i64 = 0,
+    context_tokens: i64 = 0,
     cache_read: i64 = 0,
     cache_write: i64 = 0,
     cost: f64 = 0,
@@ -436,6 +437,7 @@ const State = struct {
         self.turns += 1;
         self.tokens_in += res.tokens_in;
         self.tokens_out += res.tokens_out;
+        if (res.tokens_in > 0) self.context_tokens = res.tokens_in;
         self.cache_read += res.cache_read;
         self.cache_write += res.cache_write;
         self.cost += res.cost_usd;
@@ -676,6 +678,207 @@ fn shortenStatusPath(a: Allocator, path: []const u8, home: []const u8, max_w: us
     return fitLine(a, short, max_w) catch short;
 }
 
+// ---- Unified status line -------------------------------------------------------------
+// Shared contract with mote and ris:
+//   ● <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok   <hint>
+
+const StatusInfo = struct {
+    mode: policy_mod.Mode,
+    model: []const u8,
+    effort: []const u8 = "",
+    cwd: []const u8 = "",
+    home: []const u8 = "",
+    branch: []const u8 = "",
+    context_tokens: i64 = 0,
+    context_window: u32 = 0,
+    tokens_in: i64 = 0,
+    tokens_out: i64 = 0,
+    hint_full: []const u8 = "",
+    hint_short: []const u8 = "",
+    hint_sgr: []const u8 = "",
+};
+
+fn statusJoin(a: Allocator, color: bool, parts: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const sep = cwrap(a, color, theme.sgr.border, " · ");
+    for (parts) |p| {
+        if (p.len == 0) continue;
+        if (out.items.len > 0) out.appendSlice(a, sep) catch {};
+        out.appendSlice(a, p) catch {};
+    }
+    return out.items;
+}
+
+fn statusLeft(a: Allocator, color: bool, mode_s: []const u8, model_s: []const u8, cwd_s: []const u8, branch_s: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (mode_s.len > 0) out.appendSlice(a, mode_s) catch {};
+    const sep = cwrap(a, color, theme.sgr.border, " · ");
+    if (model_s.len > 0) {
+        if (out.items.len > 0) out.appendSlice(a, sep) catch {};
+        out.appendSlice(a, model_s) catch {};
+    }
+    if (cwd_s.len > 0) {
+        if (out.items.len > 0) out.appendSlice(a, sep) catch {};
+        out.appendSlice(a, cwd_s) catch {};
+        if (branch_s.len > 0) {
+            out.appendSlice(a, " ") catch {};
+            out.appendSlice(a, branch_s) catch {};
+        }
+    }
+    return out.items;
+}
+
+fn composeStatus(a: Allocator, cols: usize, left: []const u8, stats: []const u8, hint: []const u8) ?[]const u8 {
+    var right: []const u8 = stats;
+    if (hint.len > 0) {
+        right = if (right.len == 0) hint else (a.print("{s}  {s}", .{ right, hint }) catch return null);
+    }
+    const lw = visibleWidth(left);
+    const rw = visibleWidth(right);
+    if (right.len == 0) {
+        if (lw <= cols) return left;
+        return null;
+    }
+    if (lw + 2 + rw > cols) return null;
+    const pad = cols - lw - rw;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, left) catch return null;
+    var i: usize = 0;
+    while (i < pad) : (i += 1) out.append(a, ' ') catch return null;
+    out.appendSlice(a, right) catch return null;
+    return out.items;
+}
+
+fn buildStatusLine(a: Allocator, color: bool, cols: usize, info: StatusInfo) []const u8 {
+    if (cols == 0) return "";
+    const mode_raw = a.print("● {s}", .{@tagName(info.mode)}) catch @tagName(info.mode);
+    const mode_s = cwrap(a, color, modeColor(info.mode), mode_raw);
+
+    var model_buf: std.ArrayList(u8) = .empty;
+    model_buf.appendSlice(a, info.model) catch {};
+    if (info.effort.len > 0 and info.model.len > 0) {
+        model_buf.appendSlice(a, a.print(":{s}", .{info.effort}) catch "") catch {};
+    }
+    const model_s = if (model_buf.items.len > 0) cwrap(a, color, theme.sgr.text, model_buf.items) else "";
+
+    const cwd_full_raw = shortenStatusPath(a, info.cwd, info.home, 28);
+    const cwd_short_raw = shortenStatusPath(a, info.cwd, info.home, 16);
+    const cwd_full = if (cwd_full_raw.len > 0) cwrap(a, color, theme.sgr.muted, cwd_full_raw) else "";
+    const cwd_short = if (cwd_short_raw.len > 0) cwrap(a, color, theme.sgr.muted, cwd_short_raw) else "";
+    const branch_s = if (info.branch.len > 0)
+        cwrap(a, color, theme.sgr.info, a.print("({s})", .{info.branch}) catch "")
+    else
+        "";
+
+    const left_min = statusLeft(a, color, mode_s, model_s, "", "");
+    const left_compact = statusLeft(a, color, mode_s, model_s, cwd_short, "");
+    const left_full = statusLeft(a, color, mode_s, model_s, cwd_full, branch_s);
+
+    var ctx_s: []const u8 = "";
+    if (info.context_window > 0) {
+        const window_i: i64 = @intCast(info.context_window);
+        var pct = @divTrunc(info.context_tokens * 100, window_i);
+        if (pct < 0) pct = 0;
+        const ctx_sgr = if (pct >= 90) theme.sgr.danger else if (pct >= 70) theme.sgr.warning_plain else theme.sgr.muted;
+        ctx_s = cwrap(a, color, ctx_sgr, a.print("ctx {d}%", .{pct}) catch "");
+    }
+    var tok_s: []const u8 = "";
+    if (info.tokens_in > 0 or info.tokens_out > 0) {
+        var in_buf: [32]u8 = undefined;
+        var out_buf: [32]u8 = undefined;
+        const raw = a.print("↑{s} ↓{s} tok", .{
+            util.humanTokensCompact(&in_buf, info.tokens_in),
+            util.humanTokensCompact(&out_buf, info.tokens_out),
+        }) catch "";
+        tok_s = cwrap(a, color, theme.sgr.muted, raw);
+    }
+    const stats_parts = [_][]const u8{ ctx_s, tok_s };
+    const stats_full = statusJoin(a, color, &stats_parts);
+    const stats_short = if (ctx_s.len > 0) ctx_s else tok_s;
+
+    const hint_style = if (info.hint_sgr.len > 0) info.hint_sgr else theme.sgr.dim_text;
+    const hint_full = if (info.hint_full.len > 0) cwrap(a, color, hint_style, info.hint_full) else "";
+    const hint_short = if (info.hint_short.len > 0) cwrap(a, color, hint_style, info.hint_short) else "";
+
+    const Cand = struct { left: []const u8, stats: []const u8, hint: []const u8 };
+    const cands = [_]Cand{
+        .{ .left = left_full, .stats = stats_full, .hint = hint_full },
+        .{ .left = left_full, .stats = stats_full, .hint = hint_short },
+        .{ .left = left_full, .stats = stats_full, .hint = "" },
+        .{ .left = left_compact, .stats = stats_full, .hint = hint_short },
+        .{ .left = left_compact, .stats = stats_full, .hint = "" },
+        .{ .left = left_min, .stats = stats_full, .hint = hint_short },
+        .{ .left = left_min, .stats = stats_full, .hint = "" },
+        .{ .left = left_min, .stats = stats_short, .hint = hint_short },
+        .{ .left = left_min, .stats = stats_short, .hint = "" },
+    };
+    for (cands) |c| {
+        if (composeStatus(a, cols, c.left, c.stats, c.hint)) |line| return line;
+    }
+    return truncateVisible(a, left_min, cols) catch left_min;
+}
+
+// ---- Git branch + cached status metadata ----------------------------------------------
+
+fn readGitHead(a: Allocator, io: Io, git_dir: []const u8) ?[]const u8 {
+    const head_path = Io.Dir.path.join(a, &.{ git_dir, "HEAD" }) catch return null;
+    const raw = util.readFile(a, io, head_path, 4096) orelse return null;
+    const head = util.trimSpace(raw);
+    if (std.mem.startsWith(u8, head, "ref: refs/heads/")) {
+        return a.dupe(u8, head["ref: refs/heads/".len..]) catch "";
+    }
+    if (std.mem.startsWith(u8, head, "ref: ")) {
+        const ref = head["ref: ".len..];
+        if (std.mem.findScalarLast(u8, ref, '/')) |idx| {
+            return a.dupe(u8, ref[idx + 1 ..]) catch "";
+        }
+        return a.dupe(u8, ref) catch "";
+    }
+    if (head.len >= 7) return a.dupe(u8, head[0..7]) catch "";
+    return null;
+}
+
+fn detectGitBranch(a: Allocator, io: Io, cwd: []const u8) []const u8 {
+    var dir = cwd;
+    while (dir.len > 0) {
+        const git_path = Io.Dir.path.join(a, &.{ dir, ".git" }) catch return "";
+        if (util.exists(io, git_path)) {
+            // Normal repository: .git is a directory with HEAD.
+            if (readGitHead(a, io, git_path)) |branch| return branch;
+            // Worktree/submodule: .git is a file pointing at the real git dir.
+            if (util.readFile(a, io, git_path, 4096)) |raw| {
+                const line = util.trimSpace(raw);
+                if (std.mem.startsWith(u8, line, "gitdir: ")) {
+                    const target_raw = util.trimSpace(line["gitdir: ".len..]);
+                    const target = if (Io.Dir.path.isAbsolute(target_raw))
+                        target_raw
+                    else
+                        (Io.Dir.path.join(a, &.{ dir, target_raw }) catch return "");
+                    if (readGitHead(a, io, target)) |branch| return branch;
+                }
+            }
+            return "";
+        }
+        const parent = Io.Dir.path.dirname(dir) orelse return "";
+        if (parent.len == 0 or std.mem.eql(u8, parent, dir)) return "";
+        dir = parent;
+    }
+    return "";
+}
+
+fn currentGitBranch(app: *App, a: Allocator) []const u8 {
+    const now = util.monoMs(app.io);
+    if (!app.git_branch_loaded or now < app.git_branch_at_ms or now - app.git_branch_at_ms >= 5000) {
+        const branch = detectGitBranch(a, app.io, app.cwd);
+        const len = @min(branch.len, app.git_branch_buf.len);
+        @memcpy(app.git_branch_buf[0..len], branch[0..len]);
+        app.git_branch_len = len;
+        app.git_branch_loaded = true;
+        app.git_branch_at_ms = now;
+    }
+    return app.git_branch_buf[0..app.git_branch_len];
+}
+
 const ScreenPoint = struct {
     row: usize,
     col: usize,
@@ -735,8 +938,8 @@ fn extractSelectedText(a: Allocator, lines: []const []const u8, sel: ScreenSelec
 
 fn modeColor(mode: @import("../coding/policy.zig").Mode) []const u8 {
     return switch (mode) {
-        .auto => theme.sgr.accent,
-        .yolo => theme.sgr.danger,
+        .auto => theme.sgr.accent_bold,
+        .yolo => theme.sgr.warning,
     };
 }
 
@@ -852,6 +1055,10 @@ const App = struct {
     copy_toast_until_ms: i64 = 0,
     copy_toast_buf: [64]u8 = undefined,
     copy_toast_len: usize = 0,
+    git_branch_buf: [160]u8 = undefined,
+    git_branch_len: usize = 0,
+    git_branch_loaded: bool = false,
+    git_branch_at_ms: i64 = 0,
 
     const ModelCtx = struct {
         agent_dir: []const u8,
@@ -3878,10 +4085,9 @@ fn render(app: *App, frame: u32) void {
     var stream_chars: usize = 0;
     var active_tool_buf: [64]u8 = undefined;
     var active_tool_len: usize = 0;
-    var turns: u32 = 0;
     var tin: i64 = 0;
     var tout: i64 = 0;
-    var cost: f64 = 0;
+    var context_tokens: i64 = 0;
     var tstart: i64 = 0;
     var focus_buf: []const u8 = "";
     var step_views: std.ArrayList(StepView) = .empty;
@@ -3892,10 +4098,9 @@ fn render(app: *App, frame: u32) void {
     stream_chars = app.state.turn_stream_chars;
     active_tool_len = app.state.active_tool_len;
     if (active_tool_len > 0) @memcpy(active_tool_buf[0..active_tool_len], app.state.active_tool[0..active_tool_len]);
-    turns = app.state.turns;
     tin = app.state.tokens_in;
     tout = app.state.tokens_out;
-    cost = app.state.cost;
+    context_tokens = app.state.context_tokens;
     tstart = app.state.turn_started_ms;
     if (app.state.focus.len > 0) {
         focus_buf = a.dupe(u8, app.state.focus) catch app.state.focus;
@@ -3999,8 +4204,6 @@ fn render(app: *App, frame: u32) void {
     var dbuf: [32]u8 = undefined;
     const dur = util.humanDuration(&dbuf, elapsed);
     const live_out_tok: i64 = tout + @as(i64, @intCast(stream_chars / 4));
-    var tbuf: [32]u8 = undefined;
-    const tok_total = util.humanTokens(&tbuf, tin + live_out_tok);
     var out_tbuf: [32]u8 = undefined;
     const tok_out_str = util.humanTokens(&out_tbuf, live_out_tok);
 
@@ -4131,68 +4334,40 @@ fn render(app: *App, frame: u32) void {
         screen_rows.append(a, rule_row.items) catch {};
     }
 
-    // 5. Quiet transparent footer (1 row): mode, model, cwd, effort, usage, cost.
+    // 5. Quiet transparent footer (1 row): unified status line.
     {
-        var left_buf: std.ArrayList(u8) = .empty;
-        const cwd_short = shortenStatusPath(a, app.cwd, app.home, 28);
-        const mode_text = a.print("mode:{s}", .{@tagName(app.agent.mode)}) catch @tagName(app.agent.mode);
-        const cost_text = a.print("${d:.4}", .{cost}) catch "$0.0000";
-        left_buf.print(a, "  {s} {s} {s} {s} {s} {s} {s} {s} {s} {d}t {s} ↓ {s} tok {s} {s}", .{
-            cwrap(a, app.use_color, modeColor(app.agent.mode), "●"),
-            cwrap(a, app.use_color, modeColor(app.agent.mode), mode_text),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.muted, app.agent.model.id),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.dim_text, cwd_short),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.dim_text, app.agent.settings.effort),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            turns,
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.dim_text, tok_total),
-            cwrap(a, app.use_color, theme.sgr.border, "·"),
-            cwrap(a, app.use_color, theme.sgr.dim_text, cost_text),
-        }) catch {};
-
-        var right_full: []const u8 = "";
-        var right_short: []const u8 = "";
+        const branch = currentGitBranch(app, a);
+        var hint_full: []const u8 = "";
+        var hint_short: []const u8 = "";
+        var hint_sgr: []const u8 = theme.sgr.dim_text;
         if (now_ms < app.copy_toast_until_ms and app.copy_toast_len > 0) {
-            const toast = app.copy_toast_buf[0..app.copy_toast_len];
-            const styled = a.print("{s}  ", .{cwrap(a, app.use_color, theme.sgr.success_plain, toast)}) catch "";
-            right_full = styled;
-            right_short = styled;
+            hint_full = app.copy_toast_buf[0..app.copy_toast_len];
+            hint_short = hint_full;
+            hint_sgr = theme.sgr.success_plain;
         } else if (app.scroll > 0) {
-            right_full = a.print("{s}  ", .{
-                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑ Scrolled {d} lines · PgDn or End to bottom", .{app.scroll}) catch ""),
-            }) catch "";
-            right_short = a.print("{s}  ", .{
-                cwrap(a, app.use_color, theme.sgr.accent2, a.print("↑{d}", .{app.scroll}) catch ""),
-            }) catch "";
+            hint_full = a.print("↑ Scrolled {d} lines · PgDn or End to bottom", .{app.scroll}) catch "";
+            hint_short = a.print("↑{d}", .{app.scroll}) catch "";
+            hint_sgr = theme.sgr.accent2;
         } else {
-            right_full = a.print("{s}  ", .{
-                cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse · Shift+Tab mode" else "Ctrl+O expand · Shift+Tab mode"),
-            }) catch "";
-            right_short = a.print("{s}  ", .{
-                cwrap(a, app.use_color, theme.sgr.dim_text, if (app.show_details) "Ctrl+O collapse" else "Ctrl+O expand"),
-            }) catch "";
+            hint_full = if (app.show_details) "Ctrl+O collapse · Shift+Tab mode" else "Ctrl+O expand · Shift+Tab mode";
+            hint_short = if (app.show_details) "Ctrl+O collapse" else "Ctrl+O expand";
         }
-
-        var foot: std.ArrayList(u8) = .empty;
-        const lw = visibleWidth(left_buf.items);
-        const rw_full = visibleWidth(right_full);
-        const rw_short = visibleWidth(right_short);
-        if (lw + rw_full + 2 <= cols) {
-            foot.appendSlice(a, left_buf.items) catch {};
-            foot.appendNTimes(a, ' ', cols - lw - rw_full) catch {};
-            foot.appendSlice(a, right_full) catch {};
-        } else if (lw + rw_short + 2 <= cols) {
-            foot.appendSlice(a, left_buf.items) catch {};
-            foot.appendNTimes(a, ' ', cols - lw - rw_short) catch {};
-            foot.appendSlice(a, right_short) catch {};
-        } else {
-            foot.appendSlice(a, truncateVisible(a, left_buf.items, cols) catch left_buf.items) catch {};
-        }
-        screen_rows.append(a, foot.items) catch {};
+        const status_row = buildStatusLine(a, app.use_color, cols, .{
+            .mode = app.agent.mode,
+            .model = app.agent.model.id,
+            .effort = app.agent.settings.effort,
+            .cwd = app.cwd,
+            .home = app.home,
+            .branch = branch,
+            .context_tokens = context_tokens,
+            .context_window = app.agent.model.context_window,
+            .tokens_in = tin,
+            .tokens_out = live_out_tok,
+            .hint_full = hint_full,
+            .hint_short = hint_short,
+            .hint_sgr = hint_sgr,
+        });
+        screen_rows.append(a, status_row) catch {};
     }
 
     if (screen_rows.items.len > rows) screen_rows.shrinkRetainingCapacity(rows);
@@ -5108,4 +5283,79 @@ test "checklist panel renders live steps and windows long lists" {
         .{ .title = "Failed", .status = .failed },
     };
     try std.testing.expect(!checklistVisible(&item_views));
+}
+
+test "unified status line shows state, telemetry and hint" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const info: StatusInfo = .{
+        .mode = .auto,
+        .model = "deepseek-flash",
+        .effort = "high",
+        .cwd = "/home/dev/project",
+        .home = "/home/dev",
+        .branch = "main",
+        .context_tokens = 24_000,
+        .context_window = 200_000,
+        .tokens_in = 12_000,
+        .tokens_out = 3_400,
+        .hint_full = "Ctrl+O expand · Shift+Tab mode",
+        .hint_short = "Ctrl+O expand",
+    };
+    const full = buildStatusLine(a, false, 160, info);
+    try std.testing.expectEqual(@as(usize, 160), visibleWidth(full));
+    for ([_][]const u8{
+        "● auto",
+        "deepseek-flash:high",
+        "~/project (main)",
+        "ctx 12%",
+        "↑12k ↓3.4k tok",
+        "Ctrl+O expand · Shift+Tab mode",
+    }) |want| {
+        try std.testing.expect(std.mem.find(u8, full, want) != null);
+    }
+
+    for ([_]usize{ 160, 100, 70, 55, 40, 30, 16 }) |cols| {
+        const line = buildStatusLine(a, false, cols, info);
+        try std.testing.expect(visibleWidth(line) <= cols);
+    }
+    const narrow = buildStatusLine(a, false, 60, info);
+    try std.testing.expect(std.mem.find(u8, narrow, "ctx 12%") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "↑12k ↓3.4k tok") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "Ctrl+O") == null);
+    const tiny = buildStatusLine(a, false, 48, info);
+    try std.testing.expect(std.mem.find(u8, tiny, "ctx 12%") != null);
+    try std.testing.expect(std.mem.find(u8, tiny, "↑") == null);
+    try std.testing.expect(std.mem.find(u8, tiny, "$") == null);
+    const minimal = buildStatusLine(a, false, 30, info);
+    try std.testing.expect(std.mem.find(u8, minimal, "● auto") != null);
+    try std.testing.expect(std.mem.find(u8, minimal, "deepseek-flash") != null);
+}
+
+test "git branch detection reads normal repos and worktree pointers" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const repo = try util.join(a, &.{ root, "repo" });
+    const nested = try util.join(a, &.{ repo, "src", "deep" });
+    try Io.Dir.cwd().createDirPath(io, nested);
+    try util.writeFile(io, try util.join(a, &.{ repo, ".git", "HEAD" }), "ref: refs/heads/feature/x\n");
+    try std.testing.expectEqualStrings("feature/x", detectGitBranch(a, io, nested));
+    try util.writeFile(io, try util.join(a, &.{ repo, ".git", "HEAD" }), "0123456789abcdef\n");
+    try std.testing.expectEqualStrings("0123456", detectGitBranch(a, io, nested));
+
+    const wt = try util.join(a, &.{ root, "wt" });
+    const gitdir = try util.join(a, &.{ root, "realgit" });
+    try Io.Dir.cwd().createDirPath(io, wt);
+    try util.writeFile(io, try util.join(a, &.{ gitdir, "HEAD" }), "ref: refs/heads/worktree-main\n");
+    try util.writeFile(io, try util.join(a, &.{ wt, ".git" }), "gitdir: ../realgit\n");
+    try std.testing.expectEqualStrings("worktree-main", detectGitBranch(a, io, wt));
 }
