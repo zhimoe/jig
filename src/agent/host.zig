@@ -90,6 +90,7 @@ pub fn applyToAgent(agent: *agent_mod.Agent, h: Hydrated) void {
     agent.settings.goal = aa.dupe(u8, h.goal) catch agent.settings.goal;
     agent.goal = agent.settings.goal;
     if (policy_mod.parseMode(h.settings.mode)) |m| agent.mode = m;
+    agent.system_prompt = agent.buildSystemPrompt() catch agent.system_prompt;
 }
 
 pub fn sessionSettings(h: Hydrated) session_mod.Settings {

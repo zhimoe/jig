@@ -383,14 +383,42 @@ pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
         else => -1,
     } else -1;
     const sep = if (text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
-    if (code != 0 and (std.mem.find(u8, text, "Operation not permitted") != null or
-        std.mem.find(u8, text, "Read-only file system") != null or
-        std.mem.find(u8, text, "Permission denied") != null))
-    {
-        const hint = "\n[sandbox hint: writes outside the workspace and $TMPDIR are denied; write scratch files inside the workspace or $TMPDIR]";
-        return .{ .content = a.print("{s}{s}[exit code {d}]{s}", .{ text, sep, code, hint }) catch text, .is_error = true };
+    if (code != 0) {
+        if (bashRecoveryHint(a, e, code, text)) |hint| {
+            return .{ .content = a.print("{s}{s}[exit code {d}]\n{s}", .{ text, sep, code, hint }) catch text, .is_error = true };
+        }
     }
     return .{ .content = a.print("{s}{s}[exit code {d}]", .{ text, sep, code }) catch text, .is_error = code != 0 };
+}
+
+pub fn bashRecoveryHint(a: Allocator, e: Env, code: i32, text: []const u8) ?[]const u8 {
+    if (code == 127 or std.mem.find(u8, text, "command not found") != null) {
+        return "[hint: command not found (exit 127). The executable is missing from PATH; use an available alternative instead of retrying it.]";
+    }
+    const net_blocked = e.sandbox != .off and !sandbox.networkEnabled(e.sandbox, e.sandbox_net);
+    if (net_blocked and (code == 6 or code == 7 or
+        std.mem.find(u8, text, "Operation not permitted") != null or
+        std.mem.find(u8, text, "Network is unreachable") != null or
+        std.mem.find(u8, text, "Could not resolve host") != null or
+        std.mem.find(u8, text, "nodename nor servname") != null))
+    {
+        return "[sandbox hint: outbound network access is disabled in the shell sandbox. Use authorized network tools (web_fetch / web_search) instead of shell networking.]";
+    }
+    if (std.mem.find(u8, text, "Operation not permitted") != null or
+        std.mem.find(u8, text, "Read-only file system") != null or
+        std.mem.find(u8, text, "Permission denied") != null)
+    {
+        const tmp = util.tempDir(e.child_env);
+        return a.print("[sandbox hint: writes outside the workspace ({s}) and $TMPDIR ({s}) are denied. Do not write to /tmp; parse output directly via pipes/stdout or write inside $TMPDIR or the workspace.]", .{ e.cwd, tmp }) catch
+            "[sandbox hint: writes outside the workspace and $TMPDIR are denied; write scratch files inside the workspace or $TMPDIR]";
+    }
+    if (std.mem.find(u8, text, " 401") != null or std.mem.find(u8, text, " 403") != null or
+        std.mem.find(u8, text, "HTTP/1.1 401") != null or std.mem.find(u8, text, "HTTP/1.1 403") != null or
+        std.mem.find(u8, text, "HTTP/2 401") != null or std.mem.find(u8, text, "HTTP/2 403") != null)
+    {
+        return "[hint: endpoint returned HTTP 401/403 (unauthorized/forbidden). Try another legitimate public source instead of retrying the same URL.]";
+    }
+    return null;
 }
 
 pub fn grep(a: Allocator, e: Env, input: json.Value) Output {
@@ -644,4 +672,31 @@ test "stripRedundantCwd removes only the workspace cd prefix" {
     try std.testing.expectEqualStrings("echo hi && ls", stripRedundantCwd(a, e, try a.print("{s}echo hi && ls", .{cd})));
     try std.testing.expectEqualStrings("cd /tmp && echo hi", stripRedundantCwd(a, e, "cd /tmp && echo hi"));
     try std.testing.expectEqualStrings("echo hi", stripRedundantCwd(a, e, "echo hi"));
+}
+
+test "bashRecoveryHint produces actionable hints for sandbox, network, 127, and 403" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(a);
+    try env.put("TMPDIR", "/var/folders/test");
+    var cancel: Cancel = .{};
+
+    const e_net_off: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = "/work", .cancel = &cancel, .sandbox = .workspace_write, .sandbox_net = .off };
+    const h_net = bashRecoveryHint(a, e_net_off, 7, "curl: (7) Failed to connect").?;
+    try std.testing.expect(std.mem.find(u8, h_net, "web_fetch") != null);
+
+    const h_cmd = bashRecoveryHint(a, e_net_off, 127, "sh: foo: command not found").?;
+    try std.testing.expect(std.mem.find(u8, h_cmd, "exit 127") != null);
+
+    const e_net_on: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = "/work", .cancel = &cancel, .sandbox = .workspace_write, .sandbox_net = .on };
+    const h_fs = bashRecoveryHint(a, e_net_on, 1, "Operation not permitted").?;
+    try std.testing.expect(std.mem.find(u8, h_fs, "/var/folders/test") != null);
+
+    const h_403 = bashRecoveryHint(a, e_net_on, 22, "HTTP/2 403 Forbidden").?;
+    try std.testing.expect(std.mem.find(u8, h_403, "401/403") != null);
 }

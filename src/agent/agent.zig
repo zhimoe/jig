@@ -64,6 +64,15 @@ pub const TurnResult = struct {
     cost_usd: f64 = 0,
     final_text: []const u8 = "",
     model: []const u8 = "",
+    duration_ms: u64 = 0,
+    time_to_first_token_ms: u64 = 0,
+    time_to_first_tool_ms: u64 = 0,
+    time_to_first_useful_result_ms: u64 = 0,
+    model_duration_ms: u64 = 0,
+    tool_duration_ms: u64 = 0,
+    approval_wait_ms: u64 = 0,
+    model_rounds: u32 = 0,
+    tool_calls: u32 = 0,
 };
 
 pub fn taintWrap(a: Allocator, source: []const u8, content: []const u8) Allocator.Error![]const u8 {
@@ -302,7 +311,10 @@ pub const Agent = struct {
                 try note.print(aa, "- MCP server {s}: {s}\n", .{ s.cfg.name, s.error_text });
             }
         }
-        return prompt.build(aa, self.io, self.env, self.cwd, &self.skills, note.items, self.mcp.hasDeferred(), "", !self.settings.no_context_files);
+        return prompt.build(aa, self.io, self.env, self.cwd, &self.skills, note.items, self.mcp.hasDeferred(), "", !self.settings.no_context_files, .{
+            .provider = self.model.provider,
+            .model = self.model.id,
+        });
     }
 
     pub fn resetConversation(self: *Agent) void {
@@ -435,16 +447,31 @@ pub const Agent = struct {
         return list.toOwnedSlice(a);
     }
 
-    fn streamCtx(self: *Agent) struct { agent: *Agent, obs: Observer } {
-        return .{ .agent = self, .obs = self.observer };
+    const StreamCtx = struct {
+        agent: *Agent,
+        obs: Observer,
+        turn_start_ms: i64,
+        first_token_ms: *u64,
+    };
+
+    fn streamCtx(self: *Agent, turn_start_ms: i64, first_token_ms: *u64) StreamCtx {
+        return .{ .agent = self, .obs = self.observer, .turn_start_ms = turn_start_ms, .first_token_ms = first_token_ms };
     }
 
     fn onText(ctx: ?*anyopaque, s: []const u8) void {
-        const c: *struct { agent: *Agent, obs: Observer } = @ptrCast(@alignCast(ctx.?));
+        const c: *StreamCtx = @ptrCast(@alignCast(ctx.?));
+        if (s.len > 0 and c.first_token_ms.* == 0) {
+            const elapsed = util.monoMs(c.agent.io) - c.turn_start_ms;
+            c.first_token_ms.* = @intCast(@max(elapsed, 1));
+        }
         c.obs.text(s);
     }
     fn onThinking(ctx: ?*anyopaque, s: []const u8) void {
-        const c: *struct { agent: *Agent, obs: Observer } = @ptrCast(@alignCast(ctx.?));
+        const c: *StreamCtx = @ptrCast(@alignCast(ctx.?));
+        if (s.len > 0 and c.first_token_ms.* == 0) {
+            const elapsed = util.monoMs(c.agent.io) - c.turn_start_ms;
+            c.first_token_ms.* = @intCast(@max(elapsed, 1));
+        }
         c.obs.thinking(s);
     }
 
@@ -666,7 +693,7 @@ pub const Agent = struct {
     ;
 
     const web_fetch_schema =
-        \\{"name":"web_fetch","description":"Fetch an http(s) URL and return its readable text (HTML is converted to text; other text returned as-is). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer","description":"max characters of returned text (default 20000)"}},"required":["url"]}}
+        \\{"name":"web_fetch","description":"Fetch an http(s) URL and return structured content (JSON with optional path/slice selection, or readable text from HTML). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"response_type":{"type":"string","enum":["auto","json","text","html"],"description":"Expected response handling (default auto)"},"select":{"type":"string","description":"Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'"},"timeout_ms":{"type":"integer","description":"Optional timeout hint in milliseconds (1000-60000)"},"max_chars":{"type":"integer","description":"max characters of returned content (default 20000)"}},"required":["url"]}}
     ;
     const web_search_schema =
         \\{"name":"web_search","description":"Search the web and return ranked titles, URLs, and snippets. Uses JIG_SEARCH_URL when configured (a query-parameter prefix such as a self-hosted SearXNG endpoint) and DuckDuckGo HTML otherwise. Blocks private/loopback hosts by default and revalidates redirects.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"number of results (default 5, max 10)"}},"required":["query"]}}
@@ -758,9 +785,69 @@ pub const Agent = struct {
         return clean.items;
     }
 
+    /// Evaluates a lightweight JSON path + slice expression such as
+    /// `data[0:5]` or `data.items[0:5].title`.
+    pub fn selectJsonPath(a: Allocator, root: json.Value, expr_in: []const u8) Allocator.Error!?json.Value {
+        const expr = std.mem.trim(u8, expr_in, " \t\r\n");
+        if (expr.len == 0) return root;
+        var current = root;
+        var i: usize = 0;
+        while (i < expr.len) {
+            if (expr[i] == '.') {
+                i += 1;
+                continue;
+            }
+            if (expr[i] == '[') {
+                const close = std.mem.findScalarPos(u8, expr, i + 1, ']') orelse return null;
+                const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t");
+                if (current != .array) return null;
+                const arr = current.array.items;
+                if (std.mem.findScalar(u8, inner, ':')) |colon| {
+                    const start_str = std.mem.trim(u8, inner[0..colon], " \t");
+                    const end_str = std.mem.trim(u8, inner[colon + 1 ..], " \t");
+                    const start_idx: usize = if (start_str.len == 0) 0 else (std.fmt.parseInt(usize, start_str, 10) catch return null);
+                    const end_idx: usize = if (end_str.len == 0) arr.len else (std.fmt.parseInt(usize, end_str, 10) catch return null);
+                    const lo = @min(start_idx, arr.len);
+                    const hi = @min(end_idx, arr.len);
+                    var sliced = json.emptyArray(a);
+                    if (lo < hi) {
+                        for (arr[lo..hi]) |item| try json.push(&sliced, item);
+                    }
+                    current = sliced;
+                } else {
+                    const idx = std.fmt.parseInt(usize, inner, 10) catch return null;
+                    if (idx >= arr.len) return null;
+                    current = arr[idx];
+                }
+                i = close + 1;
+                continue;
+            }
+            var end = i;
+            while (end < expr.len and expr[end] != '.' and expr[end] != '[') : (end += 1) {}
+            const key = expr[i..end];
+            if (key.len == 0) return null;
+            if (current == .object) {
+                current = json.get(current, key) orelse return null;
+            } else if (current == .array) {
+                // Project field across each object in the array.
+                var projected = json.emptyArray(a);
+                for (current.array.items) |elem| {
+                    if (json.get(elem, key)) |v| try json.push(&projected, v);
+                }
+                current = projected;
+            } else {
+                return null;
+            }
+            i = end;
+        }
+        return current;
+    }
+
     fn webFetch(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
         var url = json.str(input, "url");
         if (url.len == 0) return .{ .content = "url is required", .is_error = true };
+        const response_type = json.strOr(input, "response_type", "auto");
+        const select_expr = json.str(input, "select");
         const max_chars: usize = @intCast(std.math.clamp(json.intOr(input, "max_chars", 20_000), 500, 200_000));
         var hop: usize = 0;
         while (hop < 4) : (hop += 1) {
@@ -770,8 +857,12 @@ pub const Agent = struct {
             var hbuf: [std.Io.net.HostName.max_len]u8 = undefined;
             const host = std.Io.net.HostName.fromUri(uri, &hbuf) catch return .{ .content = "invalid URL host", .is_error = true };
             if (hostIsPrivate(host.bytes)) return .{ .content = a.print("refusing to fetch private/loopback host '{s}'", .{host.bytes}) catch "private host blocked", .is_error = true };
+            const accept_hdr = if (eql(u8, response_type, "json") or select_expr.len > 0)
+                "application/json,text/plain;q=0.8,*/*;q=0.5"
+            else
+                "text/html,text/plain,application/json;q=0.9,*/*;q=0.5";
             const fetched = self.http.fetch(a, .GET, url, &.{
-                .{ .name = "accept", .value = "text/html,text/plain,application/json;q=0.9,*/*;q=0.5" },
+                .{ .name = "accept", .value = accept_hdr },
                 .{ .name = "user-agent", .value = "jig/" ++ @import("build_options").version },
             }, null, 2 << 20);
             if (fetched.err.len > 0) return .{ .content = a.print("fetch failed: {s}", .{fetched.err}) catch "fetch failed", .is_error = true };
@@ -789,11 +880,63 @@ pub const Agent = struct {
                 }
                 continue;
             }
+            if (fetched.status == 401 or fetched.status == 403) {
+                return .{
+                    .content = a.print("HTTP {d} fetching {s}\n[hint: source returned {d} (unauthorized/forbidden); try another legitimate public source instead of retrying unchanged.]", .{ fetched.status, url, fetched.status }) catch "HTTP error",
+                    .is_error = true,
+                };
+            }
             if (fetched.status < 200 or fetched.status >= 300) return .{ .content = a.print("HTTP {d} fetching {s}", .{ fetched.status, url }) catch "HTTP error", .is_error = true };
-            const is_html = std.ascii.findIgnoreCase(fetched.content_type, "html") != null;
+            const fetched_at = @divFloor(util.nowNs(self.io), std.time.ns_per_s);
+            const looks_json = eql(u8, response_type, "json") or select_expr.len > 0 or std.ascii.findIgnoreCase(fetched.content_type, "json") != null;
+            if (looks_json and !eql(u8, response_type, "html") and !eql(u8, response_type, "text")) {
+                if (json.parse(a, fetched.body)) |parsed_json| {
+                    const selected = if (select_expr.len > 0)
+                        (selectJsonPath(a, parsed_json, select_expr) catch null) orelse {
+                            return .{
+                                .content = a.print("JSON selector '{s}' did not match response from {s} (HTTP {d})", .{ select_expr, url, fetched.status }) catch "selector not found",
+                                .is_error = true,
+                            };
+                        }
+                    else
+                        parsed_json;
+                    const data_str = json.stringify(a, selected) catch fetched.body;
+                    const is_truncated = data_str.len > max_chars;
+                    if (!is_truncated) {
+                        const envelope = json.object(a, .{
+                            .status = fetched.status,
+                            .truncated = false,
+                            .source = url,
+                            .fetched_at = fetched_at,
+                            .data = selected,
+                        }) catch null;
+                        if (envelope) |env_val| {
+                            if (json.stringify(a, env_val)) |out_s| return .{ .content = out_s } else |_| {}
+                        }
+                    }
+                    const shown = util.cutUtf8(data_str, max_chars);
+                    return .{
+                        .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nTruncated: true\n\n{s}\n[truncated; pass a narrower `select` path (e.g. \"data[0:5]\") or higher `max_chars` to read complete data]", .{ fetched.status, url, fetched_at, shown }) catch shown,
+                    };
+                } else |_| {
+                    if (eql(u8, response_type, "json") or select_expr.len > 0) {
+                        return .{ .content = a.print("response from {s} is not valid JSON (Content-Type: {s})", .{ url, fetched.content_type }) catch "invalid JSON", .is_error = true };
+                    }
+                }
+            }
+            const is_html = eql(u8, response_type, "html") or (eql(u8, response_type, "auto") and std.ascii.findIgnoreCase(fetched.content_type, "html") != null);
             const body = if (is_html) (htmlToText(a, fetched.body) catch fetched.body) else fetched.body;
-            const shown = if (body.len > max_chars) util.cutUtf8(body, max_chars) else body;
-            return .{ .content = a.print("URL: {s}\nContent-Type: {s}\n\n{s}{s}", .{ url, fetched.content_type, shown, if (body.len > max_chars) "\n[truncated]" else "" }) catch shown };
+            const is_truncated = body.len > max_chars;
+            const shown = if (is_truncated) util.cutUtf8(body, max_chars) else body;
+            return .{ .content = a.print("URL: {s}\nStatus: {d}\nContent-Type: {s}\nFetched-At: {d}\nTruncated: {s}\n\n{s}{s}", .{
+                url,
+                fetched.status,
+                fetched.content_type,
+                fetched_at,
+                if (is_truncated) "true" else "false",
+                shown,
+                if (is_truncated) "\n[truncated; increase max_chars if more content is needed]" else "",
+            }) catch shown };
         }
         return .{ .content = "too many redirects", .is_error = true };
     }
@@ -1911,6 +2054,7 @@ pub const Agent = struct {
     }
 
     pub fn continueTurn(self: *Agent) TurnResult {
+        const turn_start_ms = util.monoMs(self.io);
         var result: TurnResult = .{ .model = self.model.id };
         var nudge_count: usize = 0;
         var goal_checks: usize = 0;
@@ -1920,7 +2064,7 @@ pub const Agent = struct {
         var last_test_cmd: []const u8 = "";
         var last_action_sig: []const u8 = "";
         var step: u32 = 0;
-        const deadline_ms: i64 = if (self.settings.timeout_ms > 0) util.monoMs(self.io) + @as(i64, self.settings.timeout_ms) else 0;
+        const deadline_ms: i64 = if (self.settings.timeout_ms > 0) turn_start_ms + @as(i64, self.settings.timeout_ms) else 0;
         while (step < self.settings.max_turns) : (step += 1) {
             if (deadline_ms > 0 and util.monoMs(self.io) >= deadline_ms) {
                 result.stop_reason = "timeout";
@@ -1984,10 +2128,11 @@ pub const Agent = struct {
                     .total_ms = remaining_total_ms,
                 },
             };
-            var sctx = self.streamCtx();
+            var sctx = self.streamCtx(turn_start_ms, &result.time_to_first_token_ms);
             const cb: provider.Callbacks = .{ .ctx = &sctx, .on_text = Agent.onText, .on_thinking = Agent.onThinking };
 
             const aa = self.arena.allocator();
+            const model_start_ms = util.monoMs(self.io);
             var resp: provider.Response = undefined;
             var attempt: usize = 0;
             while (true) : (attempt += 1) {
@@ -2014,6 +2159,8 @@ pub const Agent = struct {
                 self.observer.status(a.print("Provider error ({s}); retrying in {d}ms...", .{ util.firstLine(resp.err, 160), wait_ms }) catch "retrying...");
                 Io.sleep(self.io, Io.Duration.fromMilliseconds(wait_ms), .awake) catch {};
             }
+            result.model_rounds += 1;
+            result.model_duration_ms += @intCast(@max(util.monoMs(self.io) - model_start_ms, 0));
             result.steps = step + 1;
             if (resp.tokens_in > 0) self.last_prompt_tokens = resp.tokens_in;
             result.tokens_in += resp.tokens_in;
@@ -2172,6 +2319,12 @@ pub const Agent = struct {
                 false;
             if (batch_sig) |sig| last_action_sig = aa.dupe(u8, sig) catch last_action_sig;
 
+            const tool_batch_start_ms = util.monoMs(self.io);
+            if (tool_use_count > 0 and result.time_to_first_tool_ms == 0) {
+                result.time_to_first_tool_ms = @intCast(@max(tool_batch_start_ms - turn_start_ms, 1));
+            }
+            result.tool_calls += @intCast(tool_use_count);
+
             var ran_parallel = false;
             if (repeat_blocked) {
                 for (blocks) |b| {
@@ -2269,6 +2422,9 @@ pub const Agent = struct {
                         var content = outcome.content;
                         content = redact_mod.redact(a, content, self.env) catch content;
                         if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
+                        if (!outcome.is_error and result.time_to_first_useful_result_ms == 0) {
+                            result.time_to_first_useful_result_ms = @intCast(@max(util.monoMs(self.io) - turn_start_ms, 1));
+                        }
                         const for_model = if (outcome.trusted) (aa.dupe(u8, content) catch content) else (taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content);
                         json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, outcome.is_error) catch continue) catch continue;
                     }
@@ -2301,11 +2457,15 @@ pub const Agent = struct {
                     if (content.len > tools.max_output) content = util.truncateMiddle(a, content, tools.max_output) catch content;
                     content = redact_mod.redact(a, content, self.env) catch content;
                     if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
+                    if (!outcome.is_error and result.time_to_first_useful_result_ms == 0) {
+                        result.time_to_first_useful_result_ms = @intCast(@max(util.monoMs(self.io) - turn_start_ms, 1));
+                    }
                     const for_model = if (outcome.trusted) (aa.dupe(u8, content) catch content) else (taintWrap(aa, aa.print("tool:{s}", .{name}) catch "tool", content) catch content);
                     json.push(&result_blocks, provider.toolResultBlock(aa, id, for_model, outcome.is_error) catch continue) catch continue;
                     if (self.cancel.requested()) break;
                 }
             }
+            result.tool_duration_ms += @intCast(@max(util.monoMs(self.io) - tool_batch_start_ms, 0));
             self.appendMessage("user", result_blocks) catch {
                 result.stop_reason = "error";
                 result.err = "out of memory";
@@ -2321,6 +2481,7 @@ pub const Agent = struct {
             result.err = "maximum number of steps reached";
         }
         if (result.stop_reason.len == 0) result.stop_reason = "end_turn";
+        result.duration_ms = @intCast(@max(util.monoMs(self.io) - turn_start_ms, 0));
         if (self.observer.on_agent_end) |f| f(self.observer.ctx, &result);
         return result;
     }
@@ -2482,4 +2643,17 @@ test "double compaction preserves metadata, tool pairing, fork, and rewind" {
     try std.testing.expectEqual(@as(usize, 1), r_full.restored);
     try std.testing.expect(!util.exists(io, f2));
     try std.testing.expectEqualStrings("f1_orig", util.readFile(a, io, f1, 1024).?);
+}
+
+test "selectJsonPath slices arrays and projects fields" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try json.parse(a, "{\"data\":[{\"title\":\"A\"},{\"title\":\"B\"},{\"title\":\"C\"}]}");
+    const sliced = (try Agent.selectJsonPath(a, doc, "data[0:2].title")).?;
+    const s = try json.stringify(a, sliced);
+    try std.testing.expectEqualStrings("[\"A\",\"B\"]", s);
+    const single = (try Agent.selectJsonPath(a, doc, "data[1].title")).?;
+    try std.testing.expectEqualStrings("B", json.asStr(single).?);
+    try std.testing.expect((try Agent.selectJsonPath(a, doc, "data[9].title")) == null);
 }

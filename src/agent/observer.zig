@@ -186,6 +186,18 @@ pub const Jsonl = struct {
             .finalText = res.final_text,
             .turns = self.turn_count,
             .toolCalls = self.tool_count,
+            .metrics = .{
+                .duration_ms = res.duration_ms,
+                .time_to_first_token_ms = res.time_to_first_token_ms,
+                .time_to_first_tool_ms = res.time_to_first_tool_ms,
+                .time_to_first_useful_result_ms = res.time_to_first_useful_result_ms,
+                .model_duration_ms = res.model_duration_ms,
+                .tool_duration_ms = res.tool_duration_ms,
+                .approval_wait_ms = res.approval_wait_ms,
+                .model_rounds = res.model_rounds,
+                .tool_calls = res.tool_calls,
+                .cache_hit_tokens = res.cache_read,
+            },
         }) catch return);
     }
 };
@@ -227,6 +239,18 @@ pub fn singleResult(gpa: Allocator, io: Io, result: agent_mod.TurnResult, obs: *
             },
             .stop_reason = result.stop_reason,
             .errors = errs,
+            .metrics = .{
+                .duration_ms = result.duration_ms,
+                .time_to_first_token_ms = result.time_to_first_token_ms,
+                .time_to_first_tool_ms = result.time_to_first_tool_ms,
+                .time_to_first_useful_result_ms = result.time_to_first_useful_result_ms,
+                .model_duration_ms = result.model_duration_ms,
+                .tool_duration_ms = result.tool_duration_ms,
+                .approval_wait_ms = result.approval_wait_ms,
+                .model_rounds = result.model_rounds,
+                .tool_calls = result.tool_calls,
+                .cache_hit_tokens = result.cache_read,
+            },
         },
     }) catch return;
     const text = json.stringifyOpts(a, v, .{ .pretty = true }) catch return;
