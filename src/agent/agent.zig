@@ -693,7 +693,7 @@ pub const Agent = struct {
     ;
 
     const web_fetch_schema =
-        \\{"name":"web_fetch","description":"Fetch an http(s) URL and return structured content (JSON with optional path/slice selection, or readable text from HTML). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"response_type":{"type":"string","enum":["auto","json","text","html"],"description":"Expected response handling (default auto)"},"select":{"type":"string","description":"Optional JSON path/slice selector such as 'data[0:5]' or 'data[0:5].title'"},"timeout_ms":{"type":"integer","description":"Optional timeout hint in milliseconds (1000-60000)"},"max_chars":{"type":"integer","description":"max characters of returned content (default 20000)"}},"required":["url"]}}
+        \\{"name":"web_fetch","description":"Fetch an http(s) URL (or try candidate URLs in `urls` and return the first valid 2xx response). Auto-detects JSON/HTML/text from Content-Type. Supports multi-field JSON selection via `select` (e.g. 'a,b', 'data[0:5].[target.title,detail_text]', or 'data[0:5].{title:target.title,heat:detail_text}'). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"type":"array","items":{"type":"string"},"description":"Optional list of candidate URLs; tries candidates and returns the first valid 2xx response"},"response_type":{"type":"string","enum":["auto","json","text","html"],"description":"Expected response handling (default auto)"},"select":{"type":"string","description":"Optional JSON selector: path ('data.title'), slice ('data[0:5]'), multi-field ('a,b' or 'data[0:5].[a,b]'), or aliased projection ('data[0:5].{alias:path}')"},"timeout_ms":{"type":"integer","description":"Optional timeout hint in milliseconds (1000-60000)"},"max_chars":{"type":"integer","description":"max characters of returned content (default 20000)"}}}}
     ;
     const web_search_schema =
         \\{"name":"web_search","description":"Search the web and return ranked titles, URLs, and snippets. Uses JIG_SEARCH_URL when configured (a query-parameter prefix such as a self-hosted SearXNG endpoint) and DuckDuckGo HTML otherwise. Blocks private/loopback hosts by default and revalidates redirects.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"number of results (default 5, max 10)"}},"required":["query"]}}
@@ -788,11 +788,43 @@ pub const Agent = struct {
     pub const selectJsonPath = tools.selectJsonPath;
 
     fn webFetch(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
-        var url = json.str(input, "url");
-        if (url.len == 0) return .{ .content = "url is required", .is_error = true };
+        var candidates: std.ArrayList([]const u8) = .empty;
+        const single_url = std.mem.trim(u8, json.str(input, "url"), " \t\r\n");
+        if (single_url.len > 0) candidates.append(a, single_url) catch {};
+        if (json.get(input, "urls")) |urls_val| {
+            if (urls_val == .array) {
+                for (urls_val.array.items) |item| {
+                    if (item == .string) {
+                        const u = std.mem.trim(u8, item.string, " \t\r\n");
+                        if (u.len > 0) candidates.append(a, u) catch {};
+                    }
+                }
+            }
+        }
+        if (candidates.items.len == 0) return .{ .content = "url or urls is required", .is_error = true };
         const response_type = json.strOr(input, "response_type", "auto");
         const select_expr = json.str(input, "select");
         const max_chars: usize = @intCast(std.math.clamp(json.intOr(input, "max_chars", 20_000), 500, 200_000));
+        if (candidates.items.len == 1) {
+            return self.webFetchSingle(a, candidates.items[0], response_type, select_expr, max_chars);
+        }
+        var errs: std.ArrayList(u8) = .empty;
+        for (candidates.items) |cand| {
+            const out = self.webFetchSingle(a, cand, response_type, select_expr, max_chars);
+            if (!out.is_error) return out;
+            if (errs.items.len > 0) errs.appendSlice(a, "\n- ") catch {};
+            errs.appendSlice(a, cand) catch {};
+            errs.appendSlice(a, ": ") catch {};
+            errs.appendSlice(a, util.cutUtf8(out.content, 160)) catch {};
+        }
+        return .{
+            .content = a.print("all candidate URLs failed:\n- {s}", .{errs.items}) catch "all candidate URLs failed",
+            .is_error = true,
+        };
+    }
+
+    fn webFetchSingle(self: *Agent, a: Allocator, initial_url: []const u8, response_type: []const u8, select_expr: []const u8, max_chars: usize) ToolOutcome {
+        var url = initial_url;
         var hop: usize = 0;
         while (hop < 4) : (hop += 1) {
             const uri = std.Uri.parse(url) catch return .{ .content = "invalid URL", .is_error = true };
@@ -830,16 +862,31 @@ pub const Agent = struct {
                     .is_error = true,
                 };
             }
-            if (fetched.status < 200 or fetched.status >= 300) return .{ .content = a.print("HTTP {d} fetching {s}", .{ fetched.status, url }) catch "HTTP error", .is_error = true };
+            if (fetched.status == 404) {
+                return .{
+                    .content = a.print("HTTP 404 fetching {s}\n[hint: endpoint not found; a missing API path does not prove absence—verify via an alternative official page, feed, or web_search before asserting non-existence.]", .{url}) catch "HTTP 404",
+                    .is_error = true,
+                };
+            }
+            if (fetched.status < 200 or fetched.status >= 300) {
+                return .{ .content = a.print("HTTP {d} fetching {s}", .{ fetched.status, url }) catch "HTTP error", .is_error = true };
+            }
             const fetched_at = @divFloor(util.nowNs(self.io), std.time.ns_per_s);
-            const looks_json = eql(u8, response_type, "json") or select_expr.len > 0 or std.ascii.findIgnoreCase(fetched.content_type, "json") != null;
-            if (looks_json and !eql(u8, response_type, "html") and !eql(u8, response_type, "text")) {
+            const is_json_ct = std.ascii.findIgnoreCase(fetched.content_type, "json") != null;
+            const is_non_json_ct = std.ascii.findIgnoreCase(fetched.content_type, "html") != null or std.ascii.findIgnoreCase(fetched.content_type, "xml") != null;
+            const trimmed_body = std.mem.trim(u8, fetched.body, " \t\r\n");
+            const looks_json_body = trimmed_body.len > 0 and (trimmed_body[0] == '{' or trimmed_body[0] == '[');
+            const should_try_json = eql(u8, response_type, "json") or (eql(u8, response_type, "auto") and (is_json_ct or (!is_non_json_ct and looks_json_body)));
+            if (should_try_json) {
                 if (json.parse(a, fetched.body)) |parsed_json| {
                     const selected = if (select_expr.len > 0)
                         (selectJsonPath(a, parsed_json, select_expr) catch null) orelse {
+                            const structure = tools.describeJsonStructure(a, parsed_json) catch "unknown";
+                            const preview_limit = @min(max_chars, 4000);
+                            const compact_json = json.stringify(a, parsed_json) catch fetched.body;
+                            const shown_prev = util.cutUtf8(compact_json, preview_limit);
                             return .{
-                                .content = a.print("JSON selector '{s}' did not match response from {s} (HTTP {d})", .{ select_expr, url, fetched.status }) catch "selector not found",
-                                .is_error = true,
+                                .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nSelector-Miss: '{s}' did not match\nStructure: {s}\n\n{s}\n[hint: supported select syntax: a.b, a,b, items[0:5].[a,b], items[0:5].{{alias:path}}]", .{ fetched.status, url, fetched_at, select_expr, structure, shown_prev }) catch "selector not found",
                             };
                         }
                     else
@@ -847,6 +894,20 @@ pub const Agent = struct {
                     const data_str = json.stringify(a, selected) catch fetched.body;
                     const is_truncated = data_str.len > max_chars;
                     if (!is_truncated) {
+                        const is_empty_arr = selected == .array and selected.array.items.len == 0;
+                        if (is_empty_arr) {
+                            const env_with_hint = json.object(a, .{
+                                .status = fetched.status,
+                                .truncated = false,
+                                .source = url,
+                                .fetched_at = fetched_at,
+                                .data = selected,
+                                .hint = "Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence.",
+                            }) catch null;
+                            if (env_with_hint) |env_val| {
+                                if (json.stringify(a, env_val)) |out_s| return .{ .content = out_s } else |_| {}
+                            }
+                        }
                         const envelope = json.object(a, .{
                             .status = fetched.status,
                             .truncated = false,
@@ -860,10 +921,10 @@ pub const Agent = struct {
                     }
                     const shown = util.cutUtf8(data_str, max_chars);
                     return .{
-                        .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nTruncated: true\n\n{s}\n[truncated; pass a narrower `select` path (e.g. \"data[0:5]\") or higher `max_chars` to read complete data]", .{ fetched.status, url, fetched_at, shown }) catch shown,
+                        .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nTruncated: true\n\n{s}\n[truncated; pass a narrower `select` path (e.g. \"data[0:5].[a,b]\") or higher `max_chars` to read complete data]", .{ fetched.status, url, fetched_at, shown }) catch shown,
                     };
                 } else |_| {
-                    if (eql(u8, response_type, "json") or select_expr.len > 0) {
+                    if (eql(u8, response_type, "json")) {
                         return .{ .content = a.print("response from {s} is not valid JSON (Content-Type: {s})", .{ url, fetched.content_type }) catch "invalid JSON", .is_error = true };
                     }
                 }
@@ -2600,4 +2661,16 @@ test "selectJsonPath slices arrays and projects fields" {
     const single = (try Agent.selectJsonPath(a, doc, "data[1].title")).?;
     try std.testing.expectEqualStrings("B", json.asStr(single).?);
     try std.testing.expect((try Agent.selectJsonPath(a, doc, "data[9].title")) == null);
+
+    const rich = try json.parse(a, "{\"userId\":1,\"id\":2,\"items\":[{\"target\":{\"title\":\"T1\"},\"heat\":\"100\"},{\"target\":{\"title\":\"T2\"},\"heat\":\"50\"}]}");
+    const multi = (try Agent.selectJsonPath(a, rich, "userId,id")).?;
+    try std.testing.expectEqual(@as(i64, 1), json.intOr(multi, "userId", 0));
+    try std.testing.expectEqual(@as(i64, 2), json.intOr(multi, "id", 0));
+    const proj = (try Agent.selectJsonPath(a, rich, "items[0:2].{title:target.title,heat:heat}")).?;
+    const proj_s = try json.stringify(a, proj);
+    try std.testing.expect(std.mem.find(u8, proj_s, "\"title\":\"T1\"") != null);
+    try std.testing.expect(std.mem.find(u8, proj_s, "\"heat\":\"50\"") != null);
+    const desc = try tools.describeJsonStructure(a, rich);
+    try std.testing.expect(std.mem.find(u8, desc, "userId") != null);
+    try std.testing.expect(std.mem.find(u8, desc, "items") != null);
 }

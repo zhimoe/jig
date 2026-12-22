@@ -103,7 +103,14 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     if (sel.len != 0) {
         if (json.get(input, "offset") != null or json.get(input, "limit") != null) return .{ .content = "Use select without offset or limit", .is_error = true };
         const root = json.parse(a, data) catch return .{ .content = "Invalid JSON", .is_error = true };
-        const value = (selectJsonPath(a, root, sel) catch null) orelse return .{ .content = "JSON selector did not match. Try [4].title or data[0:5]", .is_error = true };
+        const value = (selectJsonPath(a, root, sel) catch null) orelse {
+            const structure = describeJsonStructure(a, root) catch "unknown";
+            if (data.len <= 1024) {
+                const compact = json.stringify(a, root) catch data;
+                return Output.err(a, "JSON selector '{s}' did not match. Structure: {s}. Content: {s}", .{ sel, structure, compact });
+            }
+            return Output.err(a, "JSON selector '{s}' did not match. Structure: {s}", .{ sel, structure });
+        };
         const encoded = json.stringify(a, value) catch return .{ .content = "Cannot encode selection", .is_error = true };
         if (encoded.len > max_output) return .{ .content = "Select a narrower slice or field", .is_error = true };
         return .{ .content = encoded };
@@ -714,24 +721,289 @@ test "bashRecoveryHint produces actionable hints for sandbox, network, 127, and 
     try std.testing.expect(std.mem.find(u8, h_403, "401/403") != null);
 }
 
-/// Evaluates a lightweight JSON path + slice expression such as
-/// `data[0:5]` or `data.items[0:5].title`.
+fn jsonShortType(a: Allocator, v: json.Value) Allocator.Error![]const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => "bool",
+        .integer, .float, .number_string => "number",
+        .string => "string",
+        .object => |m| a.print("object[{d}]", .{m.count()}),
+        .array => |arr| blk: {
+            if (arr.items.len > 0 and arr.items[0] == .object and arr.items[0].object.count() > 0) {
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(a, try a.print("array[{d}] of {{", .{arr.items.len}));
+                var it = arr.items[0].object.iterator();
+                var n: usize = 0;
+                while (it.next()) |entry| {
+                    if (n >= 6) {
+                        try out.appendSlice(a, ", ...");
+                        break;
+                    }
+                    if (n > 0) try out.appendSlice(a, ", ");
+                    try out.appendSlice(a, entry.key_ptr.*);
+                    n += 1;
+                }
+                try out.append(a, '}');
+                break :blk out.items;
+            }
+            break :blk a.print("array[{d}]", .{arr.items.len});
+        },
+    };
+}
+
+/// Returns a compact summary of a JSON value's top-level keys/types or array element fields.
+pub fn describeJsonStructure(a: Allocator, val: json.Value) Allocator.Error![]const u8 {
+    return switch (val) {
+        .object => |map| blk: {
+            if (map.count() == 0) break :blk "object {}";
+            var out: std.ArrayList(u8) = .empty;
+            try out.appendSlice(a, "object {");
+            var it = map.iterator();
+            var n: usize = 0;
+            while (it.next()) |entry| {
+                if (n >= 16) {
+                    try out.appendSlice(a, try a.print(", ... (+{d} more)", .{map.count() - 16}));
+                    break;
+                }
+                if (n > 0) try out.appendSlice(a, ", ");
+                try out.appendSlice(a, entry.key_ptr.*);
+                try out.appendSlice(a, " (");
+                try out.appendSlice(a, try jsonShortType(a, entry.value_ptr.*));
+                try out.append(a, ')');
+                n += 1;
+            }
+            try out.append(a, '}');
+            break :blk out.items;
+        },
+        .array => |arr| blk: {
+            if (arr.items.len == 0) break :blk "array[0]";
+            if (arr.items[0] == .object) {
+                const first = arr.items[0].object;
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(a, try a.print("array[{d}] of object {{", .{arr.items.len}));
+                var it = first.iterator();
+                var n: usize = 0;
+                while (it.next()) |entry| {
+                    if (n >= 12) {
+                        try out.appendSlice(a, try a.print(", ... (+{d} more)", .{first.count() - 12}));
+                        break;
+                    }
+                    if (n > 0) try out.appendSlice(a, ", ");
+                    try out.appendSlice(a, entry.key_ptr.*);
+                    n += 1;
+                }
+                try out.append(a, '}');
+                break :blk out.items;
+            }
+            break :blk a.print("array[{d}] of {s}", .{ arr.items.len, try jsonShortType(a, arr.items[0]) });
+        },
+        else => jsonShortType(a, val),
+    };
+}
+
+const FieldSpec = struct {
+    alias: []const u8,
+    path: []const u8,
+};
+
+fn findMatchingDelim(s: []const u8, start: usize, open: u8, close: u8) ?usize {
+    var depth: usize = 0;
+    var quote: u8 = 0;
+    var i: usize = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (quote != 0) {
+            if (c == '\\' and i + 1 < s.len) {
+                i += 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+        } else if (c == open) {
+            depth += 1;
+        } else if (c == close) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
+fn splitTopLevel(a: Allocator, s: []const u8, sep: u8) Allocator.Error!?[]const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var b_depth: isize = 0;
+    var c_depth: isize = 0;
+    var quote: u8 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (quote != 0) {
+            if (c == '\\' and i + 1 < s.len) {
+                i += 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+        } else if (c == '[') {
+            b_depth += 1;
+        } else if (c == ']') {
+            b_depth -= 1;
+            if (b_depth < 0) return null;
+        } else if (c == '{') {
+            c_depth += 1;
+        } else if (c == '}') {
+            c_depth -= 1;
+            if (c_depth < 0) return null;
+        } else if (c == sep and b_depth == 0 and c_depth == 0) {
+            try parts.append(a, s[start..i]);
+            start = i + 1;
+        }
+    }
+    if (quote != 0 or b_depth != 0 or c_depth != 0) return null;
+    try parts.append(a, s[start..]);
+    return parts.items;
+}
+
+fn findTopLevelChar(s: []const u8, ch: u8) ?usize {
+    var b_depth: isize = 0;
+    var c_depth: isize = 0;
+    var quote: u8 = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (quote != 0) {
+            if (c == '\\' and i + 1 < s.len) {
+                i += 1;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            quote = c;
+        } else if (c == '[') {
+            b_depth += 1;
+        } else if (c == ']') {
+            b_depth -= 1;
+        } else if (c == '{') {
+            c_depth += 1;
+        } else if (c == '}') {
+            c_depth -= 1;
+        } else if (c == ch and b_depth == 0 and c_depth == 0) {
+            return i;
+        }
+    }
+    return null;
+}
+
+fn unquoteSimple(s: []const u8) []const u8 {
+    if (s.len >= 2 and ((s[0] == '\'' and s[s.len - 1] == '\'') or (s[0] == '"' and s[s.len - 1] == '"'))) {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+fn parseFieldSpecs(a: Allocator, parts: []const []const u8) Allocator.Error!?[]const FieldSpec {
+    var specs: std.ArrayList(FieldSpec) = .empty;
+    for (parts) |raw| {
+        const item = std.mem.trim(u8, raw, " \t\r\n");
+        if (item.len == 0) return null;
+        if (findTopLevelChar(item, ':')) |colon| {
+            const alias = unquoteSimple(std.mem.trim(u8, item[0..colon], " \t\r\n"));
+            const path = unquoteSimple(std.mem.trim(u8, item[colon + 1 ..], " \t\r\n"));
+            if (alias.len == 0 or path.len == 0) return null;
+            try specs.append(a, .{ .alias = alias, .path = path });
+        } else {
+            const clean = unquoteSimple(item);
+            if (clean.len == 0) return null;
+            try specs.append(a, .{ .alias = clean, .path = clean });
+        }
+    }
+    if (specs.items.len == 0) return null;
+    return specs.items;
+}
+
+fn projectFieldsSingle(a: Allocator, cur: json.Value, specs: []const FieldSpec) Allocator.Error!?json.Value {
+    var out = json.emptyObject();
+    for (specs) |spec| {
+        if (try selectJsonPath(a, cur, spec.path)) |val| {
+            try json.put(a, &out, spec.alias, val);
+        }
+    }
+    if (out.object.count() == 0) return null;
+    return out;
+}
+
+fn projectFields(a: Allocator, cur: json.Value, specs: []const FieldSpec) Allocator.Error!?json.Value {
+    if (cur == .array) {
+        var arr = json.emptyArray(a);
+        for (cur.array.items) |elem| {
+            if (try projectFieldsSingle(a, elem, specs)) |projected| {
+                try json.push(&arr, projected);
+            }
+        }
+        if (cur.array.items.len != 0 and arr.array.items.len == 0) return null;
+        return arr;
+    }
+    return projectFieldsSingle(a, cur, specs);
+}
+
+/// Evaluates a lightweight JSON path, slice, and multi-field projection expression such as
+/// `data[0:5]`, `a,b`, `data.items[0:5].[title,score]`, or `data.items[0:5].{name:title,by:author.name}`.
 pub fn selectJsonPath(a: Allocator, root: json.Value, expr_in: []const u8) Allocator.Error!?json.Value {
-    const expr = std.mem.trim(u8, expr_in, " \t\r\n");
-    if (expr.len == 0) return root;
+    var expr = std.mem.trim(u8, expr_in, " \t\r\n");
+    if (expr.len == 0 or std.mem.eql(u8, expr, "$")) return root;
+    if (std.mem.startsWith(u8, expr, "$.")) {
+        expr = std.mem.trim(u8, expr[2..], " \t\r\n");
+        if (expr.len == 0) return root;
+    }
+
+    if (try splitTopLevel(a, expr, ',')) |top_parts| {
+        if (top_parts.len > 1) {
+            const specs = (try parseFieldSpecs(a, top_parts)) orelse return null;
+            return projectFields(a, root, specs);
+        }
+    } else return null;
+
     var current = root;
     var i: usize = 0;
     while (i < expr.len) {
-        if (expr[i] == '.') {
+        if (expr[i] == '.' or expr[i] == ' ' or expr[i] == '\t' or expr[i] == '\n' or expr[i] == '\r') {
             i += 1;
             continue;
         }
+        if (expr[i] == '{') {
+            const close = findMatchingDelim(expr, i, '{', '}') orelse return null;
+            const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t\r\n");
+            const parts = (try splitTopLevel(a, inner, ',')) orelse return null;
+            const specs = (try parseFieldSpecs(a, parts)) orelse return null;
+            current = (try projectFields(a, current, specs)) orelse return null;
+            i = close + 1;
+            continue;
+        }
         if (expr[i] == '[') {
-            const close = std.mem.findScalarPos(u8, expr, i + 1, ']') orelse return null;
-            const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t");
-            if (current != .array) return null;
-            const arr = current.array.items;
+            const close = findMatchingDelim(expr, i, '[', ']') orelse return null;
+            const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t\r\n");
+            if (inner.len == 0) return null;
+            if (try splitTopLevel(a, inner, ',')) |parts| {
+                if (parts.len > 1) {
+                    const specs = (try parseFieldSpecs(a, parts)) orelse return null;
+                    current = (try projectFields(a, current, specs)) orelse return null;
+                    i = close + 1;
+                    continue;
+                }
+            } else return null;
+
             if (std.mem.findScalar(u8, inner, ':')) |colon| {
+                if (current != .array) return null;
+                const arr = current.array.items;
                 const start_str = std.mem.trim(u8, inner[0..colon], " \t");
                 const end_str = std.mem.trim(u8, inner[colon + 1 ..], " \t");
                 const start_idx: usize = if (start_str.len == 0) 0 else (std.fmt.parseInt(usize, start_str, 10) catch return null);
@@ -743,17 +1015,31 @@ pub fn selectJsonPath(a: Allocator, root: json.Value, expr_in: []const u8) Alloc
                     for (arr[lo..hi]) |item| try json.push(&sliced, item);
                 }
                 current = sliced;
-            } else {
-                const idx = std.fmt.parseInt(usize, inner, 10) catch return null;
+            } else if (std.fmt.parseInt(usize, inner, 10)) |idx| {
+                if (current != .array) return null;
+                const arr = current.array.items;
                 if (idx >= arr.len) return null;
                 current = arr[idx];
+            } else |_| {
+                const key = unquoteSimple(inner);
+                if (key.len == 0) return null;
+                if (current == .object) {
+                    current = json.get(current, key) orelse return null;
+                } else if (current == .array) {
+                    var projected = json.emptyArray(a);
+                    for (current.array.items) |elem| {
+                        if (json.get(elem, key)) |v| try json.push(&projected, v);
+                    }
+                    if (current.array.items.len != 0 and projected.array.items.len == 0) return null;
+                    current = projected;
+                } else return null;
             }
             i = close + 1;
             continue;
         }
         var end = i;
-        while (end < expr.len and expr[end] != '.' and expr[end] != '[') : (end += 1) {}
-        const key = expr[i..end];
+        while (end < expr.len and expr[end] != '.' and expr[end] != '[' and expr[end] != '{') : (end += 1) {}
+        const key = std.mem.trim(u8, expr[i..end], " \t\r\n");
         if (key.len == 0) return null;
         if (current == .object) {
             current = json.get(current, key) orelse return null;
