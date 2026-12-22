@@ -51,7 +51,7 @@ pub const Env = struct {
 
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 16 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
+    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 16 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"select":{"type":"string","description":"JSON field, index or slice such as [4].title or data[0:5].title instead of line ranges"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
     \\{"name":"write","description":"Create or overwrite a file with the exact given content. Parent directories are created. Existing line endings and bytes elsewhere are untouched because the whole file is replaced.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
     \\{"name":"edit","description":"Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true. All bytes outside the replacement are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
     \\{"name":"bash","description":"Run a shell command in the workspace (bash -c). Returns combined stdout/stderr and the exit code. Use it to run tests, builds, git, scripts and searches that need shell tools. Commands time out after timeout_ms (default 120000, max 600000). Use non-interactive flags; stdin is closed. Set run_in_background for servers/watchers: returns an id for bash_output and bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"milliseconds (default 120000, max 600000)"},"run_in_background":{"type":"boolean","description":"start a background job and return its id immediately"}},"required":["command"]}},
@@ -97,6 +97,16 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     const valid_utf8 = std.unicode.utf8ValidateSlice(data);
     if (!valid_utf8 and std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
         return Output.ok(a, "[binary file {s}: {d} bytes; not shown as text]", .{ p, data.len });
+    }
+
+    const sel = std.mem.trim(u8, json.str(input, "select"), " \t\r\n");
+    if (sel.len != 0) {
+        if (json.get(input, "offset") != null or json.get(input, "limit") != null) return .{ .content = "Use select without offset or limit", .is_error = true };
+        const root = json.parse(a, data) catch return .{ .content = "Invalid JSON", .is_error = true };
+        const value = (selectJsonPath(a, root, sel) catch null) orelse return .{ .content = "JSON selector did not match. Try [4].title or data[0:5]", .is_error = true };
+        const encoded = json.stringify(a, value) catch return .{ .content = "Cannot encode selection", .is_error = true };
+        if (encoded.len > max_output) return .{ .content = "Select a narrower slice or field", .is_error = true };
+        return .{ .content = encoded };
     }
 
     const offset: usize = @intCast(@max(json.intOr(input, "offset", 1), 1));
@@ -559,6 +569,9 @@ test "read reports byte length and invalid UTF-8" {
     var env = std.process.Environ.Map.init(a);
     var cancel: Cancel = .{};
     const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+    try tmp.dir.writeFile(io, .{ .sub_path = "rows.json", .data = "[{\"title\":\"sea\"}]" });
+    const picked = read(a, e, try json.parse(a, "{\"path\":\"rows.json\",\"select\":\"[0].title\"}"));
+    try std.testing.expectEqualStrings("\"sea\"", picked.content);
     const r = read(a, e, try json.parse(a, "{\"path\":\"bad.txt\"}"));
     try std.testing.expect(!r.is_error);
     try std.testing.expect(std.mem.find(u8, r.content, "15 bytes") != null);
@@ -699,4 +712,63 @@ test "bashRecoveryHint produces actionable hints for sandbox, network, 127, and 
 
     const h_403 = bashRecoveryHint(a, e_net_on, 22, "HTTP/2 403 Forbidden").?;
     try std.testing.expect(std.mem.find(u8, h_403, "401/403") != null);
+}
+
+/// Evaluates a lightweight JSON path + slice expression such as
+/// `data[0:5]` or `data.items[0:5].title`.
+pub fn selectJsonPath(a: Allocator, root: json.Value, expr_in: []const u8) Allocator.Error!?json.Value {
+    const expr = std.mem.trim(u8, expr_in, " \t\r\n");
+    if (expr.len == 0) return root;
+    var current = root;
+    var i: usize = 0;
+    while (i < expr.len) {
+        if (expr[i] == '.') {
+            i += 1;
+            continue;
+        }
+        if (expr[i] == '[') {
+            const close = std.mem.findScalarPos(u8, expr, i + 1, ']') orelse return null;
+            const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t");
+            if (current != .array) return null;
+            const arr = current.array.items;
+            if (std.mem.findScalar(u8, inner, ':')) |colon| {
+                const start_str = std.mem.trim(u8, inner[0..colon], " \t");
+                const end_str = std.mem.trim(u8, inner[colon + 1 ..], " \t");
+                const start_idx: usize = if (start_str.len == 0) 0 else (std.fmt.parseInt(usize, start_str, 10) catch return null);
+                const end_idx: usize = if (end_str.len == 0) arr.len else (std.fmt.parseInt(usize, end_str, 10) catch return null);
+                const lo = @min(start_idx, arr.len);
+                const hi = @min(end_idx, arr.len);
+                var sliced = json.emptyArray(a);
+                if (lo < hi) {
+                    for (arr[lo..hi]) |item| try json.push(&sliced, item);
+                }
+                current = sliced;
+            } else {
+                const idx = std.fmt.parseInt(usize, inner, 10) catch return null;
+                if (idx >= arr.len) return null;
+                current = arr[idx];
+            }
+            i = close + 1;
+            continue;
+        }
+        var end = i;
+        while (end < expr.len and expr[end] != '.' and expr[end] != '[') : (end += 1) {}
+        const key = expr[i..end];
+        if (key.len == 0) return null;
+        if (current == .object) {
+            current = json.get(current, key) orelse return null;
+        } else if (current == .array) {
+            // Project field across each object in the array.
+            var projected = json.emptyArray(a);
+            for (current.array.items) |elem| {
+                if (json.get(elem, key)) |v| try json.push(&projected, v);
+            }
+            if (current.array.items.len != 0 and projected.array.items.len == 0) return null;
+            current = projected;
+        } else {
+            return null;
+        }
+        i = end;
+    }
+    return current;
 }

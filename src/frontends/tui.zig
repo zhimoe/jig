@@ -559,6 +559,8 @@ fn displayToolName(name: []const u8) []const u8 {
 fn formatToolSummary(a: Allocator, name: []const u8, input: json.Value) []const u8 {
     if (std.mem.eql(u8, name, "read")) {
         const p = json.str(input, "path");
+        const sel = json.str(input, "select");
+        if (sel.len > 0) return a.print("{s} → {s}", .{ p, util.firstLine(sel, 60) }) catch p;
         const off = json.int(input, "offset");
         const lim = json.int(input, "limit");
         if (p.len > 0 and off > 0 and lim > 0) {
@@ -4520,7 +4522,9 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         }
     }
 
-    const hydrated = host_mod.hydrate(ta, env, &auth, cfg_file, settings, loaded_session) catch return 1;
+    var hydrated = host_mod.hydrate(ta, env, &auth, cfg_file, settings, loaded_session) catch return 1;
+    const net = if (hydrated.settings.sandbox_net.len > 0) hydrated.settings.sandbox_net else util.trimSpace(util.getenv(env, "JIG_SANDBOX_NET"));
+    hydrated.settings.web_tools = !o.no_web_tools and sandbox_mod.networkEnabled(sandbox_mod.parseMode(hydrated.settings.sandbox), sandbox_mod.parseNet(net));
     var child_env = env.clone(ta) catch return 1;
     child_env.put("AI_AGENT", "jig") catch {};
     child_env.put("JIG_WORKSPACE", cwd) catch {};

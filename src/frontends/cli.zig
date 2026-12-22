@@ -73,7 +73,8 @@ pub const help_text =
     \\      --no-context-files    Do not load AGENTS.md / .jig/AGENTS.md into the prompt
     \\      --no-prompt-templates Accepted for Pi CLI compatibility (no prompt templates)
     \\      --subagents           Enable the `task` sub-agent tool (explore/worker, worktree isolation)
-    \\      --web-tools           Enable web_fetch + web_search (SSRF-safe; JIG_SEARCH_URL overrides search endpoint)
+    \\      --web-tools           Enable web_fetch + web_search (default in network-enabled TUI)
+    \\      --no-web-tools        Disable built-in web tools
     \\      --browser-tools       Enable the browser tool (headless Chrome CDP; JIG_CHROME / JIG_CDP_WS)
     \\      --codemode            Enable the sandboxed JavaScript `codemode` orchestration tool (Node 22.18+)
     \\      --allow-project-hooks Allow .jig/hooks.json in the workspace
@@ -353,6 +354,7 @@ const Options = struct {
     goal: []const u8 = "",
     subagents: bool = false,
     web_tools: bool = false,
+    no_web_tools: bool = false,
     browser_tools: bool = false,
     codemode: bool = false,
     allow_project_hooks: bool = false,
@@ -628,6 +630,12 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
             }
             if (std.mem.eql(u8, name, "--web-tools")) {
                 o.web_tools = true;
+                o.no_web_tools = false;
+                continue;
+            }
+            if (std.mem.eql(u8, name, "--no-web-tools")) {
+                o.web_tools = false;
+                o.no_web_tools = true;
                 continue;
             }
             if (std.mem.eql(u8, name, "--browser-tools")) {

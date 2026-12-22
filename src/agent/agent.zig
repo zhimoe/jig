@@ -785,63 +785,7 @@ pub const Agent = struct {
         return clean.items;
     }
 
-    /// Evaluates a lightweight JSON path + slice expression such as
-    /// `data[0:5]` or `data.items[0:5].title`.
-    pub fn selectJsonPath(a: Allocator, root: json.Value, expr_in: []const u8) Allocator.Error!?json.Value {
-        const expr = std.mem.trim(u8, expr_in, " \t\r\n");
-        if (expr.len == 0) return root;
-        var current = root;
-        var i: usize = 0;
-        while (i < expr.len) {
-            if (expr[i] == '.') {
-                i += 1;
-                continue;
-            }
-            if (expr[i] == '[') {
-                const close = std.mem.findScalarPos(u8, expr, i + 1, ']') orelse return null;
-                const inner = std.mem.trim(u8, expr[i + 1 .. close], " \t");
-                if (current != .array) return null;
-                const arr = current.array.items;
-                if (std.mem.findScalar(u8, inner, ':')) |colon| {
-                    const start_str = std.mem.trim(u8, inner[0..colon], " \t");
-                    const end_str = std.mem.trim(u8, inner[colon + 1 ..], " \t");
-                    const start_idx: usize = if (start_str.len == 0) 0 else (std.fmt.parseInt(usize, start_str, 10) catch return null);
-                    const end_idx: usize = if (end_str.len == 0) arr.len else (std.fmt.parseInt(usize, end_str, 10) catch return null);
-                    const lo = @min(start_idx, arr.len);
-                    const hi = @min(end_idx, arr.len);
-                    var sliced = json.emptyArray(a);
-                    if (lo < hi) {
-                        for (arr[lo..hi]) |item| try json.push(&sliced, item);
-                    }
-                    current = sliced;
-                } else {
-                    const idx = std.fmt.parseInt(usize, inner, 10) catch return null;
-                    if (idx >= arr.len) return null;
-                    current = arr[idx];
-                }
-                i = close + 1;
-                continue;
-            }
-            var end = i;
-            while (end < expr.len and expr[end] != '.' and expr[end] != '[') : (end += 1) {}
-            const key = expr[i..end];
-            if (key.len == 0) return null;
-            if (current == .object) {
-                current = json.get(current, key) orelse return null;
-            } else if (current == .array) {
-                // Project field across each object in the array.
-                var projected = json.emptyArray(a);
-                for (current.array.items) |elem| {
-                    if (json.get(elem, key)) |v| try json.push(&projected, v);
-                }
-                current = projected;
-            } else {
-                return null;
-            }
-            i = end;
-        }
-        return current;
-    }
+    pub const selectJsonPath = tools.selectJsonPath;
 
     fn webFetch(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
         var url = json.str(input, "url");
