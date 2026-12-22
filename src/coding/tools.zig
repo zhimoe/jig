@@ -36,6 +36,121 @@ pub const max_output: usize = 16_000;
 pub const read_default_limit: usize = 500;
 const max_read_file: usize = 64 << 20;
 
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const FileStamp = struct {
+    size: u64,
+    sha256: [32]u8,
+    mtime_ns: i96 = 0,
+    has_hash: bool = true,
+    is_partial: bool = false,
+};
+
+pub const FileStateCache = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    mutex: Io.Mutex = .init,
+    entries: std.StringHashMapUnmanaged(FileStamp) = .empty,
+
+    pub fn init(gpa: Allocator) FileStateCache {
+        return .{ .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(self: *FileStateCache) void {
+        self.arena.deinit();
+    }
+
+    pub fn clear(self: *FileStateCache, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.entries = .empty;
+        _ = self.arena.reset(.free_all);
+    }
+
+    pub fn record(self: *FileStateCache, io: Io, abs_path: []const u8, data: []const u8, mtime_ns: i96, is_partial: bool) void {
+        var digest: [32]u8 = undefined;
+        Sha256.hash(data, &digest, .{});
+        self.putStamp(io, abs_path, .{
+            .size = data.len,
+            .sha256 = digest,
+            .mtime_ns = mtime_ns,
+            .has_hash = true,
+            .is_partial = is_partial,
+        });
+    }
+
+    pub fn recordMeta(self: *FileStateCache, io: Io, abs_path: []const u8, size: u64, mtime_ns: i96, is_partial: bool) void {
+        self.putStamp(io, abs_path, .{
+            .size = size,
+            .sha256 = @splat(0),
+            .mtime_ns = mtime_ns,
+            .has_hash = false,
+            .is_partial = is_partial,
+        });
+    }
+
+    fn putStamp(self: *FileStateCache, io: Io, abs_path: []const u8, stamp: FileStamp) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const aa = self.arena.allocator();
+        if (self.entries.getPtr(abs_path)) |existing| {
+            existing.* = stamp;
+            return;
+        }
+        const key = aa.dupe(u8, abs_path) catch return;
+        self.entries.put(aa, key, stamp) catch {};
+    }
+
+    pub fn get(self: *FileStateCache, io: Io, abs_path: []const u8) ?FileStamp {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.get(abs_path);
+    }
+
+    pub fn matchesBytes(stamp: FileStamp, data: []const u8, mtime_ns: i96) bool {
+        if (stamp.size != data.len) return false;
+        if (stamp.has_hash) {
+            var digest: [32]u8 = undefined;
+            Sha256.hash(data, &digest, .{});
+            return std.mem.eql(u8, &stamp.sha256, &digest);
+        }
+        return stamp.mtime_ns == mtime_ns;
+    }
+};
+
+/// Atomically writes `data` to `abs` via a sibling temporary file + rename,
+/// preserving existing file permissions on POSIX and cleaning up on failure.
+pub fn writeFileAtomic(a: Allocator, io: Io, abs: []const u8, data: []const u8, preserve_perms: ?Io.File.Permissions) !void {
+    const dir = util.dirname(abs);
+    if (dir.len > 0) try Io.Dir.cwd().createDirPath(io, dir);
+    var rnd: [6]u8 = undefined;
+    io.random(&rnd);
+    const base = util.basename(abs);
+    const tmp_name = try a.print(".jig-tmp-{s}-{x}", .{ util.cutUtf8(base, 64), rnd });
+    const tmp_path = if (dir.len > 0 and !std.mem.eql(u8, dir, "."))
+        try util.join(a, &.{ dir, tmp_name })
+    else
+        tmp_name;
+    var f = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
+    var closed = false;
+    errdefer {
+        if (!closed) f.close(io);
+        Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    }
+    try f.writeStreamingAll(io, data);
+    if (builtin.target.os.tag != .windows) {
+        if (preserve_perms) |perms| f.setPermissions(io, perms) catch {};
+    }
+    f.close(io);
+    closed = true;
+    Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), abs, io) catch |e| {
+        if (builtin.target.os.tag == .windows) {
+            Io.Dir.cwd().deleteFile(io, abs) catch {};
+            try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), abs, io);
+        } else return e;
+    };
+}
+
 pub const Env = struct {
     io: Io,
     env: *const std.process.Environ.Map,
@@ -47,13 +162,17 @@ pub const Env = struct {
     sandbox: sandbox.Mode = .off,
     sandbox_net: sandbox.Net = .auto,
     self_exe: []const u8 = "",
+    /// Optional per-session file-state tracker enforcing read-before-edit/overwrite and staleness checks.
+    file_state: ?*FileStateCache = null,
+    /// When true, `bash` leaves >16KB truncation to `Agent` so full redacted output can spill to `$TMPDIR`.
+    defer_truncate: bool = false,
 };
 
 pub const schema =
     \\[
-    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing it. Use offset/limit for large files; output is capped near 16 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"select":{"type":"string","description":"JSON field, index or slice such as [4].title or data[0:5].title instead of line ranges"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
-    \\{"name":"write","description":"Create or overwrite a file with the exact given content. Parent directories are created. Existing line endings and bytes elsewhere are untouched because the whole file is replaced.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
-    \\{"name":"edit","description":"Replace an exact string in an existing file. old_string must match exactly once unless replace_all is true. All bytes outside the replacement are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}},
+    \\{"name":"read","description":"Read a text file (1-based numbered lines), or list a directory. Read a file before editing or overwriting it. Do not re-read a file immediately after edit/write to verify — edit/write errors on failure and updates tracked file state. Use offset/limit for large files; output is capped near 16 KB. Files with invalid UTF-8 are shown with \\xNN escapes and a note giving byte length and validity.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"select":{"type":"string","description":"JSON field, index, slice, or projection such as items[0:5].title or data.name instead of line ranges"},"offset":{"type":"integer","description":"1-based first line (default 1)"},"limit":{"type":"integer","description":"max lines (default 500)"}},"required":["path"]}},
+    \\{"name":"write","description":"Create a new file or atomically overwrite an existing file (read existing files first before overwriting) with the exact given content. Parent directories are created. Do not re-read a file immediately after edit/write to verify — edit/write errors on failure and updates tracked file state.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}},
+    \\{"name":"edit","description":"Atomically replace exact string(s) in an existing file. Pass old_string and new_string (or edits array of {old_string, new_string, replace_all?} applied atomically in sequence). old_string must match exactly once unless replace_all is true. All bytes outside replacements are preserved, including CRLF line endings and Unicode. Read the file first; include enough surrounding context to make old_string unique. Do not re-read a file immediately after edit/write to verify — edit/write errors on failure and updates tracked file state.","input_schema":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"edits":{"type":"array","description":"Optional sequential batch of edits applied atomically in one file write","items":{"type":"object","properties":{"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["old_string","new_string"]}}},"required":["path"]}},
     \\{"name":"bash","description":"Run a shell command in the workspace (bash -c). Returns combined stdout/stderr and the exit code. Use it to run tests, builds, git, scripts and searches that need shell tools. Commands time out after timeout_ms (default 120000, max 600000). Use non-interactive flags; stdin is closed. Set run_in_background for servers/watchers: returns an id for bash_output and bash_kill.","input_schema":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"milliseconds (default 120000, max 600000)"},"run_in_background":{"type":"boolean","description":"start a background job and return its id immediately"}},"required":["command"]}},
     \\{"name":"grep","description":"Search file contents recursively with a regular expression (or literal string). Returns path:line:text. Use glob (e.g. **/*.py) to filter files and path to narrow the directory.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"file or directory (default .)"},"glob":{"type":"string","description":"optional path glob filter"},"ignore_case":{"type":"boolean"},"literal":{"type":"boolean"}},"required":["pattern"]}},
     \\{"name":"glob","description":"Find files matching a glob pattern (** crosses directories, * within a name, ? one char). Returns paths relative to path (default .), sorted.","input_schema":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string","description":"search root (default .)"}},"required":["pattern"]}},
@@ -93,9 +212,12 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     if (st.size > max_read_file) return Output.err(a, "{s} is too large ({d} bytes, limit {d})", .{ p, st.size, max_read_file });
     const data = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_read_file)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
 
+    const mtime_ns = st.mtime.toNanoseconds();
+
     // Binary sniff: NUL bytes in the head with invalid UTF-8 means binary.
     const valid_utf8 = std.unicode.utf8ValidateSlice(data);
     if (!valid_utf8 and std.mem.findScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
+        if (e.file_state) |fc| fc.record(e.io, abs, data, mtime_ns, true);
         return Output.ok(a, "[binary file {s}: {d} bytes; not shown as text]", .{ p, data.len });
     }
 
@@ -103,6 +225,7 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
     if (sel.len != 0) {
         if (json.get(input, "offset") != null or json.get(input, "limit") != null) return .{ .content = "Use select without offset or limit", .is_error = true };
         const root = json.parse(a, data) catch return .{ .content = "Invalid JSON", .is_error = true };
+        if (e.file_state) |fc| fc.record(e.io, abs, data, mtime_ns, true);
         const value = (selectJsonPath(a, root, sel) catch null) orelse {
             const structure = describeJsonStructure(a, root) catch "unknown";
             if (data.len <= 1024) {
@@ -172,9 +295,17 @@ pub fn read(a: Allocator, e: Env, input: json.Value) Output {
         out.print(a, "{d: >6}\t{s}{s}\n", .{ line_no, line, if (piece.len > 2000) "… [line truncated]" else "" }) catch {};
         shown += 1;
     }
+    if (e.file_state) |fc| fc.record(e.io, abs, data, mtime_ns, truncated or offset > 1);
     if (total == 0) return .{ .content = "[empty file]" };
     if (truncated) {
         out.print(a, "[showing lines {d}-{d} of {d}; continue with offset={d}{s}]\n", .{ offset, offset + shown -| 1, total, offset + shown, if (has_crlf) "; file uses CRLF line endings" else "" }) catch {};
+        if (valid_utf8 and data.len <= (16 << 20) and std.ascii.endsWithIgnoreCase(p, ".json")) {
+            if (json.parse(a, data)) |root| {
+                if (describeJsonStructure(a, root)) |structure| {
+                    out.print(a, "[JSON structure: {s}; use read with select (e.g. \"items[0:5].[id,title]\") or offset/limit]\n", .{structure}) catch {};
+                } else |_| {}
+            } else |_| {}
+        }
     } else if (!valid_utf8) {
         out.print(a, "[end of file: {d} bytes, invalid UTF-8]\n", .{data.len}) catch {};
     }
@@ -189,19 +320,49 @@ pub fn write(a: Allocator, e: Env, input: json.Value) Output {
     const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
     const max_snapshot: u64 = 8 << 20;
     var existed = false;
+    var existing_perms: ?Io.File.Permissions = null;
+    var existing_size: u64 = 0;
+    var existing_mtime: i96 = 0;
     const before: ?[]const u8 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |st| blk: {
         existed = true;
         if (st.kind == .directory) return Output.err(a, "{s} is a directory", .{p});
-        if (s.len > max_snapshot or st.size > max_snapshot) break :blk null;
-        break :blk Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_snapshot)) catch null;
+        existing_perms = st.permissions;
+        existing_size = st.size;
+        existing_mtime = st.mtime.toNanoseconds();
+        const need_hash_check = if (e.file_state) |fc| (if (fc.get(e.io, abs)) |prev| prev.has_hash else false) else false;
+        if (st.size <= max_read_file and (need_hash_check or (s.len <= max_snapshot and st.size <= max_snapshot))) {
+            break :blk Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(max_read_file)) catch null;
+        }
+        break :blk null;
     } else |x| switch (x) {
         error.FileNotFound => null,
         else => return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) }),
     };
-    Io.Dir.cwd().createDirPath(e.io, util.dirname(abs)) catch |x| return Output.err(a, "cannot create parent of {s}: {s}", .{ p, @errorName(x) });
-    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = s }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+
+    if (existed) {
+        if (e.file_state) |fc| {
+            const prev = fc.get(e.io, abs) orelse {
+                return Output.err(a, "{s} already exists and has not been read in this session. Read the file before overwriting it.", .{p});
+            };
+            const fresh = if (before) |disk_bytes|
+                FileStateCache.matchesBytes(prev, disk_bytes, existing_mtime)
+            else
+                (prev.size == existing_size and prev.mtime_ns == existing_mtime);
+            if (!fresh) {
+                return Output.err(a, "{s} was modified externally since it was last read. Read the file again before overwriting it.", .{p});
+            }
+        }
+    }
+
+    writeFileAtomic(a, e.io, abs, s, existing_perms) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    if (e.file_state) |fc| {
+        const post_mtime: i96 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |pst| pst.mtime.toNanoseconds() else |_| 0;
+        fc.record(e.io, abs, s, post_mtime, false);
+    }
     var out = Output.ok(a, "{s} {s} ({d} bytes, {d} lines)", .{ if (existed) "Overwrote" else "Created", p, s.len, if (s.len == 0) 0 else std.mem.countScalar(u8, s, '\n') + @intFromBool(s[s.len - 1] != '\n') });
-    if (s.len <= max_snapshot and (!existed or before != null)) out.change = .{ .path = abs, .before = before, .after = s };
+    if (s.len <= max_snapshot and (!existed or (before != null and before.?.len <= max_snapshot))) {
+        out.change = .{ .path = abs, .before = before, .after = s };
+    }
     return out;
 }
 
@@ -252,11 +413,72 @@ pub fn applyEdit(a: Allocator, text: []const u8, old: []const u8, new: []const u
 
 pub fn edit(a: Allocator, e: Env, input: json.Value) Output {
     const p = json.str(input, "path");
+    if (p.len == 0) return .{ .content = "path is required", .is_error = true };
+    const edits_val = json.get(input, "edits");
+    const has_top_old = json.get(input, "old_string") != null;
+    const has_top_new = json.get(input, "new_string") != null;
+    if (edits_val != null and (has_top_old or has_top_new)) {
+        return .{ .content = "provide either old_string/new_string or edits array, not both", .is_error = true };
+    }
+    if (edits_val == null and (!has_top_old or !has_top_new)) {
+        return .{ .content = "old_string and new_string (or edits array) are required", .is_error = true };
+    }
+    const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
+    const st = Io.Dir.cwd().statFile(e.io, abs, .{}) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+    if (st.kind == .directory) return Output.err(a, "{s} is a directory", .{p});
+    const text = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
+
+    if (e.file_state) |fc| {
+        const prev = fc.get(e.io, abs) orelse {
+            return Output.err(a, "{s} has not been read in this session. Read the file before editing it.", .{p});
+        };
+        if (!FileStateCache.matchesBytes(prev, text, st.mtime.toNanoseconds())) {
+            return Output.err(a, "{s} was modified externally since it was last read. Read the file again before editing so changes are not lost.", .{p});
+        }
+    }
+
+    if (edits_val) |ev| {
+        if (ev != .array or ev.array.items.len == 0) {
+            return .{ .content = "edits must be a non-empty array of {old_string, new_string, replace_all?} objects", .is_error = true };
+        }
+        var cur: []const u8 = text;
+        var total_replacements: usize = 0;
+        var first_line: usize = 0;
+        for (ev.array.items, 0..) |item, idx| {
+            if (item != .object or json.get(item, "old_string") == null or json.get(item, "new_string") == null) {
+                return Output.err(a, "edits[{d}] must be an object with old_string and new_string", .{idx});
+            }
+            var n: usize = 0;
+            const ed = applyEdit(a, cur, json.str(item, "old_string"), json.str(item, "new_string"), json.boolean(item, "replace_all"), &n) catch |x| return switch (x) {
+                error.OutOfMemory => .{ .content = "out of memory", .is_error = true },
+                error.Empty => Output.err(a, "edits[{d}]: old_string must not be empty", .{idx}),
+                error.Identical => Output.err(a, "edits[{d}]: old_string and new_string are identical", .{idx}),
+                error.NotFound => Output.err(a, "edits[{d}]: old_string not found in {s} (no changes written). Read the file and copy exact text.", .{ idx, p }),
+                error.Ambiguous => Output.err(a, "edits[{d}]: old_string matches {d} places in {s} (no changes written); add context or set replace_all=true", .{ idx, n, p }),
+            };
+            cur = ed.text;
+            total_replacements += ed.count;
+            if (idx == 0) first_line = ed.line;
+        }
+        writeFileAtomic(a, e.io, abs, cur, st.permissions) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+        if (e.file_state) |fc| {
+            const post_mtime: i96 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |pst| pst.mtime.toNanoseconds() else |_| 0;
+            fc.record(e.io, abs, cur, post_mtime, false);
+        }
+        var out = Output.ok(a, "Edited {s}: {d} replacement{s} across {d} edit{s} (first at line {d})", .{
+            p,
+            total_replacements,
+            if (total_replacements > 1) "s" else "",
+            ev.array.items.len,
+            if (ev.array.items.len > 1) "s" else "",
+            first_line,
+        });
+        out.change = .{ .path = abs, .before = text, .after = cur };
+        return out;
+    }
+
     const old = json.str(input, "old_string");
     const new = json.str(input, "new_string");
-    if (p.len == 0) return .{ .content = "path is required", .is_error = true };
-    const abs = util.canonicalPath(a, e.io, e.env, e.cwd, p) catch return .{ .content = "out of memory", .is_error = true };
-    const text = Io.Dir.cwd().readFileAlloc(e.io, abs, a, .limited(256 << 20)) catch |x| return Output.err(a, "cannot read {s}: {s}", .{ p, @errorName(x) });
     var n: usize = 0;
     const ed = applyEdit(a, text, old, new, json.boolean(input, "replace_all"), &n) catch |x| return switch (x) {
         error.OutOfMemory => .{ .content = "out of memory", .is_error = true },
@@ -265,7 +487,11 @@ pub fn edit(a: Allocator, e: Env, input: json.Value) Output {
         error.NotFound => Output.err(a, "old_string not found in {s}. Read the file again and copy the exact text, including whitespace and indentation.", .{p}),
         error.Ambiguous => Output.err(a, "old_string matches {d} places in {s}; include more surrounding context to make it unique or set replace_all=true", .{ n, p }),
     };
-    Io.Dir.cwd().writeFile(e.io, .{ .sub_path = abs, .data = ed.text }) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    writeFileAtomic(a, e.io, abs, ed.text, st.permissions) catch |x| return Output.err(a, "cannot write {s}: {s}", .{ p, @errorName(x) });
+    if (e.file_state) |fc| {
+        const post_mtime: i96 = if (Io.Dir.cwd().statFile(e.io, abs, .{})) |pst| pst.mtime.toNanoseconds() else |_| 0;
+        fc.record(e.io, abs, ed.text, post_mtime, false);
+    }
     var out = Output.ok(a, "Edited {s}: {d} replacement{s} (first at line {d})", .{ p, ed.count, if (ed.count > 1) "s" else "", ed.line });
     out.change = .{ .path = abs, .before = text, .after = ed.text };
     return out;
@@ -391,7 +617,7 @@ pub fn bash(a: Allocator, e: Env, input: json.Value) Output {
     const term = child.wait(io) catch null;
 
     const full = out.text(a);
-    const text = if (full.len > max_output) (util.truncateMiddle(a, full, max_output) catch full) else full;
+    const text = if (!e.defer_truncate and full.len > max_output) (util.truncateMiddle(a, full, max_output) catch full) else full;
     if (timed_out) return Output.err(a, "{s}\n[timed out after {d} ms; process group killed]", .{ text, timeout_ms });
     if (cancelled) return Output.err(a, "{s}\n[cancelled]", .{text});
     const code: i32 = if (term) |t| switch (t) {
@@ -719,6 +945,107 @@ test "bashRecoveryHint produces actionable hints for sandbox, network, 127, and 
 
     const h_403 = bashRecoveryHint(a, e_net_on, 22, "HTTP/2 403 Forbidden").?;
     try std.testing.expect(std.mem.find(u8, h_403, "401/403") != null);
+}
+
+test "FileStateCache enforces read-before-edit, read-before-overwrite, external staleness, batch edits, and atomic permission preservation" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    var cache = FileStateCache.init(gpa);
+    defer cache.deinit();
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel, .file_state = &cache };
+
+    // 1. Existing file cannot be edited or overwritten before being read in this session.
+    const existing_abs = try util.join(a, &.{ cwd, "existing.sh" });
+    try util.writeFile(io, existing_abs, "#!/bin/sh\necho v1\nfooter=1\n");
+    if (builtin.target.os.tag != .windows) {
+        const f = try Io.Dir.cwd().openFile(io, existing_abs, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setPermissions(io, @fromBackingInt(@intCast(0o755)));
+    }
+
+    const unread_edit = edit(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"old_string\":\"v1\",\"new_string\":\"v2\"}"));
+    try std.testing.expect(unread_edit.is_error);
+    try std.testing.expect(std.mem.find(u8, unread_edit.content, "has not been read") != null);
+
+    const unread_overwrite = write(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"content\":\"clobbered\"}"));
+    try std.testing.expect(unread_overwrite.is_error);
+    try std.testing.expect(std.mem.find(u8, unread_overwrite.content, "has not been read") != null);
+
+    // 2. New file CAN be created directly with write, and immediately edited without re-reading.
+    const created = write(a, e, try json.parse(a, "{\"path\":\"brand_new.txt\",\"content\":\"alpha\\nbeta\\ngamma\\n\"}"));
+    try std.testing.expect(!created.is_error);
+    const batch_ok = edit(a, e, try json.parse(a, "{\"path\":\"brand_new.txt\",\"edits\":[{\"old_string\":\"alpha\",\"new_string\":\"ALPHA\"},{\"old_string\":\"gamma\",\"new_string\":\"GAMMA\"}]}"));
+    try std.testing.expect(!batch_ok.is_error);
+    try std.testing.expectEqualStrings("ALPHA\nbeta\nGAMMA\n", try tmp.dir.readFileAlloc(io, "brand_new.txt", a, .limited(4096)));
+
+    // 3. Failing mid-batch edit rolls back atomically (zero partial changes on disk).
+    const batch_fail = edit(a, e, try json.parse(a, "{\"path\":\"brand_new.txt\",\"edits\":[{\"old_string\":\"ALPHA\",\"new_string\":\"PARTIAL\"},{\"old_string\":\"MISSING_TOKEN\",\"new_string\":\"X\"}]}"));
+    try std.testing.expect(batch_fail.is_error);
+    try std.testing.expectEqualStrings("ALPHA\nbeta\nGAMMA\n", try tmp.dir.readFileAlloc(io, "brand_new.txt", a, .limited(4096)));
+
+    // 4. Read existing.sh -> edit succeeds atomically and preserves 0755 permissions!
+    const r1 = read(a, e, try json.parse(a, "{\"path\":\"existing.sh\"}"));
+    try std.testing.expect(!r1.is_error);
+    const ed1 = edit(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"old_string\":\"echo v1\",\"new_string\":\"echo v2\"}"));
+    try std.testing.expect(!ed1.is_error);
+    if (builtin.target.os.tag != .windows) {
+        const st_after = try Io.Dir.cwd().statFile(io, existing_abs, .{});
+        try std.testing.expect((st_after.permissions.toMode() & 0o111) != 0);
+    }
+
+    // 5. External modification on disk triggers staleness rejection until re-read.
+    try util.writeFile(io, existing_abs, "#!/bin/sh\necho external_change\nfooter=1\n");
+    const stale_edit = edit(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"old_string\":\"footer=1\",\"new_string\":\"footer=2\"}"));
+    try std.testing.expect(stale_edit.is_error);
+    try std.testing.expect(std.mem.find(u8, stale_edit.content, "modified externally") != null);
+    const stale_write = write(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"content\":\"overwrite\"}"));
+    try std.testing.expect(stale_write.is_error);
+    try std.testing.expect(std.mem.find(u8, stale_write.content, "modified externally") != null);
+
+    // Re-reading refreshes FileStateCache and unblocks subsequent edits.
+    _ = read(a, e, try json.parse(a, "{\"path\":\"existing.sh\"}"));
+    const fresh_edit = edit(a, e, try json.parse(a, "{\"path\":\"existing.sh\",\"old_string\":\"footer=1\",\"new_string\":\"footer=2\"}"));
+    try std.testing.expect(!fresh_edit.is_error);
+}
+
+test "truncated JSON read appends top-level structure summary" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    var cancel: Cancel = .{};
+    const e: Env = .{ .io = io, .env = &env, .child_env = &env, .cwd = cwd, .cancel = &cancel };
+
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "{\n  \"metadata\": {\"version\": 3},\n  \"records\": [\n");
+    for (0..20) |i| {
+        try doc.print(a, "    {{\"id\": {d}, \"label\": \"item-{d}\"}}{s}\n", .{ i, i, if (i + 1 < 20) "," else "" });
+    }
+    try doc.appendSlice(a, "  ]\n}\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.json", .data = doc.items });
+
+    const out = read(a, e, try json.parse(a, "{\"path\":\"big.json\",\"limit\":5}"));
+    try std.testing.expect(!out.is_error);
+    try std.testing.expect(std.mem.find(u8, out.content, "[JSON structure: object {") != null);
+    try std.testing.expect(std.mem.find(u8, out.content, "metadata") != null);
+    try std.testing.expect(std.mem.find(u8, out.content, "records") != null);
 }
 
 fn jsonShortType(a: Allocator, v: json.Value) Allocator.Error![]const u8 {

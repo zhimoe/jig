@@ -8,6 +8,7 @@ const json = @import("../support/json.zig");
 const util = @import("../support/util.zig");
 const config = @import("../provider/config.zig");
 const provider = @import("../provider/provider.zig");
+const history = @import("../provider/history.zig");
 const http_mod = @import("../provider/http.zig");
 const tools = @import("../coding/tools.zig");
 const skills = @import("../coding/skills.zig");
@@ -116,6 +117,7 @@ pub const Agent = struct {
     child_env: *const std.process.Environ.Map,
     arena: std.heap.ArenaAllocator,
     cwd: []const u8,
+    tmp_dir: []const u8 = "",
     agent_dir: []const u8,
     settings: config.Settings,
     model: config.Model,
@@ -154,6 +156,10 @@ pub const Agent = struct {
     usage_cache_write: i64 = 0,
     usage_cost: f64 = 0,
     last_prompt_tokens: i64 = 0,
+    last_request_ms: i64 = 0,
+    pinned_cutoffs: history.Cutoffs = .{},
+    spill_seq: std.atomic.Value(u32) = .init(0),
+    file_state: tools.FileStateCache,
     /// Called when a file tool changes a file (for session snapshots).
     on_change_ctx: ?*anyopaque = null,
     on_change: ?*const fn (ctx: ?*anyopaque, ch: tools.Change) void = null,
@@ -179,6 +185,8 @@ pub const Agent = struct {
         errdefer arena.deinit();
         const aa = arena.allocator();
         const cwd = try util.canonicalPath(aa, opts.io, opts.env, opts.cwd, opts.cwd);
+        const tmp_raw = util.tempDir(opts.env);
+        const tmp_dir = util.canonicalPath(aa, opts.io, opts.env, cwd, tmp_raw) catch (aa.dupe(u8, tmp_raw) catch "/tmp");
         const agent_dir = try aa.dupe(u8, opts.agent_dir);
         const session_id = util.newId(aa, opts.io, "s") catch "s";
         self.* = .{
@@ -188,6 +196,7 @@ pub const Agent = struct {
             .child_env = opts.child_env,
             .arena = arena,
             .cwd = cwd,
+            .tmp_dir = tmp_dir,
             .agent_dir = agent_dir,
             .settings = opts.settings,
             .model = opts.model,
@@ -202,6 +211,7 @@ pub const Agent = struct {
             .plugins = plugins_mod.Manager.init(opts.gpa, opts.io),
             .browser = browser_mod.Manager.init(opts.gpa, opts.io),
             .codemode = codemode_mod.Manager.init(opts.gpa, opts.io),
+            .file_state = tools.FileStateCache.init(opts.gpa),
         };
         errdefer {
             self.mcp.deinit();
@@ -212,6 +222,7 @@ pub const Agent = struct {
             self.plugins.deinit();
             self.browser.deinit();
             self.codemode.deinit();
+            self.file_state.deinit();
         }
         const aa2 = self.arena.allocator();
         if (opts.settings.goal.len > 0) {
@@ -298,6 +309,7 @@ pub const Agent = struct {
         self.plugins.deinit();
         self.browser.deinit();
         self.codemode.deinit();
+        self.file_state.deinit();
         self.arena.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
@@ -328,6 +340,10 @@ pub const Agent = struct {
         self.usage_cache_read = 0;
         self.usage_cache_write = 0;
         self.usage_cost = 0;
+        self.last_prompt_tokens = 0;
+        self.last_request_ms = 0;
+        self.pinned_cutoffs = .{};
+        self.file_state.clear(self.io);
     }
 
     fn allocMessageId(self: *Agent) Allocator.Error![]const u8 {
@@ -396,37 +412,28 @@ pub const Agent = struct {
         try self.appendMessage("user", blocks);
     }
 
-    fn buildTools(self: *Agent, a: Allocator) Allocator.Error![]json.Value {
+    pub const BuiltTools = struct {
+        items: []json.Value,
+        static_count: usize,
+    };
+
+    /// Builds tool schemas with a fixed, session-invariant prefix followed by
+    /// any dynamically activated tools (`tool_search` deferred MCP tools,
+    /// `bash_output`/`bash_kill`, `task_output`/`task_kill`) strictly at the end
+    /// so dynamic activation never invalidates the static tools KV cache prefix.
+    pub fn buildToolsWithPrefix(self: *Agent, a: Allocator) Allocator.Error!BuiltTools {
         var list: std.ArrayList(json.Value) = .empty;
+        // 1. Static session-invariant prefix.
         for (json.items(self.core_tools)) |t| try list.append(a, t);
-        if (self.skills.list.items.len > 0) {
-            try list.append(a, json.parse(a, skills.Registry.tool_schema) catch return error.OutOfMemory);
-        }
-        if (self.mcp.hasDeferred()) {
-            try list.append(a, try mcp.Manager.toolSearchSchema(a));
-        }
-        const mt = try self.mcp.toolSchemas(a);
-        try list.appendSlice(a, mt);
-        if (self.mcp.hasResources()) {
-            try list.appendSlice(a, try mcp.Manager.resourceSchemas(a));
-        }
-        if (self.mcp.hasPrompts()) {
-            try list.appendSlice(a, try mcp.Manager.promptSchemas(a));
-        }
-        if (self.settings.subagents and self.depth < max_subagent_depth) {
-            try list.append(a, json.parse(a, task_schema) catch return error.OutOfMemory);
-        }
-        if (self.bg_started) {
-            try list.append(a, json.parse(a, bg_output_schema) catch return error.OutOfMemory);
-            try list.append(a, json.parse(a, bg_kill_schema) catch return error.OutOfMemory);
-        }
-        if (self.bg_tasks_started) {
-            try list.append(a, json.parse(a, task_output_schema) catch return error.OutOfMemory);
-            try list.append(a, json.parse(a, task_kill_schema) catch return error.OutOfMemory);
-        }
         if (self.settings.web_tools) {
             try list.append(a, json.parse(a, web_fetch_schema) catch return error.OutOfMemory);
             try list.append(a, json.parse(a, web_search_schema) catch return error.OutOfMemory);
+        }
+        if (self.skills.list.items.len > 0) {
+            try list.append(a, json.parse(a, skills.Registry.tool_schema) catch return error.OutOfMemory);
+        }
+        if (self.settings.subagents and self.depth < max_subagent_depth) {
+            try list.append(a, json.parse(a, task_schema) catch return error.OutOfMemory);
         }
         if (self.lsp.hasServers()) {
             try list.append(a, json.parse(a, lsp_diagnostics_schema) catch return error.OutOfMemory);
@@ -440,11 +447,43 @@ pub const Agent = struct {
         if (self.settings.codemode) {
             try list.append(a, json.parse(a, codemode_schema) catch return error.OutOfMemory);
         }
+        if (self.mcp.hasDeferred()) {
+            try list.append(a, try mcp.Manager.toolSearchSchema(a));
+        }
+        try list.appendSlice(a, try self.mcp.directToolSchemas(a));
+        if (self.mcp.hasDirectResources()) {
+            try list.appendSlice(a, try mcp.Manager.resourceSchemas(a));
+        }
+        if (self.mcp.hasDirectPrompts()) {
+            try list.appendSlice(a, try mcp.Manager.promptSchemas(a));
+        }
         if (self.extra_tools) |f| {
             const extra = try f(self.extra_ctx, a);
             try list.appendSlice(a, extra);
         }
-        return list.toOwnedSlice(a);
+        const static_count = list.items.len;
+
+        // 2. Dynamically activated tail (strictly appended at the end).
+        try list.appendSlice(a, try self.mcp.deferredActiveToolSchemas(a));
+        if (self.mcp.hasDeferredResources()) {
+            try list.appendSlice(a, try mcp.Manager.resourceSchemas(a));
+        }
+        if (self.mcp.hasDeferredPrompts()) {
+            try list.appendSlice(a, try mcp.Manager.promptSchemas(a));
+        }
+        if (self.bg_started) {
+            try list.append(a, json.parse(a, bg_output_schema) catch return error.OutOfMemory);
+            try list.append(a, json.parse(a, bg_kill_schema) catch return error.OutOfMemory);
+        }
+        if (self.bg_tasks_started) {
+            try list.append(a, json.parse(a, task_output_schema) catch return error.OutOfMemory);
+            try list.append(a, json.parse(a, task_kill_schema) catch return error.OutOfMemory);
+        }
+        return .{ .items = try list.toOwnedSlice(a), .static_count = static_count };
+    }
+
+    fn buildTools(self: *Agent, a: Allocator) Allocator.Error![]json.Value {
+        return (try self.buildToolsWithPrefix(a)).items;
     }
 
     const StreamCtx = struct {
@@ -498,7 +537,13 @@ pub const Agent = struct {
         return .{ .allowed = v.decision == .allow, .verdict = v };
     }
 
-    pub const ToolOutcome = struct { content: []const u8, is_error: bool = false, trusted: bool = false };
+    pub const ToolOutcome = struct {
+        content: []const u8,
+        is_error: bool = false,
+        trusted: bool = false,
+        max_bytes: usize = tools.max_output,
+        spills_to_disk: bool = true,
+    };
 
     const BgJob = struct {
         child: std.process.Child,
@@ -693,7 +738,7 @@ pub const Agent = struct {
     ;
 
     const web_fetch_schema =
-        \\{"name":"web_fetch","description":"Fetch an http(s) URL (or try candidate URLs in `urls` and return the first valid 2xx response). Auto-detects JSON/HTML/text from Content-Type. Supports multi-field JSON selection via `select` (e.g. 'a,b', 'data[0:5].[target.title,detail_text]', or 'data[0:5].{title:target.title,heat:detail_text}'). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"type":"array","items":{"type":"string"},"description":"Optional list of candidate URLs; tries candidates and returns the first valid 2xx response"},"response_type":{"type":"string","enum":["auto","json","text","html"],"description":"Expected response handling (default auto)"},"select":{"type":"string","description":"Optional JSON selector: path ('data.title'), slice ('data[0:5]'), multi-field ('a,b' or 'data[0:5].[a,b]'), or aliased projection ('data[0:5].{alias:path}')"},"timeout_ms":{"type":"integer","description":"Optional timeout hint in milliseconds (1000-60000)"},"max_chars":{"type":"integer","description":"max characters of returned content (default 20000)"}}}}
+        \\{"name":"web_fetch","description":"Fetch an http(s) URL (or fallback mirrors in `urls` for a single query; for multiple independent requests, call `web_fetch` multiple times in parallel in the same turn). Auto-detects JSON/HTML/text from Content-Type. Supports multi-field JSON selection via `select` (e.g. 'a,b', 'items[0:5].[id,title]', or 'items[0:5].{id:id,name:meta.title}'). Blocks private/loopback addresses and revalidates redirects.","input_schema":{"type":"object","properties":{"url":{"type":"string"},"urls":{"type":"array","items":{"type":"string"},"description":"Optional fallback mirror/candidate URLs (max 6) for a single query, raced concurrently; returns the first matching 2xx response. Do not mix unrelated queries here—call web_fetch multiple times in parallel instead."},"response_type":{"type":"string","enum":["auto","json","text","html"],"description":"Expected response handling (default auto)"},"select":{"type":"string","description":"Optional JSON selector: path ('data.title'), slice ('items[0:5]'), multi-field ('a,b' or 'items[0:5].[id,title]'), or aliased projection ('items[0:5].{id:id,name:meta.title}')"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds (1000-60000; default 15000 single URL, 5000 multi-URL)"},"max_chars":{"type":"integer","description":"max characters of returned content (default 14000)"}}}}
     ;
     const web_search_schema =
         \\{"name":"web_search","description":"Search the web and return ranked titles, URLs, and snippets. Uses JIG_SEARCH_URL when configured (a query-parameter prefix such as a self-hosted SearXNG endpoint) and DuckDuckGo HTML otherwise. Blocks private/loopback hosts by default and revalidates redirects.","input_schema":{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"number of results (default 5, max 10)"}},"required":["query"]}}
@@ -786,90 +831,254 @@ pub const Agent = struct {
     }
 
     pub const selectJsonPath = tools.selectJsonPath;
+    const max_web_fetch_candidates: usize = 6;
+    const web_fetch_default_max_chars: i64 = 14_000;
+
+    const WebFetchAttempt = struct {
+        outcome: ToolOutcome = .{ .content = "", .spills_to_disk = false },
+        selector_matched: bool = true,
+    };
+
+    const WebFetchCandJob = struct {
+        agent: *Agent,
+        url: []const u8,
+        response_type: []const u8,
+        select_expr: []const u8,
+        max_chars: usize,
+        timeout_ms: u32,
+        allow_private: bool = false,
+        winner_cancel: *Cancel,
+        arena: std.heap.ArenaAllocator,
+        attempt: WebFetchAttempt = .{},
+
+        fn run(self: *WebFetchCandJob) void {
+            const ja = self.arena.allocator();
+            self.attempt = self.agent.webFetchSingle(
+                ja,
+                self.url,
+                self.response_type,
+                self.select_expr,
+                self.max_chars,
+                self.timeout_ms,
+                self.winner_cancel,
+                self.allow_private,
+            );
+            if (!self.attempt.outcome.is_error and self.attempt.selector_matched) {
+                self.winner_cancel.cancel();
+            }
+        }
+    };
+
+    fn isGitHubReleasesApiUrl(url: []const u8) bool {
+        return std.ascii.findIgnoreCase(url, "api.github.com/repos/") != null and
+            std.ascii.findIgnoreCase(url, "/releases") != null;
+    }
 
     fn webFetch(self: *Agent, a: Allocator, input: json.Value) ToolOutcome {
+        return self.webFetchInternal(a, input, false);
+    }
+
+    fn webFetchInternal(self: *Agent, a: Allocator, input: json.Value, allow_private: bool) ToolOutcome {
         var candidates: std.ArrayList([]const u8) = .empty;
-        const single_url = std.mem.trim(u8, json.str(input, "url"), " \t\r\n");
-        if (single_url.len > 0) candidates.append(a, single_url) catch {};
+        const appendUniqueCandidate = struct {
+            fn add(alloc: Allocator, list: *std.ArrayList([]const u8), raw: []const u8) void {
+                const u = std.mem.trim(u8, raw, " \t\r\n");
+                if (u.len == 0 or list.items.len >= max_web_fetch_candidates) return;
+                for (list.items) |existing| if (eql(u8, existing, u)) return;
+                list.append(alloc, u) catch {};
+            }
+        }.add;
+        appendUniqueCandidate(a, &candidates, json.str(input, "url"));
         if (json.get(input, "urls")) |urls_val| {
             if (urls_val == .array) {
                 for (urls_val.array.items) |item| {
-                    if (item == .string) {
-                        const u = std.mem.trim(u8, item.string, " \t\r\n");
-                        if (u.len > 0) candidates.append(a, u) catch {};
-                    }
+                    if (item == .string) appendUniqueCandidate(a, &candidates, item.string);
                 }
             }
         }
-        if (candidates.items.len == 0) return .{ .content = "url or urls is required", .is_error = true };
+        if (candidates.items.len == 0) return .{ .content = "url or urls is required", .is_error = true, .spills_to_disk = false };
         const response_type = json.strOr(input, "response_type", "auto");
-        const select_expr = json.str(input, "select");
-        const max_chars: usize = @intCast(std.math.clamp(json.intOr(input, "max_chars", 20_000), 500, 200_000));
+        const select_expr = std.mem.trim(u8, json.str(input, "select"), " \t\r\n");
+        const max_chars: usize = @intCast(std.math.clamp(json.intOr(input, "max_chars", web_fetch_default_max_chars), 500, 200_000));
+        const default_timeout: i64 = if (candidates.items.len > 1) 5_000 else 15_000;
+        const timeout_ms: u32 = @intCast(std.math.clamp(json.intOr(input, "timeout_ms", default_timeout), 1_000, 60_000));
+
         if (candidates.items.len == 1) {
-            return self.webFetchSingle(a, candidates.items[0], response_type, select_expr, max_chars);
+            return self.webFetchSingle(a, candidates.items[0], response_type, select_expr, max_chars, timeout_ms, null, allow_private).outcome;
         }
+
+        const n = candidates.items.len;
+        var winner_cancel: Cancel = .{};
+        var jobs: [max_web_fetch_candidates]WebFetchCandJob = undefined;
+        var threads: [max_web_fetch_candidates]?std.Thread = @splat(null);
+        for (0..n) |i| {
+            jobs[i] = .{
+                .agent = self,
+                .url = candidates.items[i],
+                .response_type = response_type,
+                .select_expr = select_expr,
+                .max_chars = max_chars,
+                .timeout_ms = timeout_ms,
+                .allow_private = allow_private,
+                .winner_cancel = &winner_cancel,
+                .arena = std.heap.ArenaAllocator.init(self.gpa),
+            };
+        }
+        defer for (0..n) |i| jobs[i].arena.deinit();
+
+        for (0..n) |i| {
+            threads[i] = std.Thread.spawn(.{}, WebFetchCandJob.run, .{&jobs[i]}) catch null;
+        }
+        for (0..n) |i| {
+            if (threads[i]) |t| t.join() else jobs[i].run();
+        }
+
+        // Pass 1: First candidate in priority order with a valid 2xx response AND matched selector.
+        for (0..n) |i| {
+            const att = jobs[i].attempt;
+            if (!att.outcome.is_error and att.selector_matched) {
+                var out = att.outcome;
+                out.content = a.dupe(u8, out.content) catch "out of memory";
+                return out;
+            }
+        }
+        // Pass 2: Only if NO candidate matched `select`, fall back to the first 2xx Selector-Miss structure summary.
+        for (0..n) |i| {
+            const att = jobs[i].attempt;
+            if (!att.outcome.is_error) {
+                var out = att.outcome;
+                out.content = a.dupe(u8, out.content) catch "out of memory";
+                return out;
+            }
+        }
+        // Pass 3: All candidates failed — combine per-candidate diagnostics.
         var errs: std.ArrayList(u8) = .empty;
-        for (candidates.items) |cand| {
-            const out = self.webFetchSingle(a, cand, response_type, select_expr, max_chars);
-            if (!out.is_error) return out;
+        for (0..n) |i| {
             if (errs.items.len > 0) errs.appendSlice(a, "\n- ") catch {};
-            errs.appendSlice(a, cand) catch {};
+            errs.appendSlice(a, candidates.items[i]) catch {};
             errs.appendSlice(a, ": ") catch {};
-            errs.appendSlice(a, util.cutUtf8(out.content, 160)) catch {};
+            errs.appendSlice(a, util.cutUtf8(jobs[i].attempt.outcome.content, 160)) catch {};
         }
         return .{
             .content = a.print("all candidate URLs failed:\n- {s}", .{errs.items}) catch "all candidate URLs failed",
             .is_error = true,
+            .spills_to_disk = false,
         };
     }
 
-    fn webFetchSingle(self: *Agent, a: Allocator, initial_url: []const u8, response_type: []const u8, select_expr: []const u8, max_chars: usize) ToolOutcome {
+    fn buildTruncatedJsonEnvelope(
+        a: Allocator,
+        status: u16,
+        url: []const u8,
+        fetched_at: i64,
+        structure: []const u8,
+        data_str: []const u8,
+        max_chars: usize,
+        envelope_cap: usize,
+    ) ?[]const u8 {
+        var preview_budget = max_chars;
+        var attempt: usize = 0;
+        while (attempt < 3) : (attempt += 1) {
+            const shown = util.cutUtf8(data_str, preview_budget);
+            const env_val = json.object(a, .{
+                .status = status,
+                .truncated = true,
+                .source = url,
+                .fetched_at = fetched_at,
+                .structure = structure,
+                .data_preview = shown,
+                .hint = "truncated; pass a narrower select path (e.g. \"items[0:5].[id,title]\") or higher max_chars",
+            }) catch return null;
+            const out_s = json.stringify(a, env_val) catch return null;
+            if (out_s.len <= envelope_cap or preview_budget <= 256) return out_s;
+            const excess = out_s.len - envelope_cap;
+            preview_budget = if (excess + 128 < preview_budget) preview_budget - excess - 128 else preview_budget / 2;
+        }
+        return null;
+    }
+
+    fn webFetchSingle(
+        self: *Agent,
+        a: Allocator,
+        initial_url: []const u8,
+        response_type: []const u8,
+        select_expr: []const u8,
+        max_chars: usize,
+        timeout_ms: u32,
+        extra_cancel: ?*const Cancel,
+        allow_private: bool,
+    ) WebFetchAttempt {
+        const envelope_cap = @max(tools.max_output, max_chars + 1536);
+        const start_ms = util.monoMs(self.io);
         var url = initial_url;
         var hop: usize = 0;
         while (hop < 4) : (hop += 1) {
-            const uri = std.Uri.parse(url) catch return .{ .content = "invalid URL", .is_error = true };
+            const elapsed = util.monoMs(self.io) - start_ms;
+            if (elapsed >= @as(i64, timeout_ms)) {
+                return .{ .outcome = .{ .content = "fetch failed: request timed out", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
+            }
+            const rem_timeout: u32 = @intCast(@max(@as(i64, timeout_ms) - elapsed, 50));
+            const uri = std.Uri.parse(url) catch return .{ .outcome = .{ .content = "invalid URL", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
             const scheme = uri.scheme;
-            if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return .{ .content = "only http and https URLs are allowed", .is_error = true };
+            if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) {
+                return .{ .outcome = .{ .content = "only http and https URLs are allowed", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
+            }
             var hbuf: [std.Io.net.HostName.max_len]u8 = undefined;
-            const host = std.Io.net.HostName.fromUri(uri, &hbuf) catch return .{ .content = "invalid URL host", .is_error = true };
-            if (hostIsPrivate(host.bytes)) return .{ .content = a.print("refusing to fetch private/loopback host '{s}'", .{host.bytes}) catch "private host blocked", .is_error = true };
+            const host = std.Io.net.HostName.fromUri(uri, &hbuf) catch return .{ .outcome = .{ .content = "invalid URL host", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
+            if (!allow_private and hostIsPrivate(host.bytes)) {
+                return .{
+                    .outcome = .{
+                        .content = a.print("refusing to fetch private/loopback host '{s}'", .{host.bytes}) catch "private host blocked",
+                        .is_error = true,
+                        .spills_to_disk = false,
+                    },
+                    .selector_matched = false,
+                };
+            }
             const accept_hdr = if (eql(u8, response_type, "json") or select_expr.len > 0)
                 "application/json,text/plain;q=0.8,*/*;q=0.5"
             else
                 "text/html,text/plain,application/json;q=0.9,*/*;q=0.5";
-            const fetched = self.http.fetch(a, .GET, url, &.{
+            const fetched = self.http.fetchWithTimeout(a, .GET, url, &.{
                 .{ .name = "accept", .value = accept_hdr },
                 .{ .name = "user-agent", .value = "jig/" ++ @import("build_options").version },
-            }, null, 2 << 20);
-            if (fetched.err.len > 0) return .{ .content = a.print("fetch failed: {s}", .{fetched.err}) catch "fetch failed", .is_error = true };
+            }, null, 2 << 20, rem_timeout, self.cancel, extra_cancel);
+            if (fetched.err.len > 0) {
+                return .{ .outcome = .{ .content = a.print("fetch failed: {s}", .{fetched.err}) catch "fetch failed", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
+            }
             if (fetched.status >= 300 and fetched.status < 400 and fetched.location.len > 0) {
                 if (fetched.location.len > 4 and std.ascii.startsWithIgnoreCase(fetched.location, "http")) {
                     url = fetched.location;
                 } else {
-                    const base = std.Uri.parse(url) catch return .{ .content = "invalid URL", .is_error = true };
+                    const base = std.Uri.parse(url) catch return .{ .outcome = .{ .content = "invalid URL", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
                     var loc_buf: [2048]u8 = undefined;
-                    if (fetched.location.len > loc_buf.len) return .{ .content = "redirect URL too long", .is_error = true };
+                    if (fetched.location.len > loc_buf.len) return .{ .outcome = .{ .content = "redirect URL too long", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
                     @memcpy(loc_buf[0..fetched.location.len], fetched.location);
                     var aux: []u8 = &loc_buf;
-                    const resolved = base.resolveInPlace(fetched.location.len, &aux) catch return .{ .content = "invalid redirect", .is_error = true };
-                    url = a.print("{f}", .{resolved}) catch return .{ .content = "out of memory", .is_error = true };
+                    const resolved = base.resolveInPlace(fetched.location.len, &aux) catch return .{ .outcome = .{ .content = "invalid redirect", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
+                    url = a.print("{f}", .{resolved}) catch return .{ .outcome = .{ .content = "out of memory", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
                 }
                 continue;
             }
             if (fetched.status == 401 or fetched.status == 403) {
                 return .{
-                    .content = a.print("HTTP {d} fetching {s}\n[hint: source returned {d} (unauthorized/forbidden); try another legitimate public source instead of retrying unchanged.]", .{ fetched.status, url, fetched.status }) catch "HTTP error",
-                    .is_error = true,
+                    .outcome = .{
+                        .content = a.print("HTTP {d} fetching {s}\n[hint: source returned {d} (unauthorized/forbidden); try another legitimate public source instead of retrying unchanged.]", .{ fetched.status, url, fetched.status }) catch "HTTP error",
+                        .is_error = true,
+                        .spills_to_disk = false,
+                    },
+                    .selector_matched = false,
                 };
             }
             if (fetched.status == 404) {
-                return .{
-                    .content = a.print("HTTP 404 fetching {s}\n[hint: endpoint not found; a missing API path does not prove absence—verify via an alternative official page, feed, or web_search before asserting non-existence.]", .{url}) catch "HTTP 404",
-                    .is_error = true,
-                };
+                const msg = if (isGitHubReleasesApiUrl(url))
+                    a.print("HTTP 404 fetching {s}\n[hint: GitHub /releases returned 404; some repositories publish git tags (/tags) instead of GitHub Releases.]", .{url}) catch "HTTP 404"
+                else
+                    a.print("HTTP 404 fetching {s}", .{url}) catch "HTTP 404";
+                return .{ .outcome = .{ .content = msg, .is_error = true, .spills_to_disk = false }, .selector_matched = false };
             }
             if (fetched.status < 200 or fetched.status >= 300) {
-                return .{ .content = a.print("HTTP {d} fetching {s}", .{ fetched.status, url }) catch "HTTP error", .is_error = true };
+                return .{ .outcome = .{ .content = a.print("HTTP {d} fetching {s}", .{ fetched.status, url }) catch "HTTP error", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
             }
             const fetched_at = @divFloor(util.nowNs(self.io), std.time.ns_per_s);
             const is_json_ct = std.ascii.findIgnoreCase(fetched.content_type, "json") != null;
@@ -886,64 +1095,96 @@ pub const Agent = struct {
                             const compact_json = json.stringify(a, parsed_json) catch fetched.body;
                             const shown_prev = util.cutUtf8(compact_json, preview_limit);
                             return .{
-                                .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nSelector-Miss: '{s}' did not match\nStructure: {s}\n\n{s}\n[hint: supported select syntax: a.b, a,b, items[0:5].[a,b], items[0:5].{{alias:path}}]", .{ fetched.status, url, fetched_at, select_expr, structure, shown_prev }) catch "selector not found",
+                                .outcome = .{
+                                    .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nSelector-Miss: '{s}' did not match\nStructure: {s}\n\n{s}\n[hint: supported select syntax: a.b, a,b, items[0:5].[id,title], items[0:5].{{alias:path}}]", .{ fetched.status, url, fetched_at, select_expr, structure, shown_prev }) catch "selector not found",
+                                    .max_bytes = envelope_cap,
+                                    .spills_to_disk = false,
+                                },
+                                .selector_matched = false,
                             };
                         }
                     else
                         parsed_json;
                     const data_str = json.stringify(a, selected) catch fetched.body;
-                    const is_truncated = data_str.len > max_chars;
-                    if (!is_truncated) {
-                        const is_empty_arr = selected == .array and selected.array.items.len == 0;
-                        if (is_empty_arr) {
-                            const env_with_hint = json.object(a, .{
+                    if (data_str.len <= max_chars) {
+                        const is_empty_gh_releases = selected == .array and selected.array.items.len == 0 and select_expr.len == 0 and isGitHubReleasesApiUrl(url);
+                        const env_opt = if (is_empty_gh_releases)
+                            json.object(a, .{
                                 .status = fetched.status,
                                 .truncated = false,
                                 .source = url,
                                 .fetched_at = fetched_at,
                                 .data = selected,
-                                .hint = "Endpoint returned an empty list []. Do not treat an empty API response alone as proof of absence; verify against an alternative official page, feed, or web_search before asserting non-existence.",
+                                .hint = "GitHub /releases returned []; some repositories publish git tags (/tags) instead of GitHub Releases.",
+                            }) catch null
+                        else
+                            json.object(a, .{
+                                .status = fetched.status,
+                                .truncated = false,
+                                .source = url,
+                                .fetched_at = fetched_at,
+                                .data = selected,
                             }) catch null;
-                            if (env_with_hint) |env_val| {
-                                if (json.stringify(a, env_val)) |out_s| return .{ .content = out_s } else |_| {}
-                            }
+                        if (env_opt) |env_val| {
+                            if (json.stringify(a, env_val)) |out_s| {
+                                if (out_s.len <= envelope_cap) {
+                                    return .{
+                                        .outcome = .{ .content = out_s, .max_bytes = envelope_cap, .spills_to_disk = false },
+                                        .selector_matched = true,
+                                    };
+                                }
+                            } else |_| {}
                         }
-                        const envelope = json.object(a, .{
-                            .status = fetched.status,
-                            .truncated = false,
-                            .source = url,
-                            .fetched_at = fetched_at,
-                            .data = selected,
-                        }) catch null;
-                        if (envelope) |env_val| {
-                            if (json.stringify(a, env_val)) |out_s| return .{ .content = out_s } else |_| {}
-                        }
+                    }
+                    const structure = tools.describeJsonStructure(a, selected) catch "unknown";
+                    if (buildTruncatedJsonEnvelope(a, fetched.status, url, fetched_at, structure, data_str, max_chars, envelope_cap)) |out_s| {
+                        return .{
+                            .outcome = .{ .content = out_s, .max_bytes = envelope_cap, .spills_to_disk = false },
+                            .selector_matched = true,
+                        };
                     }
                     const shown = util.cutUtf8(data_str, max_chars);
                     return .{
-                        .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nTruncated: true\n\n{s}\n[truncated; pass a narrower `select` path (e.g. \"data[0:5].[a,b]\") or higher `max_chars` to read complete data]", .{ fetched.status, url, fetched_at, shown }) catch shown,
+                        .outcome = .{
+                            .content = a.print("Status: {d}\nSource: {s}\nFetched-At: {d}\nTruncated: true\n\n{s}\n[truncated; pass a narrower `select` path (e.g. \"items[0:5].[id,title]\") or higher `max_chars`]", .{ fetched.status, url, fetched_at, shown }) catch shown,
+                            .max_bytes = envelope_cap,
+                            .spills_to_disk = false,
+                        },
+                        .selector_matched = true,
                     };
                 } else |_| {
                     if (eql(u8, response_type, "json")) {
-                        return .{ .content = a.print("response from {s} is not valid JSON (Content-Type: {s})", .{ url, fetched.content_type }) catch "invalid JSON", .is_error = true };
+                        return .{
+                            .outcome = .{ .content = a.print("response from {s} is not valid JSON (Content-Type: {s})", .{ url, fetched.content_type }) catch "invalid JSON", .is_error = true, .spills_to_disk = false },
+                            .selector_matched = false,
+                        };
                     }
                 }
             }
             const is_html = eql(u8, response_type, "html") or (eql(u8, response_type, "auto") and std.ascii.findIgnoreCase(fetched.content_type, "html") != null);
             const body = if (is_html) (htmlToText(a, fetched.body) catch fetched.body) else fetched.body;
-            const is_truncated = body.len > max_chars;
-            const shown = if (is_truncated) util.cutUtf8(body, max_chars) else body;
-            return .{ .content = a.print("URL: {s}\nStatus: {d}\nContent-Type: {s}\nFetched-At: {d}\nTruncated: {s}\n\n{s}{s}", .{
-                url,
-                fetched.status,
-                fetched.content_type,
-                fetched_at,
-                if (is_truncated) "true" else "false",
-                shown,
-                if (is_truncated) "\n[truncated; increase max_chars if more content is needed]" else "",
-            }) catch shown };
+            const inner_cap = if (max_chars + 512 > envelope_cap) (envelope_cap -| 512) else max_chars;
+            const is_truncated = body.len > inner_cap;
+            const shown = if (is_truncated) util.cutUtf8(body, inner_cap) else body;
+            return .{
+                .outcome = .{
+                    .content = a.print("URL: {s}\nStatus: {d}\nContent-Type: {s}\nFetched-At: {d}\nTruncated: {s}\n\n{s}{s}", .{
+                        url,
+                        fetched.status,
+                        fetched.content_type,
+                        fetched_at,
+                        if (is_truncated) "true" else "false",
+                        shown,
+                        if (is_truncated) "\n[truncated; increase max_chars if more content is needed]" else "",
+                    }) catch shown,
+                    .max_bytes = envelope_cap,
+                    .spills_to_disk = false,
+                },
+                // Non-JSON response does not satisfy a non-empty JSON `select` expression.
+                .selector_matched = select_expr.len == 0,
+            };
         }
-        return .{ .content = "too many redirects", .is_error = true };
+        return .{ .outcome = .{ .content = "too many redirects", .is_error = true, .spills_to_disk = false }, .selector_matched = false };
     }
 
     fn isUrlUnreserved(c: u8) bool {
@@ -1129,10 +1370,10 @@ pub const Agent = struct {
             } else if (!urlWithinOrigin(url, custom_origin)) {
                 return .{ .content = "refusing to follow redirect outside the configured search origin", .is_error = true };
             }
-            const fetched = self.http.fetch(a, .GET, url, &.{
+            const fetched = self.http.fetchWithTimeout(a, .GET, url, &.{
                 .{ .name = "accept", .value = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" },
                 .{ .name = "user-agent", .value = "jig/" ++ @import("build_options").version },
-            }, null, 2 << 20);
+            }, null, 2 << 20, 15_000, self.cancel, null);
             if (fetched.err.len > 0) return .{ .content = a.print("search failed: {s}", .{fetched.err}) catch "search failed", .is_error = true };
             if (fetched.status >= 300 and fetched.status < 400 and fetched.location.len > 0) {
                 if (fetched.location.len > 4 and std.ascii.startsWithIgnoreCase(fetched.location, "http")) {
@@ -1413,6 +1654,8 @@ pub const Agent = struct {
             .sandbox = self.sandbox_mode,
             .sandbox_net = self.sandbox_net,
             .self_exe = self.self_exe,
+            .file_state = &self.file_state,
+            .defer_truncate = true,
         };
         if (tools.call(a, env, name, input)) |out| {
             if (out.change) |ch| {
@@ -1420,7 +1663,8 @@ pub const Agent = struct {
                 self.recordTrackedChange("", self.lastMessageId(), ch.path);
                 if (self.on_change) |f| f(self.on_change_ctx, ch);
             }
-            return .{ .content = out.content, .is_error = out.is_error };
+            const is_shell = eql(u8, name, "bash");
+            return .{ .content = out.content, .is_error = out.is_error, .spills_to_disk = is_shell };
         }
         if (self.extra_ctx != null) {
             // Host-provided tools are dispatched by the host callback.
@@ -1523,11 +1767,15 @@ pub const Agent = struct {
         return eql(u8, name, "read") or eql(u8, name, "grep") or eql(u8, name, "glob");
     }
 
+    fn isParallelWebTool(self: *const Agent, name: []const u8) bool {
+        return self.settings.web_tools and (eql(u8, name, "web_fetch") or eql(u8, name, "web_search"));
+    }
+
     /// A tool call that is safe to schedule concurrently with other calls in
-    /// the same step: pure fs reads, or read-only `explore` sub-agents (which
-    /// run in their own isolated Agent and cannot mutate the workspace).
+    /// the same step: pure fs reads, SSRF-safe web_fetch/web_search, or
+    /// read-only `explore` sub-agents.
     fn isParallelJob(self: *const Agent, name: []const u8, input: json.Value) bool {
-        if (isParallelReadTool(name)) return true;
+        if (isParallelReadTool(name) or self.isParallelWebTool(name)) return true;
         if (eql(u8, name, "task") and self.settings.subagents and self.depth < max_subagent_depth and !self.settings.read_only) {
             const prof = json.str(input, "profile");
             const iso = json.str(input, "isolation");
@@ -1538,7 +1786,7 @@ pub const Agent = struct {
 
     const max_parallel_reads: usize = 4;
 
-    const ParallelJobKind = enum { read_tool, explore_task };
+    const ParallelJobKind = enum { read_tool, web_tool, explore_task };
 
     const ReadJob = struct {
         agent: *Agent = undefined,
@@ -1551,8 +1799,22 @@ pub const Agent = struct {
 
         fn run(self: *ReadJob) void {
             const ja = self.arena.allocator();
+            if (json.get(self.input, "_parse_error") != null) {
+                self.outcome = .{ .content = "Tool arguments were not valid JSON. Call the tool again with a valid JSON object matching its schema.", .is_error = true, .spills_to_disk = false };
+                return;
+            }
             if (self.kind == .explore_task) {
                 self.outcome = self.agent.runSubagent(ja, self.input, false);
+                return;
+            }
+            if (self.kind == .web_tool) {
+                if (eql(u8, self.name, "web_fetch")) {
+                    self.outcome = self.agent.webFetch(ja, self.input);
+                } else {
+                    var ws = self.agent.webSearch(ja, self.input);
+                    ws.spills_to_disk = false;
+                    self.outcome = ws;
+                }
                 return;
             }
             const env: tools.Env = .{
@@ -1562,13 +1824,14 @@ pub const Agent = struct {
                 .cwd = self.agent.cwd,
                 .cancel = self.agent.cancel,
                 .session_id = self.agent.session_id,
+                .file_state = &self.agent.file_state,
             };
             if (tools.call(ja, env, self.name, self.input)) |out| {
                 // Only content/error/trusted cross the thread boundary; the
                 // caller copies content out before `arena` is released.
-                self.outcome = .{ .content = out.content, .is_error = out.is_error };
+                self.outcome = .{ .content = out.content, .is_error = out.is_error, .spills_to_disk = false };
             } else {
-                self.outcome = .{ .content = ja.print("unknown tool: {s}", .{self.name}) catch "unknown tool", .is_error = true };
+                self.outcome = .{ .content = ja.print("unknown tool: {s}", .{self.name}) catch "unknown tool", .is_error = true, .spills_to_disk = false };
             }
         }
     };
@@ -1902,6 +2165,7 @@ pub const Agent = struct {
         kept.append(aa, sum_msg) catch return false;
         kept.appendSlice(aa, self.messages.items[cut..]) catch return false;
         self.messages = kept;
+        self.pinned_cutoffs = .{};
         self.observer.status("Context compacted.");
         return true;
     }
@@ -2058,6 +2322,54 @@ pub const Agent = struct {
         return false;
     }
 
+    /// Dynamic context compaction threshold: defaults to 75% of `model.context_window`
+    /// unless `settings.compact_at_tokens` was explicitly configured (> 0).
+    pub fn compactionThreshold(self: *const Agent) i64 {
+        const pct_limit: i64 = @intCast(@as(u64, self.model.context_window) * 75 / 100);
+        const cap_limit: i64 = if (self.settings.compact_at_tokens > 0)
+            @min(pct_limit, @as(i64, self.settings.compact_at_tokens))
+        else
+            pct_limit;
+        return @max(cap_limit, 4_000);
+    }
+
+    /// Truncates tool output exceeding `max_bytes`; when `allow_spill` is true
+    /// (shell/non-file tools), writes the full redacted output to `$TMPDIR/jig-out-*.log`
+    /// (0600 on POSIX) and includes its path in the truncation marker.
+    pub fn truncateOrSpillOutput(self: *Agent, a: Allocator, redacted: []const u8, max_bytes: usize, allow_spill: bool) []const u8 {
+        if (redacted.len <= max_bytes) return redacted;
+        if (allow_spill and self.tmp_dir.len > 0) {
+            const seq = self.spill_seq.fetchAdd(1, .monotonic) + 1;
+            const fname = a.print("jig-out-{s}-{d}.log", .{ self.session_id, seq }) catch "";
+            const spill_path = if (fname.len > 0) (util.join(a, &.{ self.tmp_dir, fname }) catch "") else "";
+            if (spill_path.len > 0) {
+                var spilled_ok = false;
+                Io.Dir.cwd().createDirPath(self.io, self.tmp_dir) catch {};
+                if (Io.Dir.cwd().createFile(self.io, spill_path, .{ .truncate = true })) |f| {
+                    defer f.close(self.io);
+                    if (@import("builtin").target.os.tag != .windows) {
+                        f.setPermissions(self.io, @fromBackingInt(@intCast(0o600))) catch {};
+                    }
+                    if (f.writeStreamingAll(self.io, redacted)) |_| {
+                        spilled_ok = true;
+                    } else |_| {}
+                } else |_| {}
+                if (spilled_ok) {
+                    var head = max_bytes * 2 / 3;
+                    const tail = max_bytes - head;
+                    while (head > 0 and util.isContinuation(redacted[head])) head -= 1;
+                    var start_tail = redacted.len - tail;
+                    while (start_tail < redacted.len and util.isContinuation(redacted[start_tail])) start_tail += 1;
+                    return a.print(
+                        "{s}\n\n[... {d} bytes elided ...]\n[Full output saved to {s}; inspect with read(offset/limit) or grep]\n\n{s}",
+                        .{ redacted[0..head], start_tail - head, spill_path, redacted[start_tail..] },
+                    ) catch (util.truncateMiddle(a, redacted, max_bytes) catch redacted);
+                }
+            }
+        }
+        return util.truncateMiddle(a, redacted, max_bytes) catch redacted;
+    }
+
     pub fn continueTurn(self: *Agent) TurnResult {
         const turn_start_ms = util.monoMs(self.io);
         var result: TurnResult = .{ .model = self.model.id };
@@ -2085,25 +2397,24 @@ pub const Agent = struct {
             defer step_arena.deinit();
             const a = step_arena.allocator();
 
-            const tools_json = self.buildTools(a) catch {
+            const built_tools = self.buildToolsWithPrefix(a) catch {
                 result.stop_reason = "error";
                 result.err = "out of memory";
                 break;
             };
+            const tools_json = built_tools.items;
             // Compact before the call when estimated or observed prompt tokens exceed
-            // the configured budget (capped below huge 1M context windows).
+            // the configured budget (defaulting to 75% of model context_window).
+            var observed_tokens: i64 = 0;
+            var compact_threshold: i64 = 0;
             if (self.model.context_window > 0) {
                 const est = self.estimateTokens(tools_json);
-                const observed = @max(est, self.last_prompt_tokens);
-                const pct_limit: i64 = @intCast(@as(u64, self.model.context_window) * 65 / 100);
-                const cap_limit: i64 = if (self.settings.compact_at_tokens > 0)
-                    @min(pct_limit, @as(i64, self.settings.compact_at_tokens))
-                else
-                    pct_limit;
-                const threshold = @max(cap_limit, 4_000);
-                if (observed > threshold and self.messages.items.len >= 6) {
+                observed_tokens = @max(est, self.last_prompt_tokens);
+                compact_threshold = self.compactionThreshold();
+                if (observed_tokens > compact_threshold and self.messages.items.len >= 6) {
                     if (self.compact()) {
                         self.last_prompt_tokens = 0;
+                        observed_tokens = self.estimateTokens(tools_json);
                     }
                 }
             }
@@ -2118,11 +2429,23 @@ pub const Agent = struct {
                 break :blk @intCast(@min(rem, std.math.maxInt(u32)));
             } else 0;
 
+            const now_before_req = util.monoMs(self.io);
+            const cache_warm = self.last_request_ms > 0 and (now_before_req - self.last_request_ms) < history.warm_cache_ttl_ms;
+            const high_pressure = compact_threshold > 0 and observed_tokens >= @divTrunc(compact_threshold * 70, 100);
+            const hpol: history.Policy = .{
+                .cache_warm = cache_warm,
+                .high_pressure = high_pressure,
+                .pinned = self.pinned_cutoffs,
+            };
+            self.pinned_cutoffs = history.resolveCutoffs(self.messages.items, hpol);
+
             const req: provider.Request = .{
                 .model = self.model,
                 .system = self.system_prompt,
                 .messages = self.messages.items,
                 .tools = tools_json,
+                .static_tool_count = built_tools.static_count,
+                .history_policy = .{ .cache_warm = true, .high_pressure = false, .pinned = self.pinned_cutoffs },
                 .effort = self.settings.effort,
                 .max_tokens = self.model.max_output,
                 .cache_key = self.session_id,
@@ -2165,7 +2488,9 @@ pub const Agent = struct {
                 Io.sleep(self.io, Io.Duration.fromMilliseconds(wait_ms), .awake) catch {};
             }
             result.model_rounds += 1;
-            result.model_duration_ms += @intCast(@max(util.monoMs(self.io) - model_start_ms, 0));
+            const now_after_req = util.monoMs(self.io);
+            if (resp.err.len == 0) self.last_request_ms = now_after_req;
+            result.model_duration_ms += @intCast(@max(now_after_req - model_start_ms, 0));
             result.steps = step + 1;
             if (resp.tokens_in > 0) self.last_prompt_tokens = resp.tokens_in;
             result.tokens_in += resp.tokens_in;
@@ -2244,7 +2569,13 @@ pub const Agent = struct {
                 result.err = "out of memory";
                 break;
             };
-            const assistant_msg = json.object(aa, .{ .id = assistant_id, .role = "assistant", .provider = self.model.provider, .content = resp.content }) catch {
+            const assistant_msg = json.object(aa, .{
+                .id = assistant_id,
+                .role = "assistant",
+                .provider = self.model.provider,
+                .model = self.model.id,
+                .content = resp.content,
+            }) catch {
                 result.stop_reason = "error";
                 result.err = "out of memory";
                 break;
@@ -2358,7 +2689,7 @@ pub const Agent = struct {
                         job.agent = self;
                         job.name = name;
                         job.input = input;
-                        job.kind = if (isParallelReadTool(name)) .read_tool else .explore_task;
+                        job.kind = if (isParallelReadTool(name)) .read_tool else if (self.isParallelWebTool(name)) .web_tool else .explore_task;
                         job.arena = std.heap.ArenaAllocator.init(self.gpa);
                         job.outcome = null;
                         job.ready = false;
@@ -2413,19 +2744,17 @@ pub const Agent = struct {
                         const job = &jobs[ji];
                         ji += 1;
                         const raw = job.outcome orelse ToolOutcome{ .content = "out of memory", .is_error = true };
-                        const copied: []const u8 = if (raw.content.len > tools.max_output)
-                            (util.truncateMiddle(a, raw.content, tools.max_output) catch (a.dupe(u8, raw.content) catch "out of memory"))
-                        else
-                            (a.dupe(u8, raw.content) catch "out of memory");
                         var outcome: ToolOutcome = .{
-                            .content = copied,
+                            .content = a.dupe(u8, raw.content) catch "out of memory",
                             .is_error = raw.is_error,
                             .trusted = raw.trusted,
+                            .max_bytes = raw.max_bytes,
+                            .spills_to_disk = raw.spills_to_disk,
                         };
                         job.arena.deinit();
                         if (job.ready) self.finishTool(a, name, input, &outcome);
-                        var content = outcome.content;
-                        content = redact_mod.redact(a, content, self.env) catch content;
+                        var content = redact_mod.redact(a, outcome.content, self.env) catch outcome.content;
+                        content = self.truncateOrSpillOutput(a, content, outcome.max_bytes, outcome.spills_to_disk);
                         if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
                         if (!outcome.is_error and result.time_to_first_useful_result_ms == 0) {
                             result.time_to_first_useful_result_ms = @intCast(@max(util.monoMs(self.io) - turn_start_ms, 1));
@@ -2458,9 +2787,8 @@ pub const Agent = struct {
                             last_test_cmd = if (outcome.is_error) (aa.dupe(u8, util.firstLine(cmd, 160)) catch "") else "";
                         }
                     }
-                    var content = outcome.content;
-                    if (content.len > tools.max_output) content = util.truncateMiddle(a, content, tools.max_output) catch content;
-                    content = redact_mod.redact(a, content, self.env) catch content;
+                    var content = redact_mod.redact(a, outcome.content, self.env) catch outcome.content;
+                    content = self.truncateOrSpillOutput(a, content, outcome.max_bytes, outcome.spills_to_disk);
                     if (self.observer.on_tool_end) |f| f(self.observer.ctx, id, name, content, outcome.is_error);
                     if (!outcome.is_error and result.time_to_first_useful_result_ms == 0) {
                         result.time_to_first_useful_result_ms = @intCast(@max(util.monoMs(self.io) - turn_start_ms, 1));
@@ -2673,4 +3001,204 @@ test "selectJsonPath slices arrays and projects fields" {
     const desc = try tools.describeJsonStructure(a, rich);
     try std.testing.expect(std.mem.find(u8, desc, "userId") != null);
     try std.testing.expect(std.mem.find(u8, desc, "items") != null);
+}
+
+test "web_fetch preserves valid JSON envelopes >=16KB, races concurrent urls without selector-miss false winners, and bash >16KB spills to disk" {
+    const gpa = std.testing.allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const agent_dir = try util.join(a, &.{ cwd, "agent" });
+    const tmp_dir = try util.join(a, &.{ cwd, "tmp_spill" });
+    try Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    var env = std.process.Environ.Map.init(a);
+    try env.put("TMPDIR", tmp_dir);
+    var child_env = try env.clone(a);
+    var cancel: Cancel = .{};
+    const ag = try Agent.init(.{
+        .gpa = gpa,
+        .io = io,
+        .env = &env,
+        .child_env = &child_env,
+        .cwd = cwd,
+        .agent_dir = agent_dir,
+        .settings = .{ .agent_dir = agent_dir, .cwd = cwd, .no_mcp = true, .no_skills = true, .no_session = true, .web_tools = true },
+        .model = .{ .provider = "anthropic", .id = "claude-sonnet-5-5", .base_url = "http://127.0.0.1:1", .context_window = 200_000 },
+    }, &cancel);
+    defer ag.deinit();
+
+    // 1. Dynamic compactionThreshold defaults to 75% of 200K (150,000), not hardcoded 80,000!
+    try std.testing.expectEqual(@as(i64, 150_000), ag.compactionThreshold());
+    ag.settings.compact_at_tokens = 60_000;
+    try std.testing.expectEqual(@as(i64, 60_000), ag.compactionThreshold());
+    ag.settings.compact_at_tokens = 0;
+
+    // 2. Tools prefix stability: activating bg_started and bg_tasks_started strictly appends at the end.
+    const t_before = try ag.buildToolsWithPrefix(a);
+    ag.bg_started = true;
+    ag.bg_tasks_started = true;
+    const t_after = try ag.buildToolsWithPrefix(a);
+    try std.testing.expectEqual(t_before.static_count, t_after.static_count);
+    try std.testing.expectEqual(t_before.items.len + 4, t_after.items.len);
+    for (0..t_before.static_count) |ti| {
+        try std.testing.expectEqualStrings(json.str(t_before.items[ti], "name"), json.str(t_after.items[ti], "name"));
+    }
+    try std.testing.expect(ag.isParallelJob("web_fetch", json.emptyObject()));
+    try std.testing.expect(ag.isParallelJob("web_search", json.emptyObject()));
+
+    // 3. Spill-to-disk for >16KB shell output (redacted + readable via read).
+    var big_log: std.ArrayList(u8) = .empty;
+    for (0..800) |line_i| {
+        try big_log.print(a, "build step {d}: compiling module_with_details_abcdefghijklmnopqrstuvwxyz\n", .{line_i});
+    }
+    const spilled = ag.truncateOrSpillOutput(a, big_log.items, tools.max_output, true);
+    const marker_prefix = "[Full output saved to ";
+    const marker_pos = std.mem.find(u8, spilled, marker_prefix).?;
+    const path_start = marker_pos + marker_prefix.len;
+    const path_end = std.mem.findScalarPos(u8, spilled, path_start, ';').?;
+    const saved_path = spilled[path_start..path_end];
+    const disk_spilled = util.readFile(a, io, saved_path, 1 << 20).?;
+    try std.testing.expectEqualStrings(big_log.items, disk_spilled);
+    // Agent read tool can inspect the spilled log directly!
+    const read_spilled = ag.callTool(a, "read", try json.object(a, .{ .path = saved_path, .offset = 400, .limit = 5 }));
+    try std.testing.expect(!read_spilled.is_error);
+    try std.testing.expect(std.mem.find(u8, read_spilled.content, "build step 399:") != null);
+
+    // 4. Local mock HTTP server testing web_fetch JSON envelopes (18KB & 30KB), empty [], and concurrent urls Selector-Miss vs Match + Hung mirror!
+    const TestHttp = struct {
+        io: Io,
+        server: Io.net.Server,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn serveOne(io_arg: Io, stream: Io.net.Stream) void {
+            defer stream.close(io_arg);
+            var rbuf: [2048]u8 = undefined;
+            var wbuf: [4096]u8 = undefined;
+            var sr = stream.reader(io_arg, &rbuf);
+            var sw = stream.writer(io_arg, &wbuf);
+            var req_buf: [1024]u8 = undefined;
+            var n: usize = 0;
+            while (n < req_buf.len) {
+                if (sr.interface.bufferedLen() == 0) sr.interface.fillMore() catch break;
+                const ch = sr.interface.buffered();
+                const take = @min(ch.len, req_buf.len - n);
+                @memcpy(req_buf[n..][0..take], ch[0..take]);
+                n += take;
+                sr.interface.toss(take);
+                if (std.mem.find(u8, req_buf[0..n], "\r\n\r\n") != null) break;
+            }
+            const first_line = util.firstLine(req_buf[0..n], 256);
+            if (std.mem.find(u8, first_line, "/hang") != null) {
+                while (true) {
+                    sr.interface.fillMore() catch break;
+                    sr.interface.tossBuffered();
+                }
+                return;
+            }
+            var status_line: []const u8 = "HTTP/1.1 200 OK";
+            var body_alloc: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer body_alloc.deinit();
+            const ba = body_alloc.allocator();
+            var body: []const u8 = "[]";
+            if (std.mem.find(u8, first_line, "/miss") != null) {
+                body = "{\"other_key\":[1,2,3]}";
+            } else if (std.mem.find(u8, first_line, "/match") != null) {
+                body = "{\"items\":[{\"id\":1,\"title\":\"WINNER_FROM_MIRROR\"}]}";
+            } else if (std.mem.find(u8, first_line, "/empty") != null) {
+                body = "[]";
+            } else if (std.mem.find(u8, first_line, "/big18k") != null) {
+                var buf: std.ArrayList(u8) = .empty;
+                buf.appendSlice(ba, "{\"items\":[") catch return;
+                for (0..360) |idx| {
+                    buf.print(ba, "{s}{{\"id\":{d},\"title\":\"entry-payload-value-{d:0>4}\"}}", .{ if (idx > 0) "," else "", idx, idx }) catch return;
+                }
+                buf.appendSlice(ba, "]}") catch return;
+                body = buf.items;
+            } else if (std.mem.find(u8, first_line, "/fail") != null) {
+                status_line = "HTTP/1.1 502 Bad Gateway";
+                body = "bad gateway";
+            }
+            sw.interface.print("{s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, body.len, body }) catch return;
+            sw.interface.flush() catch {};
+        }
+
+        fn acceptLoop(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const stream = self.server.accept(self.io) catch return;
+                if (self.stop.load(.acquire)) {
+                    stream.close(self.io);
+                    return;
+                }
+                if (std.Thread.spawn(.{}, serveOne, .{ self.io, stream })) |th| {
+                    th.detach();
+                } else |_| {
+                    serveOne(self.io, stream);
+                }
+            }
+        }
+    };
+
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var srv: TestHttp = .{ .io = io, .server = try addr.listen(io, .{ .reuse_address = true }) };
+    const port = srv.server.socket.address.getPort();
+    var srv_th = try std.Thread.spawn(.{}, TestHttp.acceptLoop, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        if (addr.connect(io, .{ .mode = .stream })) |_| {} else |_| {}
+        if ((Io.net.IpAddress{ .ip4 = Io.net.Ip4Address.loopback(port) }).connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        srv.server.deinit(io);
+        srv_th.join();
+    }
+
+    // 4a. 18KB JSON response with default max_chars (14KB) AND explicit max_chars (25KB) BOTH stay 100% valid JSON after truncateOrSpillOutput!
+    const url_18k = try a.print("http://127.0.0.1:{d}/big18k", .{port});
+    const out_default = ag.webFetchInternal(a, try json.object(a, .{ .url = url_18k }), true);
+    const post_default = ag.truncateOrSpillOutput(a, out_default.content, out_default.max_bytes, out_default.spills_to_disk);
+    const parsed_default = try json.parse(a, post_default);
+    try std.testing.expectEqual(true, json.boolean(parsed_default, "truncated"));
+
+    const out_25k = ag.webFetchInternal(a, try json.object(a, .{ .url = url_18k, .max_chars = 25_000 }), true);
+    const post_25k = ag.truncateOrSpillOutput(a, out_25k.content, out_25k.max_bytes, out_25k.spills_to_disk);
+    const parsed_25k = try json.parse(a, post_25k);
+    try std.testing.expectEqual(false, json.boolean(parsed_25k, "truncated"));
+    try std.testing.expectEqual(@as(usize, 360), json.arr(json.get(parsed_25k, "data").?, "items").len);
+
+    // 4b. Empty [] response does NOT inject global "does not prove absence" hint.
+    const url_empty = try a.print("http://127.0.0.1:{d}/empty", .{port});
+    const out_empty = ag.webFetchInternal(a, try json.object(a, .{ .url = url_empty }), true);
+    try std.testing.expect(std.mem.find(u8, out_empty.content, "does not prove absence") == null);
+    const parsed_empty = try json.parse(a, out_empty.content);
+    try std.testing.expect(json.get(parsed_empty, "hint") == null);
+
+    // 4c. Concurrent urls: [miss, hang, match] -> miss (200 Selector-Miss) does NOT beat match, and match cancels hang promptly!
+    const url_miss = try a.print("http://127.0.0.1:{d}/miss", .{port});
+    const url_hang = try a.print("http://127.0.0.1:{d}/hang", .{port});
+    const url_match = try a.print("http://127.0.0.1:{d}/match", .{port});
+    const url_fail = try a.print("http://127.0.0.1:{d}/fail", .{port});
+    const t0 = util.monoMs(io);
+    const raced = ag.webFetchInternal(a, try json.object(a, .{
+        .urls = .{ url_miss, url_hang, url_match },
+        .select = "items[0].title",
+        .timeout_ms = 4000,
+    }), true);
+    const race_ms = util.monoMs(io) - t0;
+    try std.testing.expect(!raced.is_error);
+    try std.testing.expect(std.mem.find(u8, raced.content, "WINNER_FROM_MIRROR") != null);
+    try std.testing.expect(race_ms < 2500);
+
+    // 4d. Concurrent urls when NO candidate matches selector: falls back to first 2xx Selector-Miss structure report!
+    const fallback_miss = ag.webFetchInternal(a, try json.object(a, .{
+        .urls = .{ url_fail, url_miss },
+        .select = "items[0].title",
+    }), true);
+    try std.testing.expect(!fallback_miss.is_error);
+    try std.testing.expect(std.mem.find(u8, fallback_miss.content, "Selector-Miss:") != null);
+    try std.testing.expect(std.mem.find(u8, fallback_miss.content, "other_key") != null);
 }

@@ -11,12 +11,25 @@ const config = @import("config.zig");
 
 const eql = std.mem.eql;
 
+fn ephemeralCacheControl(a: Allocator) Allocator.Error!json.Value {
+    return json.object(a, .{ .type = "ephemeral" });
+}
+
+fn canReplayThinking(msg: json.Value, model: config.Model) bool {
+    const prov = json.str(msg, "provider");
+    if (prov.len > 0 and !eql(u8, prov, model.provider)) return false;
+    const mid = json.str(msg, "model");
+    if (mid.len > 0 and !eql(u8, mid, model.id)) return false;
+    return true;
+}
+
 fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var msgs = json.emptyArray(a);
-    const cut = history.cutoffs(req.messages);
+    const cut = history.resolveCutoffs(req.messages, req.history_policy);
     for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         var content = json.emptyArray(a);
+        const same_origin = eql(u8, role, "assistant") and canReplayThinking(msg, req.model);
         for (json.arr(msg, "content")) |b| {
             const t = json.str(b, "type");
             if (eql(u8, t, "text")) {
@@ -51,14 +64,43 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                     .is_error = json.boolean(b, "is_error"),
                 }));
             } else if (eql(u8, t, "thinking")) {
-                // Opaque signatures are not portable between providers; replay
-                // the visible reasoning as plain text only when non-empty.
-                const th = json.str(b, "thinking");
-                if (th.len > 0 and eql(u8, role, "assistant"))
-                    try json.push(&content, try json.object(a, .{ .type = "text", .text = th }));
+                // Only replay authentic signed thinking blocks from the same provider/model.
+                // Never inject raw internal chain-of-thought as visible `type: "text"`.
+                if (same_origin) {
+                    const sig_a = json.str(b, "signature");
+                    const sig = if (sig_a.len > 0) sig_a else json.str(b, "thinking_signature");
+                    if (sig.len > 0) {
+                        try json.push(&content, try json.object(a, .{
+                            .type = "thinking",
+                            .thinking = json.str(b, "thinking"),
+                            .signature = sig,
+                        }));
+                    }
+                }
+            } else if (eql(u8, t, "redacted_thinking")) {
+                const rdata = json.str(b, "data");
+                if (same_origin and rdata.len > 0) {
+                    try json.push(&content, try json.object(a, .{
+                        .type = "redacted_thinking",
+                        .data = rdata,
+                    }));
+                }
             }
         }
         if (json.items(content).len == 0) continue;
+        // Guard against consecutive same-role messages if an intermediate assistant
+        // message contained only unsigned thinking and was safely omitted.
+        if (msgs.array.items.len > 0) {
+            const prev_idx = msgs.array.items.len - 1;
+            if (eql(u8, json.str(msgs.array.items[prev_idx], "role"), role)) {
+                if (msgs.array.items[prev_idx].object.getPtr("content")) |prev_content| {
+                    if (prev_content.* == .array) {
+                        for (json.items(content)) |item| try json.push(prev_content, item);
+                        continue;
+                    }
+                }
+            }
+        }
         try json.push(&msgs, try json.object(a, .{ .role = role, .content = content }));
     }
     return msgs;
@@ -71,26 +113,32 @@ fn buildBody(a: Allocator, req: provider.Request) Allocator.Error![]u8 {
         .model = model.id,
         .max_tokens = max_tok,
         .stream = true,
-        .system = .{.{ .type = "text", .text = req.system, .cache_control = .{ .type = "ephemeral" } }},
     });
+    if (req.system.len > 0) {
+        var sys_arr = json.emptyArray(a);
+        try json.push(&sys_arr, try json.object(a, .{
+            .type = "text",
+            .text = req.system,
+            .cache_control = .{ .type = "ephemeral" },
+        }));
+        try body.object.put(a, "system", sys_arr);
+    }
     const msgs = try buildMessages(a, req);
-    // Cache the conversation prefix up to the latest user turn (second breakpoint;
-    // the system block above is the first). Breakpoints are capped at four.
+    // Breakpoints (max 3 <= Anthropic's 4-breakpoint cap):
+    // 1. Last static/base tool schema (below)
+    // 2. System prompt block (above)
+    // 3. Latest user / tool_result content block (here)
     var last_user: ?usize = null;
     for (msgs.array.items, 0..) |m, idx| {
         if (eql(u8, json.str(m, "role"), "user")) last_user = idx;
     }
     if (last_user) |ui| {
         if (msgs.array.items[ui] == .object) {
-            if (json.get(msgs.array.items[ui], "content")) |c| {
-                if (c == .array and c.array.items.len > 0) {
+            if (msgs.array.items[ui].object.getPtr("content")) |c| {
+                if (c.* == .array and c.array.items.len > 0) {
                     const last_idx = c.array.items.len - 1;
                     if (c.array.items[last_idx] == .object) {
-                        json.put(a, &c.array.items[last_idx], "cache_control", .{ .object = blk: {
-                            var o = json.emptyObject();
-                            json.put(a, &o, "type", .{ .string = "ephemeral" }) catch {};
-                            break :blk o.object;
-                        } }) catch {};
+                        try json.put(a, &c.array.items[last_idx], "cache_control", try ephemeralCacheControl(a));
                     }
                 }
             }
@@ -105,6 +153,13 @@ fn buildBody(a: Allocator, req: provider.Request) Allocator.Error![]u8 {
                 .description = json.str(t, "description"),
                 .input_schema = json.get(t, "input_schema") orelse try json.object(a, .{ .type = "object", .properties = json.emptyObject() }),
             }));
+        }
+        const cache_tool_idx = if (req.static_tool_count > 0 and req.static_tool_count <= tools.array.items.len)
+            req.static_tool_count - 1
+        else
+            tools.array.items.len - 1;
+        if (tools.array.items[cache_tool_idx] == .object) {
+            try json.put(a, &tools.array.items[cache_tool_idx], "cache_control", try ephemeralCacheControl(a));
         }
         try body.object.put(a, "tools", tools);
     }
@@ -123,6 +178,7 @@ const Block = struct {
     name: []const u8 = "",
     text: std.ArrayList(u8) = .empty,
     args: std.ArrayList(u8) = .empty,
+    signature: std.ArrayList(u8) = .empty,
 };
 
 const State = struct {
@@ -141,6 +197,7 @@ const State = struct {
         for (self.blocks.items) |*b| {
             b.text.deinit(self.gpa);
             b.args.deinit(self.gpa);
+            b.signature.deinit(self.gpa);
         }
         self.blocks.deinit(self.gpa);
     }
@@ -205,11 +262,19 @@ const State = struct {
                     }
                 } else if (eql(u8, t, "thinking")) {
                     const s = json.str(b, "thinking");
-                    try self.blocks.append(self.gpa, .{ .kind = "thinking", .text = .empty });
+                    const sig = json.str(b, "signature");
+                    try self.blocks.append(self.gpa, .{ .kind = "thinking", .text = .empty, .signature = .empty });
                     try self.blocks.items[self.blocks.items.len - 1].text.appendSlice(self.gpa, s);
+                    if (sig.len > 0) try self.blocks.items[self.blocks.items.len - 1].signature.appendSlice(self.gpa, sig);
                     if (s.len > 0) {
                         self.emitted_delta = true;
                         self.cb.thinking(s);
+                    }
+                } else if (eql(u8, t, "redacted_thinking")) {
+                    const rdata = json.str(b, "data");
+                    if (rdata.len > 0) {
+                        try self.blocks.append(self.gpa, .{ .kind = "redacted_thinking", .signature = .empty });
+                        try self.blocks.items[self.blocks.items.len - 1].signature.appendSlice(self.gpa, rdata);
                     }
                 } else if (eql(u8, t, "tool_use")) {
                     var bb: Block = .{ .kind = "tool_use", .id = try self.a.dupe(u8, json.str(b, "id")), .name = try self.a.dupe(u8, json.str(b, "name")) };
@@ -234,11 +299,16 @@ const State = struct {
                 }
             } else if (eql(u8, t, "thinking")) {
                 const s = json.str(cb, "thinking");
+                const sig = json.str(cb, "signature");
+                if (sig.len > 0) try b.signature.appendSlice(self.gpa, sig);
                 if (s.len > 0) {
                     try b.text.appendSlice(self.gpa, s);
                     self.emitted_delta = true;
                     self.cb.thinking(s);
                 }
+            } else if (eql(u8, t, "redacted_thinking")) {
+                const rdata = json.str(cb, "data");
+                if (rdata.len > 0) try b.signature.appendSlice(self.gpa, rdata);
             } else if (eql(u8, t, "tool_use")) {
                 const init_input = json.get(cb, "input") orelse json.Value.null;
                 if (init_input == .object and init_input.object.count() > 0) try b.args.appendSlice(self.gpa, try json.stringify(self.a, init_input));
@@ -264,6 +334,9 @@ const State = struct {
                     self.emitted_delta = true;
                     self.cb.thinking(s);
                 }
+            } else if (eql(u8, dt, "signature_delta")) {
+                const sig = json.str(d, "signature");
+                if (sig.len > 0) try b.signature.appendSlice(self.gpa, sig);
             } else if (eql(u8, dt, "input_json_delta")) {
                 try b.args.appendSlice(self.gpa, json.str(d, "partial_json"));
             }
@@ -304,8 +377,22 @@ const State = struct {
         for (self.blocks.items) |b| {
             if (eql(u8, b.kind, "text") and b.text.items.len > 0) {
                 json.push(&self.res.content, provider.textBlock(self.a, self.a.dupe(u8, b.text.items) catch "") catch continue) catch continue;
-            } else if (eql(u8, b.kind, "thinking") and b.text.items.len > 0) {
-                json.push(&self.res.content, json.object(self.a, .{ .type = "thinking", .thinking = self.a.dupe(u8, b.text.items) catch "" }) catch continue) catch continue;
+            } else if (eql(u8, b.kind, "thinking") and (b.text.items.len > 0 or b.signature.items.len > 0)) {
+                const th_copy = self.a.dupe(u8, b.text.items) catch "";
+                const blk_val = if (b.signature.items.len > 0)
+                    (json.object(self.a, .{
+                        .type = "thinking",
+                        .thinking = th_copy,
+                        .signature = self.a.dupe(u8, b.signature.items) catch "",
+                    }) catch continue)
+                else
+                    (json.object(self.a, .{ .type = "thinking", .thinking = th_copy }) catch continue);
+                json.push(&self.res.content, blk_val) catch continue;
+            } else if (eql(u8, b.kind, "redacted_thinking") and b.signature.items.len > 0) {
+                json.push(&self.res.content, json.object(self.a, .{
+                    .type = "redacted_thinking",
+                    .data = self.a.dupe(u8, b.signature.items) catch "",
+                }) catch continue) catch continue;
             } else if (eql(u8, b.kind, "tool_use")) {
                 var input: json.Value = json.emptyObject();
                 if (b.args.items.len > 0) input = json.parse(self.a, b.args.items) catch json.emptyObject();
@@ -369,4 +456,94 @@ test "anthropic serializes base64 image block when vision enabled and degrades w
     const b2 = try buildBody(a, .{ .model = m_novis, .system = "s", .messages = msgs.array.items });
     try std.testing.expect(std.mem.find(u8, b2, "\"type\":\"image\"") == null);
     try std.testing.expect(std.mem.find(u8, b2, "image omitted") != null);
+}
+
+test "anthropic replays signed thinking, omits unsigned thinking without text leak, and places cache_control on static tools" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const model: config.Model = .{
+        .provider = "anthropic",
+        .id = "claude-sonnet-5-5",
+        .base_url = "https://api.anthropic.com",
+        .wire = .anthropic,
+        .api_key = "k",
+        .reasoning = true,
+    };
+
+    // Stream signature_delta + thinking_delta and verify State preserves signature.
+    var st: State = .{ .gpa = std.testing.allocator, .a = a, .model = model, .cb = .{} };
+    defer st.deinit();
+    st.onEvent("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-sonnet-5-5\"}}");
+    st.onEvent("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}");
+    st.onEvent("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"secret plan\"}}");
+    st.onEvent("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}");
+    st.onEvent("content_block_start", "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"visible answer\"}}");
+    st.onEvent("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}");
+    st.onEvent("message_stop", "{\"type\":\"message_stop\"}");
+    st.finish(false);
+    const streamed_blocks = st.res.blocks();
+    try std.testing.expectEqual(@as(usize, 2), streamed_blocks.len);
+    try std.testing.expectEqualStrings("thinking", json.str(streamed_blocks[0], "type"));
+    try std.testing.expectEqualStrings("sig_abc123", json.str(streamed_blocks[0], "signature"));
+
+    // Build messages with:
+    // 1. User prompt
+    // 2. Assistant with ONLY unsigned thinking (must NOT leak as text AND must not leave adjacent user roles unmerged)
+    // 3. Follow-up user prompt
+    // 4. Signed assistant thinking + tool_use from same provider/model (MUST replay as type="thinking" with signature)
+    // 5. Foreign-provider assistant thinking (MUST NOT replay)
+    // 6. Tool result
+    var msgs = json.emptyArray(a);
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "u1" }} }));
+    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .content = .{
+        .{ .type = "thinking", .thinking = "UNSIGNED_INTERNAL_COT" },
+    } }));
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "u2" }} }));
+    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .provider = "anthropic", .model = "claude-sonnet-5-5", .content = .{
+        .{ .type = "thinking", .thinking = "SIGNED_COT", .signature = "sig_valid" },
+        .{ .type = "thinking", .thinking = "UNSIGNED_SIBLING_COT" },
+        .{ .type = "tool_use", .id = "t1", .name = "read", .input = .{ .path = "a.zig" } },
+    } }));
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{
+        .{ .type = "tool_result", .tool_use_id = "t1", .content = "ok", .is_error = false },
+    } }));
+
+    const tools_list = [_]json.Value{
+        try json.object(a, .{ .name = "read", .description = "Read", .input_schema = .{ .type = "object" } }),
+        try json.object(a, .{ .name = "write", .description = "Write", .input_schema = .{ .type = "object" } }),
+        try json.object(a, .{ .name = "bash_output", .description = "Dynamic bg", .input_schema = .{ .type = "object" } }),
+    };
+    const body = try buildBody(a, .{
+        .model = model,
+        .system = "system prompt",
+        .messages = msgs.array.items,
+        .tools = &tools_list,
+        .static_tool_count = 2,
+        .effort = "high",
+    });
+    // Raw unsigned CoT never leaks into the request!
+    try std.testing.expect(std.mem.find(u8, body, "UNSIGNED_INTERNAL_COT") == null);
+    try std.testing.expect(std.mem.find(u8, body, "UNSIGNED_SIBLING_COT") == null);
+
+    const parsed = try json.parse(a, body);
+    const wire_msgs = json.arr(parsed, "messages");
+    // u1 and u2 were merged into one user turn when the unsigned-thinking-only assistant turn was dropped.
+    try std.testing.expectEqual(@as(usize, 3), wire_msgs.len);
+    try std.testing.expectEqualStrings("user", json.str(wire_msgs[0], "role"));
+    try std.testing.expectEqual(@as(usize, 2), json.arr(wire_msgs[0], "content").len);
+    try std.testing.expectEqualStrings("assistant", json.str(wire_msgs[1], "role"));
+    const asst_c = json.arr(wire_msgs[1], "content");
+    try std.testing.expectEqual(@as(usize, 2), asst_c.len);
+    try std.testing.expectEqualStrings("thinking", json.str(asst_c[0], "type"));
+    try std.testing.expectEqualStrings("SIGNED_COT", json.str(asst_c[0], "thinking"));
+    try std.testing.expectEqualStrings("sig_valid", json.str(asst_c[0], "signature"));
+
+    // Cache control breakpoints: system[0], tools[1] (last static tool, index 1), and last user block (wire_msgs[2]).
+    const wire_tools = json.arr(parsed, "tools");
+    try std.testing.expect(json.get(wire_tools[0], "cache_control") == null);
+    try std.testing.expect(json.get(wire_tools[1], "cache_control") != null);
+    try std.testing.expect(json.get(wire_tools[2], "cache_control") == null);
+    const last_u_c = json.arr(wire_msgs[2], "content");
+    try std.testing.expect(json.get(last_u_c[last_u_c.len - 1], "cache_control") != null);
 }

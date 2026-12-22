@@ -18,7 +18,7 @@ const max_args_bytes: usize = 8 << 20;
 
 fn buildInput(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var input = json.emptyArray(a);
-    const cut = history.cutoffs(req.messages);
+    const cut = history.resolveCutoffs(req.messages, req.history_policy);
     for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");

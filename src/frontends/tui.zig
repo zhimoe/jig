@@ -605,8 +605,15 @@ fn formatToolSummary(a: Allocator, name: []const u8, input: json.Value) []const 
 
 fn formatEditDiff(a: Allocator, name: []const u8, input: json.Value) []const u8 {
     if (!std.mem.eql(u8, name, "edit")) return "";
-    const old_s = json.str(input, "old_string");
-    const new_s = json.str(input, "new_string");
+    var old_s = json.str(input, "old_string");
+    var new_s = json.str(input, "new_string");
+    if (old_s.len == 0 and new_s.len == 0) {
+        const edits = json.arr(input, "edits");
+        if (edits.len > 0) {
+            old_s = json.str(edits[0], "old_string");
+            new_s = json.str(edits[0], "new_string");
+        }
+    }
     if (old_s.len == 0 and new_s.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
     var count: usize = 0;
@@ -4524,7 +4531,7 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
 
     var hydrated = host_mod.hydrate(ta, env, &auth, cfg_file, settings, loaded_session) catch return 1;
     const net = if (hydrated.settings.sandbox_net.len > 0) hydrated.settings.sandbox_net else util.trimSpace(util.getenv(env, "JIG_SANDBOX_NET"));
-    hydrated.settings.web_tools = !o.no_web_tools and sandbox_mod.networkEnabled(sandbox_mod.parseMode(hydrated.settings.sandbox), sandbox_mod.parseNet(net));
+    hydrated.settings.web_tools = o.web_tools or (!o.no_web_tools and sandbox_mod.networkEnabled(sandbox_mod.parseMode(hydrated.settings.sandbox), sandbox_mod.parseNet(net)));
     var child_env = env.clone(ta) catch return 1;
     child_env.put("AI_AGENT", "jig") catch {};
     child_env.put("JIG_WORKSPACE", cwd) catch {};

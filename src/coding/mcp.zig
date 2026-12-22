@@ -653,6 +653,7 @@ pub const Manager = struct {
     arena: std.heap.ArenaAllocator,
     servers: std.ArrayList(*Server) = .empty,
     active: std.StringHashMapUnmanaged(void) = .empty,
+    active_order: std.ArrayList([]const u8) = .empty,
     configured: bool = false,
     load_note: []const u8 = "",
     sampler_ctx: ?*anyopaque = null,
@@ -783,20 +784,40 @@ pub const Manager = struct {
         }
     }
 
-    /// Tool schemas exposed to the model this turn.
+    /// Tool schemas exposed to the model this turn (direct first, then activated deferred in activation order).
     pub fn toolSchemas(self: *Manager, a: Allocator) Allocator.Error![]json.Value {
         var out: std.ArrayList(json.Value) = .empty;
+        try out.appendSlice(a, try self.directToolSchemas(a));
+        try out.appendSlice(a, try self.deferredActiveToolSchemas(a));
+        return out.toOwnedSlice(a);
+    }
+
+    /// Session-invariant schemas from direct-exposure MCP servers.
+    pub fn directToolSchemas(self: *const Manager, a: Allocator) Allocator.Error![]json.Value {
+        var out: std.ArrayList(json.Value) = .empty;
         for (self.servers.items) |s| {
-            if (!s.connected) continue;
+            if (!s.connected or s.cfg.exposure != .direct) continue;
             for (s.tools.items) |t| {
-                const is_direct = s.cfg.exposure == .direct;
-                if (!is_direct and !self.active.contains(t.exposed)) continue;
                 try out.append(a, try json.object(a, .{
                     .name = t.exposed,
                     .description = t.description,
                     .input_schema = t.input_schema,
                 }));
             }
+        }
+        return out.toOwnedSlice(a);
+    }
+
+    /// Dynamically activated deferred MCP tool schemas in deterministic activation order.
+    pub fn deferredActiveToolSchemas(self: *const Manager, a: Allocator) Allocator.Error![]json.Value {
+        var out: std.ArrayList(json.Value) = .empty;
+        for (self.active_order.items) |exposed| {
+            const t = self.findTool(exposed) orelse continue;
+            try out.append(a, try json.object(a, .{
+                .name = t.exposed,
+                .description = t.description,
+                .input_schema = t.input_schema,
+            }));
         }
         return out.toOwnedSlice(a);
     }
@@ -843,7 +864,10 @@ pub const Manager = struct {
                     }
                 }
                 if (score > 0 and activated.items.len < 12) {
-                    self.active.put(self.arena.allocator(), self.arena.allocator().dupe(u8, t.exposed) catch continue, {}) catch {};
+                    const aa = self.arena.allocator();
+                    const key = aa.dupe(u8, t.exposed) catch continue;
+                    self.active.put(aa, key, {}) catch continue;
+                    self.active_order.append(aa, key) catch {};
                     activated.append(a, t.exposed) catch {};
                 }
             }
@@ -873,6 +897,21 @@ pub const Manager = struct {
     pub fn hasResources(self: *const Manager) bool {
         for (self.servers.items) |s| {
             if (s.connected and !s.dead and s.supports_resources) return true;
+        }
+        return false;
+    }
+
+    pub fn hasDirectResources(self: *const Manager) bool {
+        for (self.servers.items) |s| {
+            if (s.cfg.exposure == .direct and s.connected and !s.dead and s.supports_resources) return true;
+        }
+        return false;
+    }
+
+    pub fn hasDeferredResources(self: *const Manager) bool {
+        if (self.hasDirectResources()) return false;
+        for (self.servers.items) |s| {
+            if (s.cfg.exposure == .deferred and s.connected and !s.dead and s.supports_resources) return true;
         }
         return false;
     }
@@ -968,6 +1007,21 @@ pub const Manager = struct {
     pub fn hasPrompts(self: *const Manager) bool {
         for (self.servers.items) |s| {
             if (s.connected and !s.dead and s.supports_prompts) return true;
+        }
+        return false;
+    }
+
+    pub fn hasDirectPrompts(self: *const Manager) bool {
+        for (self.servers.items) |s| {
+            if (s.cfg.exposure == .direct and s.connected and !s.dead and s.supports_prompts) return true;
+        }
+        return false;
+    }
+
+    pub fn hasDeferredPrompts(self: *const Manager) bool {
+        if (self.hasDirectPrompts()) return false;
+        for (self.servers.items) |s| {
+            if (s.cfg.exposure == .deferred and s.connected and !s.dead and s.supports_prompts) return true;
         }
         return false;
     }

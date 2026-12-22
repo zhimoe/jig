@@ -6,6 +6,7 @@ const json = @import("../support/json.zig");
 const config = @import("config.zig");
 const Cancel = @import("../support/cancel.zig").Cancel;
 const http_mod = @import("http.zig");
+const history = @import("history.zig");
 pub const completions = @import("completions.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const responses = @import("responses.zig");
@@ -18,6 +19,10 @@ pub const Request = struct {
     messages: []const json.Value,
     /// Tool schemas: {name, description, input_schema}.
     tools: []const json.Value = &.{},
+    /// Number of session-invariant prefix tools (dynamic tools follow at the end).
+    static_tool_count: usize = 0,
+    /// KV-cache-aware micro-compaction policy for historical tool messages.
+    history_policy: history.Policy = .{},
     effort: []const u8 = "",
     max_tokens: u32 = 0,
     cache_key: []const u8 = "",

@@ -1147,7 +1147,10 @@ pub fn run(o: anytype, gpa: Allocator, io: Io, env: *const std.process.Environ.M
         .no_context_files = o.no_context_files,
         .max_turns = o.max_turns,
         .subagents = o.subagents,
-        .web_tools = o.web_tools,
+        .web_tools = o.web_tools or (!o.no_web_tools and sandbox_mod.networkEnabled(
+            sandbox_mod.parseMode(sandbox_mod.defaultForMode(mode_str, o.sandbox)),
+            sandbox_mod.parseNet(if (o.sandbox_net.len > 0) o.sandbox_net else util.trimSpace(util.getenv(env, "JIG_SANDBOX_NET"))),
+        )),
         .browser_tools = o.browser_tools,
         .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,

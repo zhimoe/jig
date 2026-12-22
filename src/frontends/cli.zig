@@ -73,7 +73,7 @@ pub const help_text =
     \\      --no-context-files    Do not load AGENTS.md / .jig/AGENTS.md into the prompt
     \\      --no-prompt-templates Accepted for Pi CLI compatibility (no prompt templates)
     \\      --subagents           Enable the `task` sub-agent tool (explore/worker, worktree isolation)
-    \\      --web-tools           Enable web_fetch + web_search (default in network-enabled TUI)
+    \\      --web-tools           Enable web_fetch + web_search (default when network is enabled)
     \\      --no-web-tools        Disable built-in web tools
     \\      --browser-tools       Enable the browser tool (headless Chrome CDP; JIG_CHROME / JIG_CDP_WS)
     \\      --codemode            Enable the sandboxed JavaScript `codemode` orchestration tool (Node 22.18+)
@@ -690,10 +690,13 @@ fn parseArgs(gpa: Allocator, args: []const []const u8) !ParseResult {
     return .{ .ok = o };
 }
 
-fn buildSettings(o: Options, agent_dir: []const u8, cwd: []const u8) config.Settings {
+fn buildSettings(o: Options, env: *const std.process.Environ.Map, agent_dir: []const u8, cwd: []const u8) config.Settings {
     var mode: []const u8 = "auto";
     if (o.permission.len > 0) mode = o.permission;
     if (o.yolo) mode = "yolo";
+    const sbox = sandbox_mod.defaultForMode(mode, o.sandbox);
+    const net_raw = if (o.sandbox_net.len > 0) o.sandbox_net else util.trimSpace(util.getenv(env, "JIG_SANDBOX_NET"));
+    const web_default = o.web_tools or (!o.no_web_tools and sandbox_mod.networkEnabled(sandbox_mod.parseMode(sbox), sandbox_mod.parseNet(net_raw)));
     return .{
         .agent_dir = agent_dir,
         .cwd = cwd,
@@ -710,7 +713,7 @@ fn buildSettings(o: Options, agent_dir: []const u8, cwd: []const u8) config.Sett
         .mode_explicit = o.permission.len > 0 or o.yolo,
         .goal = o.goal,
         .goal_explicit = o.goal.len > 0,
-        .sandbox = sandbox_mod.defaultForMode(mode, o.sandbox),
+        .sandbox = sbox,
         .sandbox_net = o.sandbox_net,
         .no_mcp = o.no_mcp,
         .no_skills = o.no_skills,
@@ -720,7 +723,7 @@ fn buildSettings(o: Options, agent_dir: []const u8, cwd: []const u8) config.Sett
         .max_turns = o.max_turns,
         .max_cost = o.max_cost,
         .subagents = o.subagents,
-        .web_tools = o.web_tools,
+        .web_tools = web_default,
         .browser_tools = o.browser_tools,
         .codemode = o.codemode,
         .hook_allow_project = o.allow_project_hooks,
@@ -773,7 +776,7 @@ pub fn initContext(o: Options, gpa: Allocator, io: Io, env: *const std.process.E
     const cfg_file = config.loadConfigFile(a, io, agent_dir);
     var auth = config.loadAuth(a, io, env, agent_dir);
     errdefer auth.deinit();
-    const settings = buildSettings(o, agent_dir, cwd);
+    const settings = buildSettings(o, env, agent_dir, cwd);
     const resolved = try config.resolveModel(a, env, &auth, cfg_file, settings);
     const child_env = try buildChildEnv(a, env, cfg_file, agent_dir, cwd);
     return .{
@@ -865,10 +868,16 @@ fn runHeadless(o: Options, gpa: Allocator, io: Io, env: *const std.process.Envir
         }
     }
 
-    const hydrated = host_mod.hydrate(a, env, &ctx.auth, ctx.cfg_file, ctx.settings, loaded_session) catch |e| {
+    var hydrated = host_mod.hydrate(a, env, &ctx.auth, ctx.cfg_file, ctx.settings, loaded_session) catch |e| {
         eprint(io, "jig: initialization failed: {s}\n", .{@errorName(e)});
         return 1;
     };
+    {
+        const sbox = sandbox_mod.defaultForMode(hydrated.settings.mode, o.sandbox);
+        hydrated.settings.sandbox = sbox;
+        const net = if (hydrated.settings.sandbox_net.len > 0) hydrated.settings.sandbox_net else util.trimSpace(util.getenv(env, "JIG_SANDBOX_NET"));
+        hydrated.settings.web_tools = o.web_tools or (!o.no_web_tools and sandbox_mod.networkEnabled(sandbox_mod.parseMode(sbox), sandbox_mod.parseNet(net)));
+    }
     ctx.model = hydrated.model;
     ctx.settings = hydrated.settings;
     ctx.auth_missing = hydrated.auth_missing;

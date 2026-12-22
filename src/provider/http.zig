@@ -81,6 +81,7 @@ pub const Stream = struct {
 const StreamWatchdog = struct {
     io: Io,
     cancel: ?*const Cancel,
+    extra_cancel: ?*const Cancel = null,
     timeouts: Timeouts,
     start_ms: i64,
     /// 0 = connect/head, 1 = streaming body, 2 = done
@@ -91,9 +92,15 @@ const StreamWatchdog = struct {
     active_stream: ?Io.net.Stream = null,
     thread: ?std.Thread = null,
 
+    fn isCancelled(self: *const StreamWatchdog) bool {
+        if (self.cancel) |c| if (c.requested()) return true;
+        if (self.extra_cancel) |c| if (c.requested()) return true;
+        return false;
+    }
+
     fn start(self: *StreamWatchdog) void {
         self.last_activity_ms.store(self.start_ms, .release);
-        if (self.cancel == null and self.timeouts.connect_ms == 0 and self.timeouts.idle_ms == 0 and self.timeouts.total_ms == 0) {
+        if (self.cancel == null and self.extra_cancel == null and self.timeouts.connect_ms == 0 and self.timeouts.idle_ms == 0 and self.timeouts.total_ms == 0) {
             return;
         }
         self.thread = std.Thread.spawn(.{}, run, .{self}) catch null;
@@ -144,11 +151,9 @@ const StreamWatchdog = struct {
 
     fn run(self: *StreamWatchdog) void {
         while (self.phase.load(.acquire) != 2) {
-            if (self.cancel) |c| {
-                if (c.requested()) {
-                    self.fire(.cancelled);
-                    return;
-                }
+            if (self.isCancelled()) {
+                self.fire(.cancelled);
+                return;
             }
             const now = util.monoMs(self.io);
             if (self.timeouts.total_ms > 0 and now - self.start_ms >= @as(i64, self.timeouts.total_ms)) {
@@ -279,6 +284,7 @@ pub const Http = struct {
         };
         try self.client.ca_bundle_lock.lock(self.io);
         defer self.client.ca_bundle_lock.unlock(self.io);
+        if (self.client.now != null) return;
         self.client.now = now;
         std.mem.swap(std.crypto.Certificate.Bundle, &self.client.ca_bundle, &bundle);
     }
@@ -737,17 +743,25 @@ pub const Http = struct {
         return out;
     }
 
-    fn consumeFetchBody(a: Allocator, r: *Io.Reader, max_bytes: usize, out: *Fetched, err_ctx: anytype) bool {
+    fn consumeFetchBody(a: Allocator, r: *Io.Reader, max_bytes: usize, wd: ?*StreamWatchdog, out: *Fetched, err_ctx: anytype) bool {
         var body_buf: std.ArrayList(u8) = .empty;
         while (true) {
             if (r.bufferedLen() == 0) {
                 r.fillMore() catch |e| switch (e) {
-                    error.EndOfStream => break,
+                    error.EndOfStream => {
+                        if (wd) |w| if (applyFetchWatchdog(out, w)) return false;
+                        break;
+                    },
                     error.ReadFailed => {
+                        if (wd) |w| if (applyFetchWatchdog(out, w)) return false;
                         out.err = @errorName(err_ctx.bodyErr() orelse error.ReadFailed);
                         return false;
                     },
                 };
+            }
+            if (wd) |w| {
+                if (applyFetchWatchdog(out, w)) return false;
+                w.touch();
             }
             const chunk = r.buffered();
             const room = max_bytes -| body_buf.items.len;
@@ -755,28 +769,93 @@ pub const Http = struct {
             r.tossBuffered();
             if (chunk.len > room) break;
         }
+        if (wd) |w| if (applyFetchWatchdog(out, w)) return false;
         out.body = body_buf.items;
         return true;
     }
 
+    fn applyFetchWatchdog(out: *Fetched, wd: *const StreamWatchdog) bool {
+        const reason = wd.triggered.load(.acquire);
+        if (reason != .none) {
+            out.err = switch (reason) {
+                .cancelled => "cancelled",
+                .connect_timeout, .idle_timeout, .total_timeout => "request timed out",
+                else => "request aborted",
+            };
+            return true;
+        }
+        if (wd.isCancelled()) {
+            out.err = "cancelled";
+            return true;
+        }
+        return false;
+    }
+
     /// Plain request into memory (non-streaming), returning redirects to caller.
     pub fn fetch(self: *Http, a: Allocator, method: http.Method, url: []const u8, headers: []const Header, body: ?[]const u8, max_bytes: usize) Fetched {
+        return self.fetchWithTimeout(a, method, url, headers, body, max_bytes, 0, null, null);
+    }
+
+    /// Plain request into memory with an optional total/connect/idle timeout (ms) and cancellation tokens.
+    pub fn fetchWithTimeout(
+        self: *Http,
+        a: Allocator,
+        method: http.Method,
+        url: []const u8,
+        headers: []const Header,
+        body: ?[]const u8,
+        max_bytes: usize,
+        timeout_ms: u32,
+        cancel: ?*const Cancel,
+        extra_cancel: ?*const Cancel,
+    ) Fetched {
         var out: Fetched = .{};
+        if (cancel) |c| if (c.requested()) {
+            out.err = "cancelled";
+            return out;
+        };
+        if (extra_cancel) |c| if (c.requested()) {
+            out.err = "cancelled";
+            return out;
+        };
         const uri = std.Uri.parse(url) catch {
             out.err = "invalid URL";
             return out;
         };
 
+        var wd: StreamWatchdog = .{
+            .io = self.io,
+            .cancel = cancel,
+            .extra_cancel = extra_cancel,
+            .timeouts = .{
+                .connect_ms = timeout_ms,
+                .idle_ms = timeout_ms,
+                .total_ms = timeout_ms,
+            },
+            .start_ms = util.monoMs(self.io),
+        };
+        wd.start();
+
         if (self.httpsConnectProxy(uri)) |proxy| {
-            const sess = ProxiedTlsSession.openAndSend(self, proxy, method, uri, headers, body, null) catch |e| {
-                out.err = a.print("request failed: {s}", .{@errorName(e)}) catch "request failed";
+            const sess = ProxiedTlsSession.openAndSend(self, proxy, method, uri, headers, body, &wd) catch |e| {
+                wd.stopAndJoin();
+                if (!applyFetchWatchdog(&out, &wd)) {
+                    out.err = a.print("request failed: {s}", .{@errorName(e)}) catch "request failed";
+                }
                 return out;
             };
-            defer sess.destroy();
+            defer {
+                wd.stopAndJoin();
+                sess.destroy();
+            }
             const head = sess.receiveHead() catch |e| {
-                out.err = a.print("receive failed: {s}", .{@errorName(e)}) catch "receive failed";
+                if (!applyFetchWatchdog(&out, &wd)) {
+                    out.err = a.print("receive failed: {s}", .{@errorName(e)}) catch "receive failed";
+                }
                 return out;
             };
+            if (applyFetchWatchdog(&out, &wd)) return out;
+            wd.enterStreaming();
             out.status = @backingInt(head.status);
             if (head.status.class() == .redirect) {
                 out.location = a.dupe(u8, head.location orelse "") catch "";
@@ -799,25 +878,35 @@ pub const Http = struct {
                 &decompress,
                 decompress_buf,
             );
-            _ = consumeFetchBody(a, r, max_bytes, &out, sess);
+            _ = consumeFetchBody(a, r, max_bytes, &wd, &out, sess);
             return out;
         }
 
         var req = self.open(a, method, uri, headers) catch |e| {
-            out.err = a.print("request failed: {s}", .{@errorName(e)}) catch "request failed";
+            wd.stopAndJoin();
+            if (!applyFetchWatchdog(&out, &wd)) {
+                out.err = a.print("request failed: {s}", .{@errorName(e)}) catch "request failed";
+            }
             return out;
         };
         var close_conn = true;
         defer {
+            wd.stopAndJoin();
             if (close_conn) {
                 if (req.connection) |conn| conn.closing = true;
             }
             req.deinit();
         }
+        if (req.connection) |conn| {
+            wd.setStream(conn.stream_reader.stream);
+        }
+        if (applyFetchWatchdog(&out, &wd)) return out;
         if (body) |b| {
             req.transfer_encoding = .{ .content_length = b.len };
             var bw = req.sendBodyUnflushed(&.{}) catch |e| {
-                out.err = a.print("send failed: {s}", .{@errorName(e)}) catch "send failed";
+                if (!applyFetchWatchdog(&out, &wd)) {
+                    out.err = a.print("send failed: {s}", .{@errorName(e)}) catch "send failed";
+                }
                 return out;
             };
             bw.writer.writeAll(b) catch {};
@@ -825,14 +914,20 @@ pub const Http = struct {
             if (req.connection) |conn| conn.flush() catch {};
         } else {
             req.sendBodiless() catch |e| {
-                out.err = a.print("send failed: {s}", .{@errorName(e)}) catch "send failed";
+                if (!applyFetchWatchdog(&out, &wd)) {
+                    out.err = a.print("send failed: {s}", .{@errorName(e)}) catch "send failed";
+                }
                 return out;
             };
         }
         var response = req.receiveHead(&.{}) catch |e| {
-            out.err = a.print("receive failed: {s}", .{@errorName(e)}) catch "receive failed";
+            if (!applyFetchWatchdog(&out, &wd)) {
+                out.err = a.print("receive failed: {s}", .{@errorName(e)}) catch "receive failed";
+            }
             return out;
         };
+        if (applyFetchWatchdog(&out, &wd)) return out;
+        wd.enterStreaming();
         out.status = @backingInt(response.head.status);
         if (response.head.status.class() == .redirect) {
             // Callers validate each hop themselves (SSRF protection).
@@ -852,7 +947,7 @@ pub const Http = struct {
         var transfer_buf: [32 * 1024]u8 = undefined;
         var decompress: http.Decompress = undefined;
         const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
-        if (consumeFetchBody(a, r, max_bytes, &out, &response)) {
+        if (consumeFetchBody(a, r, max_bytes, &wd, &out, &response)) {
             close_conn = false;
         }
         return out;
@@ -972,4 +1067,47 @@ test "HTTPS proxy uses TLS-over-CONNECT tunnel instead of plain HTTP" {
     try std.testing.expect(res.err.len > 0);
     try std.testing.expectEqualStrings("CONNECT api.example.com:443 HTTP/1.1", mock.connect_line[0..mock.connect_len]);
     try std.testing.expect(mock.saw_tls_client_hello);
+}
+
+test "fetchWithTimeout aborts hung HTTP endpoint promptly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const HungServer = struct {
+        io: Io,
+        server: Io.net.Server,
+
+        fn run(self: *@This()) void {
+            var stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            var rbuf: [512]u8 = undefined;
+            var sr = stream.reader(self.io, &rbuf);
+            // Read request bytes until shutdown/timeout closes the socket.
+            while (true) {
+                sr.interface.fillMore() catch break;
+                sr.interface.tossBuffered();
+            }
+        }
+    };
+
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var hung: HungServer = .{
+        .io = io,
+        .server = try addr.listen(io, .{ .reuse_address = true }),
+    };
+    defer hung.server.deinit(io);
+    const port = hung.server.socket.address.getPort();
+    var srv_thread = try std.Thread.spawn(.{}, HungServer.run, .{&hung});
+    defer srv_thread.join();
+
+    var hc = Http.init(io, gpa);
+    defer hc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const url = try arena.allocator().print("http://127.0.0.1:{d}/hang", .{port});
+    const t0 = util.monoMs(io);
+    const res = hc.fetchWithTimeout(arena.allocator(), .GET, url, &.{}, null, 1024, 120, null, null);
+    const elapsed = util.monoMs(io) - t0;
+    try std.testing.expectEqualStrings("request timed out", res.err);
+    try std.testing.expect(elapsed < 3_000);
 }

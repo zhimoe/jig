@@ -29,9 +29,11 @@ fn effectiveEffort(effort: []const u8, provider_name: []const u8) []const u8 {
 fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value {
     var msgs = json.emptyArray(a);
     try json.push(&msgs, try json.object(a, .{ .role = "system", .content = req.system }));
-    const cut = history.cutoffs(req.messages);
-    // DeepSeek Chat Completions uses earlier reasoning only with tool schemas.
+    const cut = history.resolveCutoffs(req.messages, req.history_policy);
+    // DeepSeek Chat Completions requires reasoning_content on tool-calling assistant turns.
     const replay = req.tools.len > 0 and eql(u8, req.model.provider, "deepseek");
+    const eff = effectiveEffort(req.effort, req.model.provider);
+    const deepseek_thinking_on = replay and eff.len > 0 and !eql(u8, eff, "off");
     for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");
@@ -39,11 +41,12 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
             var text: std.ArrayList(u8) = .empty;
             var reasoning: std.ArrayList(u8) = .empty;
             var calls = json.emptyArray(a);
+            const is_deepseek_msg = eql(u8, json.str(msg, "provider"), "deepseek");
             for (blocks) |b| {
                 const t = json.str(b, "type");
                 if (eql(u8, t, "text")) {
                     try text.appendSlice(a, json.str(b, "text"));
-                } else if (replay and eql(u8, t, "thinking") and eql(u8, json.str(msg, "provider"), "deepseek")) {
+                } else if (replay and eql(u8, t, "thinking") and is_deepseek_msg) {
                     try reasoning.appendSlice(a, json.str(b, "thinking"));
                 } else if (eql(u8, t, "tool_use")) {
                     const raw_input = json.get(b, "input") orelse json.emptyObject();
@@ -61,16 +64,21 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                     }));
                 }
             }
-            if (text.items.len == 0 and json.items(calls).len == 0) continue;
+            const has_calls = json.items(calls).len > 0;
+            if (text.items.len == 0 and !has_calls) continue;
             var o = try json.object(a, .{ .role = "assistant" });
             if (text.items.len > 0)
                 try o.object.put(a, "content", .{ .string = text.items })
             else
                 try o.object.put(a, "content", .null);
-            if (json.items(calls).len > 0)
+            if (has_calls) {
                 try o.object.put(a, "tool_calls", calls);
-            if (reasoning.items.len > 0)
-                try o.object.put(a, "reasoning_content", .{ .string = reasoning.items });
+                if (reasoning.items.len > 0) {
+                    try o.object.put(a, "reasoning_content", .{ .string = reasoning.items });
+                } else if (deepseek_thinking_on and is_deepseek_msg) {
+                    try o.object.put(a, "reasoning_content", .{ .string = "" });
+                }
+            }
             try json.push(&msgs, o);
         } else {
             // User turn: tool results become role=tool messages, then text + optional images.
@@ -439,6 +447,18 @@ test "build request carries thinking, tools, tool results" {
     try std.testing.expectEqualStrings("why", json.str(json.arr(replayed, "messages")[2], "reasoning_content"));
     try msgs.array.items[1].object.put(a, "provider", .{ .string = "other" });
     try std.testing.expect(std.mem.find(u8, try buildBody(a, next), "reasoning_content") == null);
+
+    // Completed non-tool-call assistant turns omit reasoning_content instead of replaying stale CoT.
+    try msgs.array.items[1].object.put(a, "provider", .{ .string = "deepseek" });
+    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .provider = "deepseek", .content = .{
+        .{ .type = "thinking", .thinking = "FINAL_TURN_COT_OMITTED" },
+        .{ .type = "text", .text = "done" },
+    } }));
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "follow up" }} }));
+    next.messages = msgs.array.items;
+    const body_after_final = try buildBody(a, next);
+    try std.testing.expect(std.mem.find(u8, body_after_final, "FINAL_TURN_COT_OMITTED") == null);
+    try std.testing.expect(std.mem.find(u8, body_after_final, "\"reasoning_content\":\"why\"") != null);
 }
 
 test "historical tool arguments and results are compacted in requests" {
