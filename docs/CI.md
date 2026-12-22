@@ -17,7 +17,7 @@ JIG_BIN=$PWD/zig-out/safe/bin/jig python3 -m unittest discover -s sdk/python/tes
 cd sdk/typescript && JIG_BIN=$PWD/../../zig-out/safe/bin/jig node --test test/*.test.ts
 zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all
 zig build fuzz             # replay inline fuzz seeds
-zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000   # search inputs
+python3 scripts/fuzz_all.py 20000   # search inputs
 zig build lib              # build libjig shared library + include/jig.h
 make c-abi-smoke           # compile/run tests/c_abi_smoke.c
 python3 scripts/mutation_gate.py
@@ -41,14 +41,14 @@ and `make e2e-sdk` wrap the commands above.
 | `e2e` | ReleaseSafe binary + libjig, `tests/e2e.py` with stderr/PTY leak assertions, C header smoke test, Python SDK unittests incl. `FfiClient` (Linux, macOS) |
 | `typescript` | ReleaseFast binary + Node 24, `sdk/typescript` unit and RPC integration tests (`node --test test/*.ts`) |
 | `tsan` | ReleaseSafe `zig build test -Dsanitize-thread=true` on Linux and macOS |
-| `fuzz` | seed replay + `zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000` |
+| `fuzz` | seed replay + `python3 scripts/fuzz_all.py 20000` |
 | `mutation` | `scripts/mutation_gate.py` (six targeted mutations on a temp copy must be killed) |
 | `binaries` | Builds ReleaseFast binaries for `aarch64-macos` (macOS arm64), `x86_64-linux` (Linux x64), and `x86_64-windows` (Windows x64), verifies each artifact, and uploads `jig-macos-arm64` / `jig-linux-x64` / `jig-windows-x64` |
 | `cross` | `scripts/cross.sh` over five targets |
 
 `.github/workflows/fuzz.yml` runs a longer fuzz pass nightly (default 500,000
 iterations per target, overridable via `workflow_dispatch`). Zig 0.17.1's build
-runner takes an iteration budget for `--fuzz=N`, not a duration; the PR run is
+runner takes a separate iteration budget for each fuzz target via `--fuzz=N`, not a duration; the PR run is
 kept short and the nightly run long.
 
 ## Leak and memory checks

@@ -2183,7 +2183,7 @@ pub const Agent = struct {
                 result.err = "out of memory";
                 break;
             };
-            const assistant_msg = json.object(aa, .{ .id = assistant_id, .role = "assistant", .content = resp.content }) catch {
+            const assistant_msg = json.object(aa, .{ .id = assistant_id, .role = "assistant", .provider = self.model.provider, .content = resp.content }) catch {
                 result.stop_reason = "error";
                 result.err = "out of memory";
                 break;

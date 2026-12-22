@@ -30,16 +30,21 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
     var msgs = json.emptyArray(a);
     try json.push(&msgs, try json.object(a, .{ .role = "system", .content = req.system }));
     const cut = history.cutoffs(req.messages);
+    // DeepSeek Chat Completions uses earlier reasoning only with tool schemas.
+    const replay = req.tools.len > 0 and eql(u8, req.model.provider, "deepseek");
     for (req.messages, 0..) |msg, msg_idx| {
         const role = json.str(msg, "role");
         const blocks = json.arr(msg, "content");
         if (eql(u8, role, "assistant")) {
             var text: std.ArrayList(u8) = .empty;
+            var reasoning: std.ArrayList(u8) = .empty;
             var calls = json.emptyArray(a);
             for (blocks) |b| {
                 const t = json.str(b, "type");
                 if (eql(u8, t, "text")) {
                     try text.appendSlice(a, json.str(b, "text"));
+                } else if (replay and eql(u8, t, "thinking") and eql(u8, json.str(msg, "provider"), "deepseek")) {
+                    try reasoning.appendSlice(a, json.str(b, "thinking"));
                 } else if (eql(u8, t, "tool_use")) {
                     const raw_input = json.get(b, "input") orelse json.emptyObject();
                     const input = if (msg_idx < cut.tool_args_before)
@@ -64,6 +69,8 @@ fn buildMessages(a: Allocator, req: provider.Request) Allocator.Error!json.Value
                 try o.object.put(a, "content", .null);
             if (json.items(calls).len > 0)
                 try o.object.put(a, "tool_calls", calls);
+            if (reasoning.items.len > 0)
+                try o.object.put(a, "reasoning_content", .{ .string = reasoning.items });
             try json.push(&msgs, o);
         } else {
             // User turn: tool results become role=tool messages, then text + optional images.
@@ -393,7 +400,7 @@ test "build request carries thinking, tools, tool results" {
     const a = arena.allocator();
     var msgs = json.emptyArray(a);
     try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "hi" }} }));
-    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .content = .{
+    try json.push(&msgs, try json.object(a, .{ .role = "assistant", .provider = "deepseek", .content = .{
         .{ .type = "thinking", .thinking = "why" },
         .{ .type = "tool_use", .id = "c1", .name = "read", .input = .{ .path = "a.txt" } },
     } }));
@@ -421,8 +428,17 @@ test "build request carries thinking, tools, tool results" {
     try std.testing.expectEqualStrings("high", json.str(v, "reasoning_effort"));
     try std.testing.expectEqual(@as(usize, 4), json.arr(v, "messages").len);
     try std.testing.expectEqualStrings("tool", json.str(json.arr(v, "messages")[3], "role"));
-    // DeepSeek ignores replayed reasoning_content; never upload historical thinking.
-    try std.testing.expect(std.mem.find(u8, body, "reasoning_content") == null);
+    try std.testing.expectEqualStrings("why", json.str(json.arr(v, "messages")[2], "reasoning_content"));
+    var plain = req;
+    plain.tools = &.{};
+    try std.testing.expect(std.mem.find(u8, try buildBody(a, plain), "reasoning_content") == null);
+    try json.push(&msgs, try json.object(a, .{ .role = "user", .content = .{.{ .type = "text", .text = "next" }} }));
+    var next = req;
+    next.messages = msgs.array.items;
+    const replayed = try json.parse(a, try buildBody(a, next));
+    try std.testing.expectEqualStrings("why", json.str(json.arr(replayed, "messages")[2], "reasoning_content"));
+    try msgs.array.items[1].object.put(a, "provider", .{ .string = "other" });
+    try std.testing.expect(std.mem.find(u8, try buildBody(a, next), "reasoning_content") == null);
 }
 
 test "historical tool arguments and results are compacted in requests" {

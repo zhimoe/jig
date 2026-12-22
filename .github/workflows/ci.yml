@@ -139,7 +139,7 @@ jobs:
       - name: Replay seeds
         run: zig build fuzz --summary all
       - name: Fuzz parsers
-        run: zig build fuzz -Doptimize=ReleaseSafe --fuzz=20000 --summary all
+        run: python3 scripts/fuzz_all.py 20000
 
   mutation:
     name: Targeted mutation gate

@@ -68,7 +68,7 @@ cross:
 	./scripts/cross.sh
 
 fuzz:
-	zig build fuzz -Doptimize=ReleaseSafe --fuzz=$(FUZZ_ITERS)
+	python3 scripts/fuzz_all.py $(FUZZ_ITERS)
 
 tsan:
 	zig build test -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all

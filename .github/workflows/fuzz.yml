@@ -28,4 +28,4 @@ jobs:
       - name: Long fuzz run
         env:
           ITERATIONS: ${{ inputs.iterations || '500000' }}
-        run: zig build fuzz -Doptimize=ReleaseSafe --fuzz="$ITERATIONS" --summary all
+        run: python3 scripts/fuzz_all.py "$ITERATIONS"
